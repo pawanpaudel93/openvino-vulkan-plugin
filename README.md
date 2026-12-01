@@ -152,8 +152,8 @@ OPENVINO_DIR=$W/ov-arm64 OV_DEV_API_DIR=$W/ovsrc \
 
 Outputs: `build-x86/libopenvino_vulkan_plugin.so` and `build-arm64/libopenvino_vulkan_plugin.stripped.so`. The build
 maps every absolute source, build and OpenVINO path to a relative name (`-ffile-prefix-map`), so that the `.so` holds no
-absolute paths and builds from different directories match. To check: `strings <plugin .so> | grep '^/'` should print
-nothing, and two builds in different directories should give the same `sha256sum`.
+absolute paths and builds from different directories match. To check: `strings <plugin .so> | grep -E '^/[^/]+/'` should print
+nothing (a path with at least two parts; the plugin's own `/scale` and `/zero_point` strings are not paths), and two builds in different directories should give the same `sha256sum`.
 
 The arm64 plugin needs only `libopenvino.so.2641`, `libvulkan.so.1`, `libstdc++.so.6` (GCC 13 or newer),
 `libm.so.6`, `libgcc_s.so.1` and `libc.so.6` (glibc 2.38 or newer, e.g. Debian 13).

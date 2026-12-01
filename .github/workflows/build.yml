@@ -96,7 +96,7 @@ jobs:
           cp build-x86/libopenvino_vulkan_plugin.so dist/libopenvino_vulkan_plugin-x86_64.so
           cp build-arm64/libopenvino_vulkan_plugin.stripped.so dist/libopenvino_vulkan_plugin-aarch64.so
           for f in dist/*.so; do
-            n=$(strings "$f" | grep -c '^/' || true)
+            n=$(strings "$f" | grep -cE '^/[^/]+/' || true)
             echo "$f: absolute paths: $n"; test "$n" = 0
           done
           (cd dist && sha256sum *.so | tee SHA256SUMS)
