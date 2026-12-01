@@ -1,0 +1,55 @@
+#version 450
+// SwiGLU MLP input half, fused: h[r] = swish(gate_r . x) * (up_r . x), both int8 per-row-symmetric linears.
+// Same tiling as matvec.comp.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 3) readonly buffer WG { uvec4 wg[]; };
+layout(std430, binding = 4) readonly buffer WU { uvec4 wu[]; };
+layout(std430, binding = 5) readonly buffer S { float sc[]; };
+layout(std430, binding = 6) writeonly buffer H { float h[]; };
+#define IN      p.u0.x
+#define ROWS    p.u0.y
+#define SOFF_G  p.u0.z
+#define SOFF_U  p.u0.w
+const uint TPR = 32u;
+const uint RPW = 8u;
+shared float redg[256];
+shared float redu[256];
+
+float dot16(uvec4 q, uint xi) {
+    return dot(unpack_i8x4(q.x), x[xi]) + dot(unpack_i8x4(q.y), x[xi + 1u]) +
+           dot(unpack_i8x4(q.z), x[xi + 2u]) + dot(unpack_i8x4(q.w), x[xi + 3u]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % TPR;
+    uint row = wg_index() * RPW + t / TPR;
+    float ag = 0.0, au = 0.0;
+    if (row < ROWS) {
+        uint n16 = IN / 16u;
+        uint base = row * n16;
+        for (uint j = lane; j < n16; j += TPR) {
+            ag += dot16(wg[base + j], 4u * j);
+            au += dot16(wu[base + j], 4u * j);
+        }
+    }
+    redg[t] = ag;
+    redu[t] = au;
+    barrier();
+    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            redg[t] += redg[t + s];
+            redu[t] += redu[t + s];
+        }
+        barrier();
+    }
+    if (lane == 0u && row < ROWS) {
+        float g = sc[SOFF_G + row] * redg[t];
+        float u = sc[SOFF_U + row] * redu[t];
+        // swish(g) = g * sigmoid(g); the clamp keeps exp() finite (no Inf reaches kwvk/WebGPU)
+        float sig = 1.0 / (1.0 + exp(clamp(-g, -80.0, 80.0)));
+        h[row] = g * sig * u;
+    }
+}

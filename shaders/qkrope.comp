@@ -1,0 +1,62 @@
+#version 450
+// Per head, fused: RMSNorm over head_dim with the q_norm/k_norm weight, RoPE (NeoX / rotate_half layout:
+// element i pairs with i + head_dim/2), then
+//   q heads (workgroups 0..NH-1): written back in place,
+//   kv heads (workgroups NH..NH+NKV-1): K (normed, roped) and V stored as f16 pairs into this layer's KV cache at
+//   slot st.pos.
+// cos/sin come from a table computed at compile time from the graph's inv_freq constant (exact f32 values, no
+// GPU sin/cos precision issues at large positions).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) buffer Q { float q[]; };
+layout(std430, binding = 3) readonly buffer K { float k[]; };
+layout(std430, binding = 4) readonly buffer V { float v[]; };
+layout(std430, binding = 5) readonly buffer N { float nw[]; };
+layout(std430, binding = 6) readonly buffer R { vec2 rope[]; };    // [n_ctx][HD/2] (cos, sin)
+layout(std430, binding = 7) writeonly buffer KC { uint kc[]; };   // [n_ctx][NKV][HD/2] packed f16 pairs
+layout(std430, binding = 8) writeonly buffer VC { uint vc[]; };
+#define HD     p.u0.x
+#define NH     p.u0.y
+#define NKV    p.u0.z
+#define QN_OFF p.u0.w
+#define KN_OFF p.u1.x
+#define EPS    p.f0.x
+shared float sv[256];
+shared float so[256];
+shared float red[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint g = wg_index();
+    bool is_q = g < NH;
+    uint head = is_q ? g : g - NH;
+    uint half_hd = HD / 2u;
+    float val = 0.0;
+    if (t < HD)
+        val = is_q ? q[head * HD + t] : k[head * HD + t];
+    red[t] = val * val;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    float r = 1.0 / sqrt(red[0] / float(HD) + EPS);
+    if (t < HD)
+        sv[t] = val * r * nw[(is_q ? QN_OFF : KN_OFF) + t];
+    barrier();
+    if (t < half_hd) {
+        vec2 cs = rope[st.pos * half_hd + t];
+        float a = sv[t], b = sv[t + half_hd];
+        so[t] = a * cs.x - b * cs.y;
+        so[t + half_hd] = b * cs.x + a * cs.y;
+    }
+    barrier();
+    if (is_q) {
+        if (t < HD)
+            q[head * HD + t] = so[t];
+    } else if (t < half_hd) {
+        uint slot = (st.pos * NKV + head) * half_hd + t;
+        kc[slot] = packHalf2x16(vec2(so[2u * t], so[2u * t + 1u]));
+        vc[slot] = packHalf2x16(vec2(v[head * HD + 2u * t], v[head * HD + 2u * t + 1u]));
+    }
+}

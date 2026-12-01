@@ -1,0 +1,190 @@
+# openvino-vulkan-plugin
+
+An OpenVINO device plugin, device name `VULKAN`, that runs decoder LLMs on any Vulkan 1.2 GPU with its own GLSL
+compute kernels. At `compile_model` it lowers the OpenVINO graph to a small set of fused ops. It then records the whole
+decode step (all layers, every dispatch and barrier) **once** into one command buffer. Each token costs one
+`vkQueueSubmit` and one fence wait, with the token id and position passed in a small host-visible uniform buffer. Host
+work per token stays constant instead of growing with the number of ops, which matters most where the CPU is slow or
+emulated, for example in a browser through a Vulkan-to-WebGPU layer.
+
+It works with OpenVINO GenAI unchanged: `ov::genai::LLMPipeline(model_dir, "VULKAN")`.
+
+## Scope
+
+- Dense **Qwen3-family** decoder graphs as exported by optimum-intel (stateful, `ScaledDotProductAttention` +
+  `ReadValue`/`Assign` KV variables, SwiGLU MLP, per-head q/k RMSNorm, NeoX RoPE).
+- Weights, per linear layer:
+  - **int8** symmetric per output row (`--weight-format int8 --sym`), and/or
+  - **int4** symmetric per group (`--weight-format int4 --sym --group-size N`), with a group size that is a multiple
+    of 32 (unit-tested with 32, 64 and 128). int4 weights stay packed two per byte on the GPU.
+  The embedding / lm_head (tied or separate) must be int8 per-row.
+- Batch 1, greedy or sampled decoding done by the caller (GenAI); no beam search.
+
+Kernels: embedding gather, RMSNorm, int8 matvec, int4 group matvec (both with a fused residual add), fused
+gate/up/SwiGLU (int8, int4 or mixed), fused q/k-norm + RoPE + KV-cache store, decode attention with GQA and an online
+softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and keep to WebGPU's default limits: at most
+256 invocations per workgroup, a few KiB of shared memory, at most 7 storage buffers per kernel, storage bindings
+≤ 128 MiB (the embedding is split into row parts), and no NaN/Inf literals.
+
+## Limits (from the code)
+
+- Graphs that don't match the structure above fail at `compile_model` with `VULKAN: cannot lower this model: ...`.
+  `query_model` reports either all nodes or none.
+- `head_dim` must be even, ≤ 256, and `256 % (head_dim / 2) == 0` (e.g. 64, 128, 256). `n_head` must be a multiple of
+  `n_kv`. `hidden` and `ffn` must be multiples of 16. int8 row lengths must be multiples of 16; int4 group sizes
+  multiples of 32. No zero points (asymmetric weights).
+- Context: property `VULKAN_N_CTX` (default 4096, range 16 to 65536). The KV cache is f16, allocated up front:
+  `2 * layers * n_ctx * n_kv * head_dim * 2` bytes (448 MiB for Qwen3-0.6B at 4096). One layer's K or V cache must
+  fit one 128 MiB binding.
+- Inputs: `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx` must
+  be all zeros. Starting `position_ids` below the cached length rewinds the cache. Starting above it is an error.
+- Prefill runs the decode step once per prompt token (one submit each; the lm_head is skipped except where logits are
+  needed). There is no batched prefill yet.
+- Logits: `[1, 1, vocab]` when the model's logits are sliced to the last position (as GenAI does), else
+  `[1, n, vocab]` with every row computed.
+- `IVariableState::get_state` / `set_state` throw "not supported by VULKAN" (the KV cache lives on the GPU);
+  `reset()` works. `import_model` / `export_model` and remote contexts are not supported.
+- One infer request per compiled model holds the KV cache. Another request may take it over only by starting at
+  position 0.
+
+## Tested models
+
+| Model (Hugging Face repo @ commit) | Weights |
+|---|---|
+| `mlboydaisuke/Qwen3-0.6B-int8-sym-ov@83396b8a46063df2284efcda7c1f80a6d6caa5ee` | all linears int8 per-row |
+| `pawanpaudel93/Qwen3-0.6B-int4-sym-g64-r08-ov@e2396a35175e330a5972688249e0f02a146970a6` | 139 linears int4 group 64, 58 int8 per-row (backup precision), int8 embedding |
+
+## How it was verified
+
+1. **Kernel unit tests** (`kernel_test`): every kernel against a double-precision CPU reference on random tensors.
+   This includes the 2D dispatch grid, row-part embedding, the f16 KV store, attention over 1 to 701 positions, and
+   int4 g32/g64/g128 plus mixed int8/int4 gate/up. Prints `KERNELS PASS`.
+2. **OpenVINO runtime, CPU vs VULKAN** (`model_test`): four chat-templated prompts give the same token ids on CPU
+   (`INFERENCE_PRECISION_HINT=f32`, `DYNAMIC_QUANTIZATION_GROUP_SIZE=0`) and VULKAN, then 64 greedy steps.
+
+   | Model | Step-1 top-5 ids | Step-1 max abs logit diff | Greedy common prefix (CPU default KV) | Same with CPU `KV_CACHE_PRECISION=f32` |
+   |---|---|---|---|---|
+   | int8 | identical on all 4 prompts | 0.019, 0.015, 0.018, 0.018 | 46, 19, 63, 37 of 64 | 64 of 64 on all 4 (identical) |
+   | int4 | identical on all 4 prompts | 0.019, 0.020, 0.017, 0.018 | 1, 49, 38, 46 of 64 | 64 of 64 on all 4 (identical) |
+
+   The split points in the first column are not plugin errors. With the f32 hint alone, the CPU plugin still uses a
+   **u8-compressed KV cache** (`KV_CACHE_PRECISION` reports `u8`), and that compression alone changes its own
+   near-tie choices. Example, int4 prompt 1, step 2 after prefill + `<think>`:
+
+   | Device | Top-2 logits at step 2 |
+   |---|---|
+   | CPU, u8 KV | `\n\n` 28.81, `\n` 26.21 |
+   | CPU, f32 KV | `\n` 33.10, `\n\n` 16.59 |
+   | VULKAN | `\n` 33.10, `\n\n` 16.59 |
+
+   With an f32 KV cache on the CPU, greedy output is identical for all 64 steps on both models. `test/chatcheck.py`
+   repeats this for one prompt across several CPU configs and prints the first divergence with its logit margins.
+3. **OpenVINO GenAI** (`genai_test`): `LLMPipeline(model, "VULKAN")` on the same prompts, reusing one pipeline (the
+   state reset works), plus multi-turn chat through both `start_chat()` and `ChatHistory`. Prints `failures: 0` on
+   both models.
+
+## Measured performance
+
+- **Browser, Apple Silicon Mac**, through unkernel's kwvk (a Vulkan-to-WebGPU layer):
+  - Qwen3-0.6B int8: about **6.4 ms/token** decode (mean of 256 steps), 1 submit per token.
+  - Qwen3-0.6B int4: about **118 tokens/s** over a whole answer (a single measurement).
+- **lavapipe / llvmpipe** (Mesa's *software* rasterizer running on the CPU: not GPU speed, and it varies with host
+  load), on 8 vCPUs of an x86_64 VM:
+  - int8: 179 ms/token in one run; 317 ms/token in a later run on the same VM. int4: 299 ms/token in that later run.
+  - Host work per token was about 0.1 to 0.6 µs to write the step data, 6 to 12 µs to submit and 30 to 60 µs to read
+    the logits. All other time is the fence wait.
+
+## Build (Ubuntu 24.04, x86_64 host)
+
+Tested toolchain: Ubuntu 24.04, `g++` 13.3.0, `aarch64-linux-gnu-g++` 13.3.0, `glslc` from shaderc 2023.8
+(glslang 14.0.0), cmake 3.28.3, ninja 1.11.1, libvulkan-dev 1.3.275. Run from a work directory `$W`:
+
+```sh
+sudo apt-get install -y build-essential cmake ninja-build git curl glslc libvulkan-dev mesa-vulkan-drivers \
+    vulkan-tools g++-aarch64-linux-gnu qemu-user-static
+W=$PWD
+
+# 1. OpenVINO GenAI 2026.4.1 release archives (x86_64 to build and test, arm64 to cross-build), checksum-verified
+U=https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/2026.4.1/linux
+for A in openvino_genai_ubuntu24_2026.4.1.0_x86_64.tar.gz openvino_genai_ubuntu22_2026.4.1.0_arm64.tar.gz; do
+    curl -fsSL -o $A $U/$A && curl -fsSL -o $A.sha256 $U/$A.sha256 && sha256sum -c $A.sha256
+done
+#   expected: b8ba7b6e5ae7899e63e5e3c7f9d022ad8a4207247521e46c507f6f3ef23ea2c5  ..._x86_64.tar.gz
+#             78249e1fdd1706757150aa368e359f5f57a960b97445763b4e3235521059b8cd  ..._arm64.tar.gz
+mkdir -p ov-x86 ov-arm64
+tar -xzf openvino_genai_ubuntu24_2026.4.1.0_x86_64.tar.gz -C ov-x86 --strip-components=1
+tar -xzf openvino_genai_ubuntu22_2026.4.1.0_arm64.tar.gz -C ov-arm64 --strip-components=1
+
+# 2. Plugin developer-API headers from openvinotoolkit/openvino at tag 2026.4.1
+#    (= commit e213a14725769a6a2bf86fc86650aa78a9c05d3e, the release's source)
+git init -q ovsrc && git -C ovsrc remote add origin https://github.com/openvinotoolkit/openvino
+git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.4.1
+git -C ovsrc rev-parse "2026.4.1^{commit}"    # must print e213a14725769a6a2bf86fc86650aa78a9c05d3e
+git -C ovsrc -c advice.detachedHead=false checkout -q 2026.4.1 -- src/inference/dev_api src/core/dev_api \
+    src/common/util/include src/common/itt/include src/common/conditional_compilation/include
+
+# 3. arm64 Vulkan loader to link the cross build against (Debian trixie libvulkan1 1.4.309.0-1)
+curl -fsSL -o libvulkan1_arm64.deb \
+    https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan1_1.4.309.0-1_arm64.deb
+echo "f5f576d8b9e5703702a9f3254c8c5d130bef17da9db4aecd46ba86cec7a08930  libvulkan1_arm64.deb" | sha256sum -c
+dpkg-deb -x libvulkan1_arm64.deb vk-arm64
+
+# 4. Build (from the source tree)
+cd <source tree>
+OPENVINO_DIR=$W/ov-x86 OV_DEV_API_DIR=$W/ovsrc ./build-x86.sh build-x86
+OPENVINO_DIR=$W/ov-arm64 OV_DEV_API_DIR=$W/ovsrc \
+    VULKAN_ARM64_LIB=$W/vk-arm64/usr/lib/aarch64-linux-gnu/libvulkan.so.1 ./build-arm64.sh build-arm64
+```
+
+Outputs: `build-x86/libopenvino_vulkan_plugin.so` and `build-arm64/libopenvino_vulkan_plugin.stripped.so`. The build
+maps every absolute source, build and OpenVINO path to a relative name (`-ffile-prefix-map`), so that the `.so` holds no
+absolute paths and builds from different directories match. To check: `strings <plugin .so> | grep -E '^/(home|tmp|usr|opt)'`
+should print nothing, and two arm64 builds in different directories should give the same `sha256sum`.
+
+The arm64 plugin needs only `libopenvino.so.2641`, `libvulkan.so.1`, `libstdc++.so.6` (GCC 13 or newer),
+`libm.so.6`, `libgcc_s.so.1` and `libc.so.6` (glibc 2.38 or newer, e.g. Debian 13).
+
+## Install
+
+OpenVINO reads `plugins.xml` from the directory of the `libopenvino.so` it loaded. Put the plugin there and add one
+line inside `<plugins>`:
+
+```xml
+    <plugin name="VULKAN" location="libopenvino_vulkan_plugin.so"/>
+```
+
+`./stage.sh <openvino lib dir> <plugin .so>` does both, creating `plugins.xml` if it is missing. If that directory
+must not be modified, give `location` an absolute path to the plugin in a `plugins.xml` next to a copied or symlinked
+OpenVINO lib directory. A program can also call `ov::Core::register_plugin("<path>/libopenvino_vulkan_plugin.so",
+"VULKAN")` directly, as `model_test` does.
+
+## Use
+
+```cpp
+ov::genai::LLMPipeline pipe(model_dir, "VULKAN");            // or {{"VULKAN_N_CTX", "2048"}} as properties
+```
+
+- Property `VULKAN_N_CTX`: KV-cache length in tokens (default 4096). Unknown properties are accepted and ignored, with
+  one stderr note per key.
+- Environment `OV_VULKAN_VERBOSE=1`: per-`infer()` timing on stderr, with the host-side split per token (step write,
+  submit, fence wait, logits readback) and the submit count.
+- `compile_model` always logs one line: matched ops, hyperparameters, weight/KV/other buffer sizes, the number of
+  dispatches and barriers in the recorded step, and the compile time.
+
+## Tests
+
+On the x86 build (lavapipe is enough; `LD_LIBRARY_PATH` must reach OpenVINO's bundled TBB):
+
+```sh
+export LD_LIBRARY_PATH=$W/ov-x86/runtime/3rdparty/tbb/lib
+build-x86/kernel_test                                                  # KERNELS PASS
+build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64          # MODEL TEST PASS
+build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64 -1 kvf32 # CPU with f32 KV
+./stage.sh $W/ov-x86/runtime/lib/intel64 build-x86/libopenvino_vulkan_plugin.so
+build-x86/genai_test <model dir> CPU VULKAN                            # failures: 0
+python3 test/chatcheck.py <model dir> build-x86/libopenvino_vulkan_plugin.so out.json  # needs openvino, transformers
+```
+
+## License
+
+Apache-2.0, see `LICENSE` and `NOTICE`.

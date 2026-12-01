@@ -1,0 +1,112 @@
+// VULKAN: an OpenVINO device plugin that runs decoder LLM IRs (Qwen3 family, int8/int4 weights, stateful) with its
+// own Vulkan compute kernels. compile_model lowers the graph to a fixed set of fused ops (lower.hpp) and records the
+// whole decode step into one command buffer (engine.hpp); infer() replays it once per token.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "engine.hpp"
+#include "openvino/runtime/icompiled_model.hpp"
+#include "openvino/runtime/iplugin.hpp"
+#include "openvino/runtime/isync_infer_request.hpp"
+#include "openvino/runtime/ivariable_state.hpp"
+
+namespace ovvk {
+
+constexpr const char* kDevice = "VULKAN";
+constexpr const char* kNCtx = "VULKAN_N_CTX";
+
+void log(const std::string& msg);
+bool verbose();
+
+struct Config {
+    uint32_t n_ctx = 4096;
+    // Returns false for keys VULKAN does not use; those are accepted and ignored.
+    bool set(const std::string& key, const ov::Any& value);
+};
+
+class Plugin : public ov::IPlugin {
+public:
+    Plugin();
+    std::shared_ptr<ov::ICompiledModel> compile_model(const std::shared_ptr<const ov::Model>& model,
+                                                      const ov::AnyMap& properties) const override;
+    std::shared_ptr<ov::ICompiledModel> compile_model(const std::shared_ptr<const ov::Model>& model,
+                                                      const ov::AnyMap& properties,
+                                                      const ov::SoPtr<ov::IRemoteContext>& context) const override;
+    void set_property(const ov::AnyMap& properties) override;
+    ov::Any get_property(const std::string& name, const ov::AnyMap& arguments) const override;
+    ov::SoPtr<ov::IRemoteContext> create_context(const ov::AnyMap&) const override;
+    ov::SoPtr<ov::IRemoteContext> get_default_context(const ov::AnyMap&) const override;
+    std::shared_ptr<ov::ICompiledModel> import_model(std::istream&, const ov::AnyMap&) const override;
+    std::shared_ptr<ov::ICompiledModel> import_model(std::istream&, const ov::SoPtr<ov::IRemoteContext>&,
+                                                     const ov::AnyMap&) const override;
+    std::shared_ptr<ov::ICompiledModel> import_model(const ov::Tensor&, const ov::AnyMap&) const override;
+    std::shared_ptr<ov::ICompiledModel> import_model(const ov::Tensor&, const ov::SoPtr<ov::IRemoteContext>&,
+                                                     const ov::AnyMap&) const override;
+    ov::SupportedOpsMap query_model(const std::shared_ptr<const ov::Model>& model,
+                                    const ov::AnyMap& properties) const override;
+
+private:
+    Config m_cfg;
+};
+
+// The KV position of one infer request. The KV cache itself lives in the compiled model's Engine (one per compiled
+// model, as GenAI uses one request); a request whose cache was taken over by another request fails clearly.
+struct Session {
+    uint64_t id = 0;
+    uint32_t kv_len = 0;
+};
+
+class CompiledModel : public ov::ICompiledModel {
+public:
+    CompiledModel(const std::shared_ptr<const ov::Model>& model, const std::shared_ptr<const ov::IPlugin>& plugin,
+                  const Config& cfg);
+    void export_model(std::ostream&) const override;
+    std::shared_ptr<const ov::Model> get_runtime_model() const override;
+    void set_property(const ov::AnyMap& properties) override;
+    ov::Any get_property(const std::string& name) const override;
+
+    Config m_cfg;
+    std::string m_name;
+    bool m_last_only = false;
+    int64_t m_vocab = 0;
+    int m_ids = -1, m_pos = -1, m_beam = -1, m_mask = -1;  // input indices; -1 = the model has no such input
+    std::vector<std::string> m_variables;
+    std::unique_ptr<Engine> m_engine;
+    mutable std::mutex m_mu;        // one step at a time on the shared engine
+    mutable uint64_t m_owner = 0;   // Session::id whose tokens the KV cache holds
+    mutable uint64_t m_next_id = 1;
+
+protected:
+    std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;
+};
+
+class VariableState : public ov::IVariableState {
+public:
+    VariableState(const std::string& name, std::shared_ptr<Session> session);
+    void reset() override;
+    void set_state(const ov::SoPtr<ov::ITensor>& state) override;
+    ov::SoPtr<ov::ITensor> get_state() const override;
+
+private:
+    std::shared_ptr<Session> m_session;
+};
+
+class InferRequest : public ov::ISyncInferRequest {
+public:
+    explicit InferRequest(const std::shared_ptr<const CompiledModel>& model);
+    void infer() override;
+    std::vector<ov::SoPtr<ov::IVariableState>> query_state() const override;
+    std::vector<ov::ProfilingInfo> get_profiling_info() const override { return {}; }
+
+private:
+    std::shared_ptr<const CompiledModel> m_model;
+    std::shared_ptr<Session> m_session;
+    std::vector<ov::SoPtr<ov::IVariableState>> m_states;
+};
+
+}  // namespace ovvk

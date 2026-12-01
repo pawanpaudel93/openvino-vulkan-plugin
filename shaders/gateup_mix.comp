@@ -1,0 +1,75 @@
+#version 450
+// gateup.comp for models mixing weight formats (int4 exports keep some modules int8 as backup precision, so a layer
+// can have an int4 gate and an int8 up): h[r] = swish(gate_r . x) * (up_r . x), each weight either
+//   FMT 0: int8 per-row (scale per row, applied after the reduction), or
+//   FMT = group size (multiple of 32): int4 packed two per byte, scale per group (applied per 32-value step).
+// Used only when a layer has an int4 gate or up; int8-only models keep gateup.comp.
+#include "common.glsl"
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 3) readonly buffer WG { uvec4 wg[]; };
+layout(std430, binding = 4) readonly buffer WU { uvec4 wu[]; };
+layout(std430, binding = 5) readonly buffer S { float sc[]; };
+layout(std430, binding = 6) writeonly buffer H { float h[]; };
+#define IN      p.u0.x
+#define ROWS    p.u0.y
+#define SOFF_G  p.u0.z
+#define SOFF_U  p.u0.w
+#define FMT_G   p.u1.x
+#define FMT_U   p.u1.y
+const uint TPR = 32u;
+const uint RPW = 8u;
+shared float redg[256];
+shared float redu[256];
+
+float dot16(uvec4 q, uint xi) {
+    return dot(unpack_i8x4(q.x), x[xi]) + dot(unpack_i8x4(q.y), x[xi + 1u]) +
+           dot(unpack_i8x4(q.z), x[xi + 2u]) + dot(unpack_i8x4(q.w), x[xi + 3u]);
+}
+float dot32(uvec4 q, uint xi) {
+    ivec4 i = ivec4(q);
+    return dot(unpack_i4_lo(i.x), x[xi]) + dot(unpack_i4_hi(i.x), x[xi + 1u]) +
+           dot(unpack_i4_lo(i.y), x[xi + 2u]) + dot(unpack_i4_hi(i.y), x[xi + 3u]) +
+           dot(unpack_i4_lo(i.z), x[xi + 4u]) + dot(unpack_i4_hi(i.z), x[xi + 5u]) +
+           dot(unpack_i4_lo(i.w), x[xi + 6u]) + dot(unpack_i4_hi(i.w), x[xi + 7u]);
+}
+
+// GLSL cannot pass buffers to functions, hence a macro per weight binding
+#define ROW_DOT(W, FMT, SOFF, ACC)                                                       \
+    if (FMT == 0u) {                                                                     \
+        uint n16 = IN / 16u, base = row * n16;                                           \
+        for (uint j = lane; j < n16; j += TPR)                                           \
+            ACC += dot16(W[base + j], 4u * j);                                           \
+    } else {                                                                             \
+        uint n32 = IN / 32u, per = FMT / 32u, base = row * n32, sb = SOFF + row * (IN / FMT); \
+        for (uint j = lane; j < n32; j += TPR)                                           \
+            ACC += dot32(W[base + j], 8u * j) * sc[sb + j / per];                        \
+    }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % TPR;
+    uint row = wg_index() * RPW + t / TPR;
+    float ag = 0.0, au = 0.0;
+    if (row < ROWS) {
+        ROW_DOT(wg, FMT_G, SOFF_G, ag)
+        ROW_DOT(wu, FMT_U, SOFF_U, au)
+    }
+    redg[t] = ag;
+    redu[t] = au;
+    barrier();
+    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            redg[t] += redg[t + s];
+            redu[t] += redu[t + s];
+        }
+        barrier();
+    }
+    if (lane == 0u && row < ROWS) {
+        float g = (FMT_G == 0u ? sc[SOFF_G + row] : 1.0) * redg[t];
+        float u = (FMT_U == 0u ? sc[SOFF_U + row] : 1.0) * redu[t];
+        float sig = 1.0 / (1.0 + exp(clamp(-g, -80.0, 80.0)));
+        h[row] = g * sig * u;
+    }
+}
