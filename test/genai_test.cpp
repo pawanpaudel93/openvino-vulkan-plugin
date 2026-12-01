@@ -50,7 +50,13 @@ int main(int argc, char** argv) {
         std::printf("=== device %s\n", dev.c_str());
         std::fflush(stdout);
         try {
-            ov::genai::LLMPipeline pipe(model_dir, dev);
+            // CPU is the reference, so run it at full precision: with its defaults (reduced-precision inference,
+            // dynamic quantization, u8 KV cache) near-ties flip on the CPU side alone.
+            ov::AnyMap props;
+            if (dev == "CPU")
+                props = {{"INFERENCE_PRECISION_HINT", "f32"}, {"DYNAMIC_QUANTIZATION_GROUP_SIZE", "0"},
+                         {"KV_CACHE_PRECISION", "f32"}};
+            ov::genai::LLMPipeline pipe(model_dir, dev, props);
             auto tok = pipe.get_tokenizer();
             auto cfg = pipe.get_generation_config();
             cfg.max_new_tokens = 64;
