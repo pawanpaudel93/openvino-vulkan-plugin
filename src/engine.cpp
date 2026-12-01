@@ -143,8 +143,9 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     if (VkDeviceSize(scales.size()) * 4 > max_bind || VkDeviceSize(norms.size()) * 4 > max_bind)
         throw std::runtime_error("VULKAN: the weight scales (" + mib(VkDeviceSize(scales.size()) * 4) +
                                  ") or norm weights exceed one storage binding (" + mib(max_bind) + ")");
+    const vkrt::AttnPlan ap = vkrt::attn_plan(HD, NH, NKV, n_ctx);
     VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(hp.layers) + VkDeviceSize(scales.size() + norms.size()) * 4 +
-                        VkDeviceSize(n_ctx) * half * 8;
+                        VkDeviceSize(n_ctx) * half * 8 + ap.part_floats * 4;
     for (VkDeviceSize b : slab_size)
         need += b;
     const VkDeviceSize have = d.device_memory_bytes();
@@ -207,7 +208,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const vkrt::Kernel& k_mv = d.kernel("matvec");
     const vkrt::Kernel& k_gu = d.kernel("gateup");
     const vkrt::Kernel& k_rope = d.kernel("qkrope");
-    const vkrt::Kernel& k_attn = d.kernel("attn");
+    const vkrt::Kernel& k_attn = d.kernel("attn_split");
+    const vkrt::Kernel& k_merge = d.kernel("attn_merge");
+    // attention partials, reused by every layer (the merge reads them before the next layer's split writes them)
+    const Buffer* part = make("attn_part", ap.part_floats * 4);
     bool any_int4 = false;
     for (const Layer& l : M.layers)
         for (const Linear* x : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
@@ -267,10 +271,17 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         ds.push_back(z);
         Dispatch a;
         a.kernel = &k_attn;
-        a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.f[0] = M.attn_scale;
-        a.storage = {{q}, {kc[l]}, {vc[l]}, {att}};
-        a.groups = NH;
+        a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.u[3] = ap.splits;
+        a.params.u[4] = ap.heads_per_group, a.params.f[0] = M.attn_scale;
+        a.storage = {{q}, {kc[l]}, {vc[l]}, {part}};
+        a.groups = ap.split_workgroups;
         ds.push_back(a);
+        Dispatch mg;
+        mg.kernel = &k_merge;
+        mg.params = a.params;
+        mg.storage = {{part}, {att}};
+        mg.groups = NH;
+        ds.push_back(mg);
         linear(att, r.o, x, 1, true);  // x += o_proj(att): the residual add is fused
         rmsnorm(x, r.ffn_norm, xn);
         Dispatch g;

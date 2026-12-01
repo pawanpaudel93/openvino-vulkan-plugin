@@ -1,0 +1,129 @@
+#version 450
+// Decode attention, pass 1 of 2 ("split over keys"): the KV slots [0, st.pos] are cut into tiles of KT keys, and
+// workgroup (head group hg, split s) handles tiles s, s + NS, s + 2*NS, ... for the GW query heads of one KV head
+// (GQA: those heads share one read of each K/V tile). It writes, per query head and split, a partial result:
+// the running max M, the sum S of exp(score - M) and the unnormalized sum of exp(score - M) * V. attn_merge.comp
+// combines the NS partials of each head. One workgroup per head walking every key serially (the previous kernel)
+// left most of a GPU idle and made the cost per token grow steeply with the position.
+//
+// The grid is recorded once for the worst case (NS splits); splits with no tile at this position exit at once.
+// A K tile (KT keys x HD f16) is loaded into shared memory with consecutive invocations reading consecutive words
+// (coalesced), then the scores are computed from shared memory. f32 accumulation, f16 KV cache [slot][kv head][HD].
+// Sizes (also in vkrt::attn_plan, which must agree): KT = min(256, 4096 / HD); GW * KT <= 256; GW * HD/2 <= 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer Q { float q[]; };
+layout(std430, binding = 3) readonly buffer KC { uint kc[]; };
+layout(std430, binding = 4) readonly buffer VC { uint vc[]; };
+layout(std430, binding = 5) writeonly buffer PART { float part[]; };  // [head][split][M, S, acc[HD]]
+#define HD    p.u0.x
+#define NH    p.u0.y
+#define NKV   p.u0.z
+#define NS    p.u0.w
+#define GW    p.u1.x
+#define SCALE p.f0.x
+const float NEG = -1e30;
+const uint TILE = 2048u;           // K words (f16 pairs) per tile
+shared uint kt[2304];              // KT rows of HD/2 + 1 words (the pad word avoids bank conflicts); max at HD 16
+shared float qs[512];              // the GW query heads (GW * HD <= 512)
+shared float dpart[256];           // partial dot products
+shared float sc[256];              // scores of the tile, [g][key]
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint half_hd = HD / 2u;
+    uint qpk = NH / NKV;                   // query heads per KV head
+    uint hgn = (qpk + GW - 1u) / GW;       // head groups per KV head
+    uint wg = wg_index();
+    uint s = wg % NS, hg = wg / NS;
+    uint KT = min(256u, TILE / half_hd);
+    uint L = st.pos + 1u;
+    uint ntiles = (L + KT - 1u) / KT;
+    if (hg >= NKV * hgn || s >= ntiles)    // uniform per workgroup: the whole group leaves before any barrier
+        return;
+    uint kvh = hg / hgn;
+    uint g0 = (hg % hgn) * GW;
+    uint h0 = kvh * qpk + g0;
+    uint nq = min(GW, qpk - g0);
+    uint RW = half_hd + 1u;
+    for (uint i = t; i < nq * HD; i += 256u)
+        qs[i] = q[h0 * HD + i];
+    // scores: nq * KT dot products, P invocations each (P a power of two dividing HD/2)
+    uint ndots = nq * KT;
+    uint P = 1u;
+    while (P < half_hd && ndots * P * 2u <= 256u)
+        P *= 2u;
+    uint per = half_hd / P;
+    // V accumulation: invocation (key group kg, head g, pair pr) sums keys kg, kg + KG, ... of each tile
+    uint pr = t % half_hd, slot = t / half_hd;
+    uint KG = (256u / half_hd) / nq;
+    uint g = slot % nq, kg = slot / nq;
+    bool vact = kg < KG;
+    float M = NEG, S = 0.0;
+    vec2 acc = vec2(0.0);
+    for (uint ti = s; ti < ntiles; ti += NS) {
+        uint k0 = ti * KT;
+        for (uint i = t; i < KT * half_hd; i += 256u) {
+            uint r = i / half_hd, c = i % half_hd;
+            uint key = k0 + r;
+            kt[r * RW + c] = key < L ? kc[(key * NKV + kvh) * half_hd + c] : 0u;
+        }
+        barrier();  // also orders qs (first tile)
+        if (t < ndots * P) {
+            uint dt = t / P, j0 = (t % P) * per;
+            uint gq = dt / KT, r = dt % KT;
+            float d = 0.0;
+            for (uint j = j0; j < j0 + per; ++j) {
+                vec2 kk = unpackHalf2x16(kt[r * RW + j]);
+                d += qs[gq * HD + 2u * j] * kk.x + qs[gq * HD + 2u * j + 1u] * kk.y;
+            }
+            dpart[t] = d;
+        }
+        barrier();
+        if (t < ndots) {
+            float d = 0.0;
+            for (uint i = 0u; i < P; ++i)
+                d += dpart[t * P + i];
+            sc[t] = k0 + t % KT < L ? d * SCALE : NEG;
+        }
+        barrier();
+        // sc is rewritten only after the next tile's two barriers, so no barrier is needed after this block
+        if (vact) {
+            float tm = NEG;
+            for (uint r = 0u; r < KT; ++r)
+                tm = max(tm, sc[g * KT + r]);
+            float nM = max(M, tm);
+            float f = exp(M - nM);  // 0 on the first tile (M = -1e30), harmless: acc and S are 0 then
+            acc *= f;
+            S *= f;
+            M = nM;
+            uint n = min(KT, L - k0);
+            for (uint r = kg; r < n; r += KG) {
+                float pv = exp(sc[g * KT + r] - M);
+                S += pv;
+                acc += pv * unpackHalf2x16(vc[((k0 + r) * NKV + kvh) * half_hd + pr]);
+            }
+        }
+    }
+    // combine the key groups (kt is free now: reused as f32 scratch)
+    barrier();
+    kt[t] = floatBitsToUint(acc.x);
+    kt[256u + t] = floatBitsToUint(acc.y);
+    kt[512u + t] = floatBitsToUint(S);
+    barrier();
+    if (vact && kg == 0u) {
+        vec2 tot = vec2(0.0);
+        float ss = 0.0;
+        for (uint k2 = 0u; k2 < KG; ++k2) {
+            uint u = (k2 * nq + g) * half_hd + pr;  // invocation (k2, g, pr)
+            tot += vec2(uintBitsToFloat(kt[u]), uintBitsToFloat(kt[256u + u]));
+            ss += uintBitsToFloat(kt[512u + u]);
+        }
+        uint base = ((h0 + g) * NS + s) * (HD + 2u);
+        if (pr == 0u) {
+            part[base] = M;
+            part[base + 1u] = ss;
+        }
+        part[base + 2u + 2u * pr] = tot.x;
+        part[base + 3u + 2u * pr] = tot.y;
+    }
+}

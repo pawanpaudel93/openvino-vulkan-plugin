@@ -1,0 +1,43 @@
+#version 450
+// Decode attention, pass 2 of 2: one workgroup per query head merges the partials attn_split.comp wrote for the
+// splits that had a tile at this position: out = sum_s e^(M_s - M) acc_s / sum_s e^(M_s - M) S_s, M = max_s M_s.
+// Output: out[h*HD + d].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer PART { float part[]; };
+layout(std430, binding = 3) writeonly buffer O { float o[]; };
+#define HD p.u0.x
+#define NH p.u0.y
+#define NS p.u0.w
+const float NEG = -1e30;
+shared float w[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint h = wg_index();
+    if (h >= NH)
+        return;
+    uint KT = min(256u, 2048u / (HD / 2u));  // as in attn_split.comp
+    uint L = st.pos + 1u;
+    uint nact = min(NS, (L + KT - 1u) / KT);  // splits that had at least one tile
+    uint stride = HD + 2u;
+    uint base = h * NS * stride;
+    if (t < nact)
+        w[t] = part[base + t * stride];
+    barrier();
+    float m = NEG;
+    for (uint s = 0u; s < nact; ++s)
+        m = max(m, w[s]);
+    barrier();
+    if (t < nact)
+        w[t] = exp(w[t] - m);
+    barrier();
+    if (t < HD) {
+        float acc = 0.0, sum = 0.0;
+        for (uint s = 0u; s < nact; ++s) {
+            float ws = w[s];
+            sum += ws * part[base + s * stride + 1u];
+            acc += ws * part[base + s * stride + 2u + t];
+        }
+        o[h * HD + t] = acc / sum;
+    }
+}

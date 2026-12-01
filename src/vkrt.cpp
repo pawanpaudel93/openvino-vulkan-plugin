@@ -23,8 +23,11 @@ const uint32_t kSpvGateup[] = {
 const uint32_t kSpvQkrope[] = {
 #include "qkrope.spv.inc"
 };
-const uint32_t kSpvAttn[] = {
-#include "attn.spv.inc"
+const uint32_t kSpvAttnSplit[] = {
+#include "attn_split.spv.inc"
+};
+const uint32_t kSpvAttnMerge[] = {
+#include "attn_merge.spv.inc"
 };
 const uint32_t kSpvMatvecQ4[] = {
 #include "matvec_q4.spv.inc"
@@ -43,7 +46,8 @@ struct Embedded {
 const Embedded kEmbedded[] = {
     {"embed", kSpvEmbed, sizeof kSpvEmbed, 3},       {"rmsnorm", kSpvRmsnorm, sizeof kSpvRmsnorm, 3},
     {"matvec", kSpvMatvec, sizeof kSpvMatvec, 4},    {"gateup", kSpvGateup, sizeof kSpvGateup, 5},
-    {"qkrope", kSpvQkrope, sizeof kSpvQkrope, 7},    {"attn", kSpvAttn, sizeof kSpvAttn, 4},
+    {"qkrope", kSpvQkrope, sizeof kSpvQkrope, 7},    {"attn_split", kSpvAttnSplit, sizeof kSpvAttnSplit, 4},
+    {"attn_merge", kSpvAttnMerge, sizeof kSpvAttnMerge, 2},
     {"matvec_q4", kSpvMatvecQ4, sizeof kSpvMatvecQ4, 4}, {"gateup_mix", kSpvGateupMix, sizeof kSpvGateupMix, 5},
 };
 
@@ -88,7 +92,8 @@ std::string Device::unsuitable(VkPhysicalDevice pd) {
     need(l.maxPerStageDescriptorStorageBuffers >= kMaxStorageBindings,
          std::to_string(kMaxStorageBindings) + " storage buffers per stage");
     need(l.maxPerStageDescriptorUniformBuffers >= 2, "2 uniform buffers per stage");
-    need(l.maxComputeSharedMemorySize >= 8192, "8 KiB of workgroup shared memory");
+    need(l.maxComputeSharedMemorySize >= kSharedBytes,
+         std::to_string(kSharedBytes) + " bytes of workgroup shared memory");
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, nullptr);
     std::vector<VkQueueFamilyProperties> qf(nq);

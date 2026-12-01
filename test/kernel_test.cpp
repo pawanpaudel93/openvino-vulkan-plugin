@@ -257,7 +257,9 @@ void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx,
         }
 }
 
-void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos) {
+// Split attention (attn_split + attn_merge) as the engine records it, at one position. `splits` > 0 overrides the
+// plan's split count (to check the merge with 1 split and uneven tile-to-split assignments).
+void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos, uint32_t splits = 0) {
     auto q = randf(nh * hd, -1, 1);
     std::vector<uint16_t> kc(size_t(n_ctx) * nkv * hd), vc(kc.size());
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -266,12 +268,25 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
     const float scale = 1.f / std::sqrt(float(hd));
     const Buffer *bq = c.buf("q", q), *bk = c.buf("kc", kc), *bv = c.buf("vc", vc);
     const Buffer* bo = c.buf("o", nullptr, nh * hd * 4);
+    AttnPlan ap = attn_plan(hd, nh, nkv, n_ctx);
+    if (splits) {
+        ap.splits = splits;
+        ap.split_workgroups = nkv * ap.groups_per_kv * splits;
+        ap.part_floats = uint64_t(nh) * splits * (hd + 2);
+    }
+    const Buffer* bp = c.buf("part", nullptr, ap.part_floats * 4);
     Dispatch d;
-    d.kernel = &c.dev.kernel("attn");
-    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.f[0] = scale;
-    d.storage = {{bq}, {bk}, {bv}, {bo}};
-    d.groups = nh;
-    c.run({d}, 0, pos);
+    d.kernel = &c.dev.kernel("attn_split");
+    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.u[3] = ap.splits;
+    d.params.u[4] = ap.heads_per_group, d.params.f[0] = scale;
+    d.storage = {{bq}, {bk}, {bv}, {bp}};
+    d.groups = ap.split_workgroups;
+    Dispatch m;
+    m.kernel = &c.dev.kernel("attn_merge");
+    m.params = d.params;
+    m.storage = {{bp}, {bo}};
+    m.groups = nh;
+    c.run({d, m}, 0, pos);
     std::vector<double> want;
     const uint32_t L = pos + 1;
     for (uint32_t h = 0; h < nh; ++h) {
@@ -295,7 +310,9 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
             want.push_back(acc / sum);
         }
     }
-    report(("attention hd" + std::to_string(hd) + " (kv_len " + std::to_string(L) + ")").c_str(), c.get<float>(bo, nh * hd), want, 1e-5);
+    const std::string name = "attention hd" + std::to_string(hd) + " " + std::to_string(nh) + "/" +
+                             std::to_string(nkv) + " kv_len " + std::to_string(L) + " ns " + std::to_string(ap.splits);
+    report(name.c_str(), c.get<float>(bo, nh * hd), want, 1e-5);
 }
 
 // A test weight in either format: group 0 = int8 per-row, else int4 grouped (packed two per byte, element 2b in
@@ -405,11 +422,26 @@ int main() {
         test_attn(c, 128, 16, 8, 1024, 0);
         test_attn(c, 128, 16, 8, 1024, 200);
         test_attn(c, 128, 16, 8, 1024, 700);
+        // Qwen3-0.6B shape at n_ctx 4096: tile edges (32 keys), split edges (32 splits x 32 keys = 1024) and long
+        // contexts up to the last slot
+        for (uint32_t pos : {1u, 31u, 32u, 255u, 256u, 257u, 1000u, 1023u, 1024u, 2857u, 4095u})
+            test_attn(c, 128, 16, 8, 4096, pos);
+        test_attn(c, 128, 16, 8, 4096, 2857, 1);   // one split: the merge passes one partial through
+        test_attn(c, 128, 16, 8, 4096, 2857, 7);   // tiles spread unevenly over the splits
+        test_attn(c, 128, 40, 8, 1024, 900);      // 5 query heads per KV head: head groups of 4 and 1
+        test_attn(c, 128, 8, 8, 1024, 900);       // no GQA
+        test_attn(c, 128, 16, 8, 1000, 999);      // n_ctx not a multiple of the tile
         // the other head sizes the kernels support (256 % (head_dim / 2) == 0)
         test_qkrope(c, 64, 8, 4, 64, 21);
         test_qkrope(c, 256, 8, 2, 64, 33);
         test_attn(c, 64, 8, 4, 1024, 300);
         test_attn(c, 256, 8, 2, 1024, 300);
+        for (uint32_t pos : {0u, 255u, 256u, 257u, 2857u, 4095u}) {
+            test_attn(c, 64, 8, 4, 4096, pos);
+            test_attn(c, 256, 8, 2, 4096, pos);
+        }
+        test_attn(c, 64, 32, 4, 2048, 1500);      // 8 query heads per KV head (head groups of 4)
+        test_attn(c, 256, 16, 2, 2048, 1500);     // 8 query heads per KV head (head groups of 2)
         // int4 (symmetric, per group), as in the int4-sym-g64 export: q_proj 1024->2048, down 3072->1024 +=
         test_matvec_q4(c, 1024, 2048, 64, 0, "matvec int4 g64 1024->2048");
         test_matvec_q4(c, 3072, 1024, 64, 1, "matvec int4 g64 3072->1024 +=");

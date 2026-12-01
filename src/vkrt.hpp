@@ -7,6 +7,7 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -20,6 +21,34 @@ namespace vkrt {
 constexpr VkDeviceSize kMaxBinding = 128ull << 20;
 // The most storage buffers one kernel binds (qkrope.comp: 7); devices must allow this many per stage.
 constexpr uint32_t kMaxStorageBindings = 7;
+// The most workgroup shared memory one kernel uses (attn_split.comp: 2304 + 512 + 256 + 256 words); devices must
+// allow this much. WebGPU's default maxComputeWorkgroupStorageSize is 16384.
+constexpr uint32_t kSharedBytes = (2304 + 512 + 256 + 256) * 4;
+
+// How decode attention is split (attn_split.comp + attn_merge.comp; the shaders derive the same tile size from HD).
+// KV slots are cut into tiles of `tile_keys`; each workgroup of attn_split serves `heads_per_group` query heads of one
+// KV head and the tiles s, s + splits, ... of its split s. `splits` is fixed at record time: enough workgroups to
+// fill a GPU (~256) at long contexts, never more than the tiles n_ctx holds; at short contexts the unused splits
+// exit at once. `part_floats` sizes the partial-result buffer: [n_head][splits][2 + head_dim].
+struct AttnPlan {
+    uint32_t tile_keys = 0, heads_per_group = 0, groups_per_kv = 0, splits = 0;
+    uint32_t split_workgroups = 0;  // attn_split grid
+    uint64_t part_floats = 0;
+};
+inline AttnPlan attn_plan(uint32_t head_dim, uint32_t n_head, uint32_t n_kv, uint32_t n_ctx) {
+    AttnPlan a;
+    const uint32_t half = head_dim / 2, qpk = n_head / n_kv;
+    a.tile_keys = std::min<uint32_t>(256, 2048 / half);
+    // one invocation per score (heads x tile keys) and per output pair (heads x half) must fit 256 invocations
+    a.heads_per_group = std::min({qpk, 256 / half, 256 / a.tile_keys});
+    a.groups_per_kv = (qpk + a.heads_per_group - 1) / a.heads_per_group;
+    const uint32_t groups = n_kv * a.groups_per_kv;
+    const uint32_t max_tiles = (n_ctx + a.tile_keys - 1) / a.tile_keys;
+    a.splits = std::max<uint32_t>(1, std::min<uint32_t>({256, (256 + groups - 1) / groups, max_tiles}));
+    a.split_workgroups = groups * a.splits;
+    a.part_floats = uint64_t(n_head) * a.splits * (head_dim + 2);
+    return a;
+}
 
 struct Buffer {
     VkBuffer buf = VK_NULL_HANDLE;
