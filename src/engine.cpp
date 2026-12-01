@@ -32,6 +32,11 @@ std::string mib(VkDeviceSize b) {
     return s.str();
 }
 
+// Prompt tokens per prefill run. Each linear reads its weights once per run, so larger chunks read them less often;
+// the matmul tiles are 64 tokens wide, so a multiple of 64 wastes nothing on full chunks. Chosen by measurement
+// (README "Measured performance").
+constexpr uint32_t kChunk = 64;
+
 }  // namespace
 
 Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
@@ -144,8 +149,16 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         throw std::runtime_error("VULKAN: the weight scales (" + mib(VkDeviceSize(scales.size()) * 4) +
                                  ") or norm weights exceed one storage binding (" + mib(max_bind) + ")");
     const vkrt::AttnPlan ap = vkrt::attn_plan(HD, NH, NKV, n_ctx);
+    // Batched prefill (pf_attn.comp needs head_dim % 8 == 0): activations for a chunk of T tokens, each buffer
+    // within one storage binding; T shrinks for very wide models.
+    uint32_t T = HD % 8 == 0 ? kChunk : 0;
+    const VkDeviceSize widest = 4 * VkDeviceSize(std::max({H, F, NH * HD}));
+    while (T > 0 && VkDeviceSize(T) * widest > max_bind)
+        T /= 2;
+    const VkDeviceSize pf_bytes =
+        T ? VkDeviceSize(T) * 4 * (2 * H + 2 * NH * HD + 2 * NKV * HD + F) + VkDeviceSize(H) * 4 : 0;
     VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(hp.layers) + VkDeviceSize(scales.size() + norms.size()) * 4 +
-                        VkDeviceSize(n_ctx) * half * 8 + ap.part_floats * 4;
+                        VkDeviceSize(n_ctx) * half * 8 + ap.part_floats * 4 + pf_bytes;
     for (VkDeviceSize b : slab_size)
         need += b;
     const VkDeviceSize have = d.device_memory_bytes();
@@ -307,6 +320,98 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     std::vector<Dispatch> pre(ds.begin(), ds.begin() + n_prefill);
     m_prefill = std::make_unique<vkrt::Program>(d, m_step, pre, nullptr);
 
+    // ---- batched prefill: the same layers for a chunk of up to T prompt tokens, recorded once. Its own activation
+    // buffers ([T][...]); only the weights and the KV cache are shared with the decode programs.
+    if (T) {
+        const vkrt::Kernel& p_embed = d.kernel("pf_embed");
+        const vkrt::Kernel& p_norm = d.kernel("pf_rmsnorm");
+        const vkrt::Kernel& p_mm = d.kernel("pf_mm");
+        const vkrt::Kernel& p_rope = d.kernel("pf_qkrope");
+        const vkrt::Kernel& p_attn = d.kernel("pf_attn");
+        const Buffer* px = make("pf_x", VkDeviceSize(T) * H * 4);
+        const Buffer* pxn = make("pf_xn", VkDeviceSize(T) * H * 4);
+        const Buffer* pq = make("pf_q", VkDeviceSize(T) * NH * HD * 4);
+        const Buffer* pk = make("pf_k", VkDeviceSize(T) * NKV * HD * 4);
+        const Buffer* pv = make("pf_v", VkDeviceSize(T) * NKV * HD * 4);
+        const Buffer* patt = make("pf_att", VkDeviceSize(T) * NH * HD * 4);
+        const Buffer* ph = make("pf_h", VkDeviceSize(T) * F * 4);
+        const Buffer* pxl = make("pf_xlast", VkDeviceSize(H) * 4);  // the final norm of the row whose logits are read
+        m_ids = d.create_buffer("pf_ids", VkDeviceSize(T) * 4, Device::Mem::HostUpload, storage);
+        const uint32_t tok_tiles = (T + 63) / 64;  // pf_mm tiles: 64 rows x 64 tokens
+        std::vector<Dispatch> pf;
+        auto norm = [&](const Buffer* in, uint32_t w_off, const Buffer* out) {
+            Dispatch z;
+            z.kernel = &p_norm;
+            z.params.u[0] = H, z.params.u[1] = w_off, z.params.u[2] = 0, z.params.f[0] = eps;
+            z.storage = {{in}, {b_norms}, {out}};
+            z.groups = T;
+            pf.push_back(z);
+        };
+        // mode 0 store, 1 add (the residual), 2 SwiGLU into the gate's output
+        auto mm = [&](const Buffer* in, const Lin& l, const Buffer* out, uint32_t mode, bool barrier) {
+            Dispatch z;
+            z.kernel = &p_mm;
+            z.params.u[0] = l.cols, z.params.u[1] = l.rows, z.params.u[3] = l.scale_off, z.params.u[4] = mode;
+            z.params.u[5] = l.group;
+            z.storage = {{in}, W(l.item), {b_scales}, {out}};
+            z.groups = (l.rows + 63) / 64 * tok_tiles;
+            z.barrier_after = barrier;
+            pf.push_back(z);
+        };
+        for (size_t i = 0; i < embed_parts.size(); ++i) {
+            Dispatch z;
+            z.kernel = &p_embed;
+            z.params.u[0] = embed_parts[i].row_begin, z.params.u[1] = embed_parts[i].rows, z.params.u[2] = H;
+            z.params.u[3] = embed_soff;
+            z.storage = {W(embed_parts[i].item), {b_scales}, {&m_ids}, {px}};
+            z.groups = T;
+            z.barrier_after = i + 1 == embed_parts.size();  // parts write disjoint rows
+            pf.push_back(z);
+        }
+        const uint32_t bq = 2048 / HD;  // pf_attn: query tokens per workgroup
+        for (size_t l = 0; l < lrefs.size(); ++l) {
+            const LayerRefs& r = lrefs[l];
+            norm(px, r.attn_norm, pxn);
+            mm(pxn, r.q, pq, 0, false);  // q, k, v only read xn
+            mm(pxn, r.k, pk, 0, false);
+            mm(pxn, r.v, pv, 0, true);
+            Dispatch z;
+            z.kernel = &p_rope;
+            z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = NKV, z.params.u[3] = r.q_norm;
+            z.params.u[4] = r.k_norm, z.params.f[0] = eps;
+            z.storage = {{pq}, {pk}, {pv}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
+            z.groups = T * (NH + NKV);
+            pf.push_back(z);
+            Dispatch a;
+            a.kernel = &p_attn;
+            a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.f[0] = M.attn_scale;
+            a.storage = {{pq}, {kc[l]}, {vc[l]}, {patt}};
+            a.groups = NH * ((T + bq - 1) / bq);
+            pf.push_back(a);
+            mm(patt, r.o, px, 1, true);  // x += o_proj(att)
+            norm(px, r.ffn_norm, pxn);
+            mm(pxn, r.gate, ph, 0, true);
+            mm(pxn, r.up, ph, 2, true);   // h = swish(gate) * up
+            mm(ph, r.down, px, 1, true);  // x += down_proj(h)
+        }
+        m_pf_chunk = std::make_unique<vkrt::Program>(d, m_step, pf, nullptr);
+
+        // logits for one chunk row (Step.row): the final norm of that row, then the decode step's lm_head dispatches
+        // rebound to read it
+        std::vector<Dispatch> lg;
+        Dispatch z;
+        z.kernel = &p_norm;
+        z.params.u[0] = H, z.params.u[1] = final_norm_off, z.params.u[2] = 1, z.params.f[0] = eps;
+        z.storage = {{px}, {b_norms}, {pxl}};
+        lg.push_back(z);
+        for (size_t i = ds.size() - lm_parts.size(); i < ds.size(); ++i) {
+            lg.push_back(ds[i]);
+            lg.back().storage[0] = {pxl};
+        }
+        m_pf_logits = std::make_unique<vkrt::Program>(d, m_step, lg, &m_logits);
+        m_chunk = T;
+    }
+
     VkDeviceSize other = 0;
     for (const Buffer& b : m_buffers)
         other += b.size;
@@ -317,7 +422,13 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
       << slabs.size() << " buffers (embedding/lm_head in " << embed_parts.size() << " parts), KV cache f16 "
       << mib(2 * kv_bytes * hp.layers) << ", other " << mib(other) << ", logits " << mib(m_logits.size)
       << "; decode step = 1 command buffer, " << m_full->n_dispatches() << " dispatches, " << m_full->n_barriers()
-      << " barriers (prefill variant " << m_prefill->n_dispatches() << "); upload+record " << secs << " s";
+      << " barriers (prefill variant " << m_prefill->n_dispatches() << "); ";
+    if (m_chunk)
+        s << "batched prefill: " << m_chunk << " tokens per run, " << m_pf_chunk->n_dispatches() << " dispatches, "
+          << m_pf_chunk->n_barriers() << " barriers; ";
+    else
+        s << "no batched prefill (head_dim % 8 != 0); ";
+    s << "upload+record " << secs << " s";
     m_summary = s.str();
 }
 
@@ -329,7 +440,10 @@ Engine::~Engine() {
 void Engine::release() {
     m_full.reset();
     m_prefill.reset();
+    m_pf_chunk.reset();
+    m_pf_logits.reset();
     if (m_dev) {
+        m_dev->destroy_buffer(m_ids);
         for (auto& b : m_buffers)
             m_dev->destroy_buffer(b);
         m_buffers.clear();
@@ -346,9 +460,13 @@ void Engine::step(int32_t token, uint32_t pos, float* logits) {
     if (pos >= m_n_ctx)
         throw std::runtime_error("VULKAN: position " + std::to_string(pos) + " >= n_ctx " + std::to_string(m_n_ctx) +
                                  " (set property VULKAN_N_CTX)");
-    vkrt::Program& prog = logits ? *m_full : *m_prefill;
+    run(logits ? *m_full : *m_prefill, vkrt::Step{uint32_t(token), pos, 0, 0}, logits);
+    ++timing.tokens;
+}
+
+// One submit of `prog` with `st` in the Step buffer; with `logits`, the logits are copied out after the wait.
+void Engine::run(vkrt::Program& prog, const vkrt::Step& st, float* logits) {
     auto t = Clock::now();
-    const vkrt::Step st{uint32_t(token), pos, 0, 0};
     std::memcpy(m_step.map, &st, sizeof st);  // host-coherent: visible to the submit below
     timing.write_us += us_since(t);
     t = Clock::now();
@@ -369,8 +487,36 @@ void Engine::step(int32_t token, uint32_t pos, float* logits) {
         std::memcpy(logits, m_logits.map, size_t(m_hp.vocab) * 4);
         timing.read_us += us_since(t);
     }
-    ++timing.tokens;
     ++timing.submits;
 }
+
+void Engine::prefill(const int32_t* tokens, uint32_t count, uint32_t p0) {
+    if (!m_chunk || count == 0 || count > m_chunk)
+        throw std::runtime_error("VULKAN: prefill of " + std::to_string(count) + " tokens (chunk size " +
+                                 std::to_string(m_chunk) + ")");
+    if (uint64_t(p0) + count > m_n_ctx)
+        throw std::runtime_error("VULKAN: positions " + std::to_string(p0) + ".." + std::to_string(p0 + count - 1) +
+                                 " exceed n_ctx " + std::to_string(m_n_ctx) + " (set property VULKAN_N_CTX)");
+    const auto t = Clock::now();
+    auto* ids = static_cast<uint32_t*>(m_ids.map);  // host-coherent, like the Step buffer
+    for (uint32_t i = 0; i < count; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= m_hp.vocab)
+            throw std::runtime_error("VULKAN: token id " + std::to_string(tokens[i]) + " out of range [0, " +
+                                     std::to_string(m_hp.vocab) + ")");
+        ids[i] = uint32_t(tokens[i]);
+    }
+    timing.write_us += us_since(t);
+    run(*m_pf_chunk, vkrt::Step{0, p0, count, 0}, nullptr);
+    timing.tokens += count;
+    ++timing.chunks;
+}
+
+void Engine::prefill_logits(uint32_t row, float* logits) {
+    if (!m_chunk || row >= m_chunk)
+        throw std::runtime_error("VULKAN: prefill logits row " + std::to_string(row) + " (chunk size " +
+                                 std::to_string(m_chunk) + ")");
+    run(*m_pf_logits, vkrt::Step{0, 0, 0, row}, logits);
+}
+
 
 }  // namespace ovvk

@@ -44,6 +44,10 @@ bool Config::set(const std::string& key, const ov::Any& value) {
 
 namespace {
 
+// Inputs of at least this many tokens use the batched prefill program (fewer: one decode step per token). Chosen by
+// measurement (README "Measured performance").
+constexpr int64_t kMinBatched = 2;
+
 // GenAI and Core pass generic keys (performance hints, cache dir, ...). They mean nothing here; say so once per key.
 void note_ignored(const std::string& key) {
     static std::mutex mu;
@@ -420,22 +424,49 @@ void InferRequest::infer() {
     s.kv_len = uint32_t(p0);
     Engine& e = *cm.m_engine;
     const StepTiming before = e.timing;
-    for (int64_t i = 0; i < n; ++i) {
-        const bool want = !last_only || i == n - 1;
-        e.step(int32_t(ids[size_t(i)]), uint32_t(p0 + i), want ? dst + (last_only ? 0 : i) * V : nullptr);
-        s.kv_len = uint32_t(p0 + i + 1);
+    const int64_t T = e.chunk();
+    if (T > 0 && n >= kMinBatched) {
+        // batched prefill: ceil(n / T) chunk runs, then the final norm + lm_head only for the rows whose logits are
+        // returned (the last one when GenAI slices to the last position; every row otherwise)
+        const std::vector<int32_t> ids32(ids.begin(), ids.end());  // range-checked above
+        for (int64_t i = 0; i < n; i += T) {
+            const uint32_t cnt = uint32_t(std::min(T, n - i));
+            e.prefill(ids32.data() + i, cnt, uint32_t(p0 + i));
+            s.kv_len = uint32_t(p0 + i + cnt);
+            if (!last_only)
+                for (uint32_t r = 0; r < cnt; ++r)
+                    e.prefill_logits(r, dst + (i + r) * V);
+            else if (i + cnt == n)
+                e.prefill_logits(cnt - 1, dst);
+        }
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            const bool want = !last_only || i == n - 1;
+            e.step(int32_t(ids[size_t(i)]), uint32_t(p0 + i), want ? dst + (last_only ? 0 : i) * V : nullptr);
+            s.kv_len = uint32_t(p0 + i + 1);
+        }
     }
     if (verbose()) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const StepTiming& t = e.timing;
         const double k = double(t.tokens - before.tokens);
-        char line[320];
-        std::snprintf(line, sizeof line,
-                      "infer: %lld tokens at pos %lld, %.1f ms (%.2f ms/token); per token: write %.1f us, submit "
-                      "%.1f us, wait %.2f ms, readback %.1f us; %llu submits",
-                      (long long)n, (long long)p0, ms, ms / k, (t.write_us - before.write_us) / k,
-                      (t.submit_us - before.submit_us) / k, (t.wait_us - before.wait_us) / k / 1000.0,
-                      (t.read_us - before.read_us) / k, (unsigned long long)(t.submits - before.submits));
+        char line[640];
+        int len = std::snprintf(line, sizeof line,
+                                "infer: %lld tokens at pos %lld, %.1f ms (%.2f ms/token); per token: write %.1f us, "
+                                "submit %.1f us, wait %.2f ms, readback %.1f us; %llu submits",
+                                (long long)n, (long long)p0, ms, ms / k, (t.write_us - before.write_us) / k,
+                                (t.submit_us - before.submit_us) / k, (t.wait_us - before.wait_us) / k / 1000.0,
+                                (t.read_us - before.read_us) / k, (unsigned long long)(t.submits - before.submits));
+        if (const uint64_t c = t.chunks - before.chunks; c > 0 && len > 0 && size_t(len) < sizeof line) {
+            // the same totals per prefill chunk (its share of the logits submits included)
+            const double kc = double(c);
+            std::snprintf(line + len, sizeof line - size_t(len),
+                          "; batched prefill: %llu chunks of <= %lld tokens, %.1f ms/chunk; per chunk: write %.1f us, "
+                          "submit %.1f us, wait %.2f ms, readback %.1f us",
+                          (unsigned long long)c, (long long)T, ms / kc, (t.write_us - before.write_us) / kc,
+                          (t.submit_us - before.submit_us) / kc, (t.wait_us - before.wait_us) / kc / 1000.0,
+                          (t.read_us - before.read_us) / kc);
+        }
         log(line);
     }
 }
