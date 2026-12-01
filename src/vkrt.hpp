@@ -18,6 +18,8 @@ namespace vkrt {
 // The largest range bound to one storage binding. WebGPU's default maxStorageBufferBindingSize (what kwvk exposes in
 // the browser) is 128 MiB, so weights are packed into buffers no larger than this even where the driver allows more.
 constexpr VkDeviceSize kMaxBinding = 128ull << 20;
+// The most storage buffers one kernel binds (qkrope.comp: 7); devices must allow this many per stage.
+constexpr uint32_t kMaxStorageBindings = 7;
 
 struct Buffer {
     VkBuffer buf = VK_NULL_HANDLE;
@@ -89,9 +91,15 @@ public:
     VkDeviceSize storage_align() const;
     VkDeviceSize uniform_align() const;
     VkDeviceSize allocated_bytes() const { return m_allocated; }
+    // the size of the largest device-local memory heap (the largest heap when none is device-local)
+    VkDeviceSize device_memory_bytes() const;
     VkCommandPool pool() const { return m_pool; }
 
 private:
+    static std::string unsuitable(VkPhysicalDevice pd);
+    void init();
+    void release();
+    void destroy_kernel(Kernel& k);
     uint32_t find_memory(uint32_t type_bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags prefer,
                          VkMemoryPropertyFlags* got) const;
     // Records `rec` into a one-off command buffer, submits it and waits.
@@ -128,6 +136,9 @@ public:
     size_t n_barriers() const { return m_n_barriers; }
 
 private:
+    void init(const Buffer& step, const std::vector<Dispatch>& dispatches, const Buffer* readback);
+    void release();
+
     Device& m_dev;
     Buffer m_params;
     VkDescriptorPool m_dpool = VK_NULL_HANDLE;

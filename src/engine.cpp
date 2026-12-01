@@ -35,6 +35,16 @@ std::string mib(VkDeviceSize b) {
 }  // namespace
 
 Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
+    // A throw part-way leaves buffers and programs that must go before the device does (no destructor runs).
+    try {
+        build(M, n_ctx);
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+void Engine::build(const Lowered& M, uint32_t n_ctx) {
     using vkrt::Buffer;
     using vkrt::Device;
     using vkrt::Dispatch;
@@ -122,6 +132,27 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
         it.off = off;
         slab_size.back() = off + it.bytes;
     }
+    // ---- sizes, checked before anything large is allocated or uploaded
+    const uint32_t H = uint32_t(hp.hidden), HD = uint32_t(hp.head_dim), NH = uint32_t(hp.n_head),
+                   NKV = uint32_t(hp.n_kv), F = uint32_t(hp.ffn);
+    const uint32_t half = uint32_t(hp.head_dim / 2);
+    const VkDeviceSize kv_bytes = VkDeviceSize(n_ctx) * NKV * HD * 2;  // per layer, K or V, f16 [n_ctx][n_kv][hd]
+    if (kv_bytes > max_bind)
+        throw std::runtime_error("VULKAN: KV cache of one layer (" + mib(kv_bytes) +
+                                 ") exceeds one storage binding (" + mib(max_bind) + "); lower VULKAN_N_CTX");
+    if (VkDeviceSize(scales.size()) * 4 > max_bind || VkDeviceSize(norms.size()) * 4 > max_bind)
+        throw std::runtime_error("VULKAN: the weight scales (" + mib(VkDeviceSize(scales.size()) * 4) +
+                                 ") or norm weights exceed one storage binding (" + mib(max_bind) + ")");
+    VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(hp.layers) + VkDeviceSize(scales.size() + norms.size()) * 4 +
+                        VkDeviceSize(n_ctx) * half * 8;
+    for (VkDeviceSize b : slab_size)
+        need += b;
+    const VkDeviceSize have = d.device_memory_bytes();
+    if (need > have)
+        throw std::runtime_error("VULKAN: the model needs " + mib(need) + " of device memory (KV cache " +
+                                 mib(2 * kv_bytes * VkDeviceSize(hp.layers)) + " at n_ctx " + std::to_string(n_ctx) +
+                                 "), the device's largest memory heap has " + mib(have) + "; lower VULKAN_N_CTX");
+
     std::vector<const Buffer*> slabs;
     VkDeviceSize weight_bytes = 0;
     for (size_t i = 0; i < slab_size.size(); ++i) {
@@ -139,7 +170,6 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
 
     // RoPE table [n_ctx][head_dim/2] (cos, sin): the angle is the f32 product the graph computes
     // (position * inv_freq), its cos/sin evaluated in double, so large positions stay exact.
-    const uint32_t half = uint32_t(hp.head_dim / 2);
     std::vector<float> rope(size_t(n_ctx) * half * 2);
     for (uint32_t p = 0; p < n_ctx; ++p)
         for (uint32_t i = 0; i < half; ++i) {
@@ -151,8 +181,6 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
     d.upload(*b_rope, 0, rope.data(), rope.size() * 4);
 
     // activations (device-local, written by kernels, never read by the host)
-    const uint32_t H = uint32_t(hp.hidden), HD = uint32_t(hp.head_dim), NH = uint32_t(hp.n_head),
-                   NKV = uint32_t(hp.n_kv), F = uint32_t(hp.ffn);
     const Buffer* x = make("x", H * 4);
     const Buffer* xn = make("xn", H * 4);
     const Buffer* q = make("q", NH * HD * 4);
@@ -161,11 +189,7 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
     const Buffer* att = make("att", NH * HD * 4);
     const Buffer* h = make("h", F * 4);
 
-    // KV cache: per layer, f16, [n_ctx][n_kv][head_dim]
-    const VkDeviceSize kv_bytes = VkDeviceSize(n_ctx) * NKV * HD * 2;
-    if (kv_bytes > max_bind)
-        throw std::runtime_error("VULKAN: KV cache of one layer (" + mib(kv_bytes) +
-                                 ") exceeds one storage binding; lower VULKAN_N_CTX");
+    // KV cache: per layer, f16, [n_ctx][n_kv][head_dim] (sizes checked above)
     std::vector<const Buffer*> kc, vc;
     for (int64_t l = 0; l < hp.layers; ++l) {
         kc.push_back(make("k_cache" + std::to_string(l), kv_bytes));
@@ -287,14 +311,21 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
 }
 
 Engine::~Engine() {
+    release();
+}
+
+// Programs and buffers first, then the device (also after a failed build: destroy_buffer skips unset buffers).
+void Engine::release() {
     m_full.reset();
     m_prefill.reset();
     if (m_dev) {
         for (auto& b : m_buffers)
             m_dev->destroy_buffer(b);
+        m_buffers.clear();
         m_dev->destroy_buffer(m_step);
         m_dev->destroy_buffer(m_logits);
     }
+    m_dev.reset();
 }
 
 void Engine::step(int32_t token, uint32_t pos, float* logits) {
@@ -321,7 +352,8 @@ void Engine::step(int32_t token, uint32_t pos, float* logits) {
             VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
             r.memory = m_logits.mem;
             r.size = VK_WHOLE_SIZE;
-            vkInvalidateMappedMemoryRanges(m_dev->dev(), 1, &r);
+            if (vkInvalidateMappedMemoryRanges(m_dev->dev(), 1, &r) != VK_SUCCESS)
+                throw std::runtime_error("VULKAN: vkInvalidateMappedMemoryRanges (logits) failed");
         }
         std::memcpy(logits, m_logits.map, size_t(m_hp.vocab) * 4);
         timing.read_us += us_since(t);
