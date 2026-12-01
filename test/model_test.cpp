@@ -5,6 +5,8 @@
 // chat-templated prompt reaches kLongTokens tokens, then a question about it. It is the playground's slow case
 // (~2,800 prompt tokens), so it exercises attention over long contexts; run it with OV_VULKAN_VERBOSE=1 for the
 // plugin's per-token timing split.
+// Like GenAI (which the playground uses), long mode slices the last position in front of the lm_head, so both devices
+// compute logits for that row only and the prefill time is the playground's.
 // "kvf32" also sets KV_CACHE_PRECISION=f32 on CPU: the f32 hint alone keeps the CPU plugin's u8-compressed KV cache,
 // which on its own flips near-ties in the reference (VULKAN keeps an f16 KV cache).
 // Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1, greedy common prefix,
@@ -13,10 +15,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <limits>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "openvino/genai/tokenizer.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/openvino.hpp"
 
 namespace {
@@ -27,6 +35,20 @@ const std::vector<std::string> kPrompts = {
     "Write a haiku about the sea.",
     "Explain in two sentences why the sky is blue.",
 };
+// GenAI's "slice before matmul": logits for the last position only (input 0 of the lm_head MatMul, axis 1).
+void slice_last_position(const std::shared_ptr<ov::Model>& model) {
+    ov::Node* n = model->get_results().at(0)->get_input_node_ptr(0);
+    for (int i = 0; i < 6 && !ov::as_type<ov::op::v0::MatMul>(n) && n->get_input_size() > 0; ++i)
+        n = n->get_input_node_ptr(0);
+    if (!ov::as_type<ov::op::v0::MatMul>(n))
+        throw std::runtime_error("model_test: no lm_head MatMul in front of the logits");
+    auto c = [](int64_t v) { return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {v}); };
+    auto sl = std::make_shared<ov::op::v8::Slice>(n->input_value(0), c(-1), c(std::numeric_limits<int64_t>::max()),
+                                                  c(1), c(1));
+    n->input(0).replace_source_output(sl);
+    model->validate_nodes_and_infer_types();
+}
+
 const std::vector<int64_t> kEos = {151645, 151643};
 
 const char* kLongParagraph =
@@ -150,11 +172,14 @@ int main(int argc, char** argv) {
     ov::AnyMap cpu_cfg{{"INFERENCE_PRECISION_HINT", "f32"}, {"DYNAMIC_QUANTIZATION_GROUP_SIZE", "0"}};
     if (kv_f32)
         cpu_cfg["KV_CACHE_PRECISION"] = "f32";
-    auto cpu = core.compile_model(mdir + "/openvino_model.xml", "CPU", cpu_cfg);
+    auto model = core.read_model(mdir + "/openvino_model.xml");
+    if (long_mode)
+        slice_last_position(model);
+    auto cpu = core.compile_model(model, "CPU", cpu_cfg);
     std::printf("CPU reference: INFERENCE_PRECISION_HINT=f32 DYNAMIC_QUANTIZATION_GROUP_SIZE=0 KV_CACHE_PRECISION=%s\n",
                 cpu.get_property("KV_CACHE_PRECISION").as<std::string>().c_str());
     const auto t0 = std::chrono::steady_clock::now();
-    auto vk = core.compile_model(mdir + "/openvino_model.xml", "VULKAN");
+    auto vk = core.compile_model(model, "VULKAN");
     std::printf("VULKAN compile_model: %.1f s; device: %s\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                 core.get_property("VULKAN", ov::device::full_name).c_str());
