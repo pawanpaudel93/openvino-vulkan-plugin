@@ -1,0 +1,177 @@
+// Model check: the same token ids through the OpenVINO runtime on CPU (f32, no dynamic quantization) as reference
+// and on VULKAN; stateful loop: prefill the templated prompt, then greedy steps.
+//   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all] [kvf32]
+// "kvf32" also sets KV_CACHE_PRECISION=f32 on CPU: the f32 hint alone keeps the CPU plugin's u8-compressed KV cache,
+// which on its own flips near-ties in the reference (VULKAN keeps an f16 KV cache).
+// Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1, greedy common prefix,
+// and VULKAN decode ms/token (wall time around infer()).
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "openvino/genai/tokenizer.hpp"
+#include "openvino/openvino.hpp"
+
+namespace {
+
+const std::vector<std::string> kPrompts = {
+    "What is the capital of France? Answer in one sentence.",
+    "Name three primary colors.",
+    "Write a haiku about the sea.",
+    "Explain in two sentences why the sky is blue.",
+};
+const std::vector<int64_t> kEos = {151645, 151643};
+
+struct Run {
+    std::vector<float> first;  // step-1 logits
+    std::vector<int64_t> gen;
+    double prefill_ms = 0, decode_ms = 0;
+    size_t decode_steps = 0;
+};
+
+Run run(ov::CompiledModel& cm, const std::vector<int64_t>& prompt, int n_steps) {
+    using Clock = std::chrono::steady_clock;
+    Run r;
+    ov::InferRequest req = cm.create_infer_request();
+    req.reset_state();
+    std::vector<int64_t> cur = prompt;
+    int64_t pos = 0;
+    for (int step = 0; step < n_steps; ++step) {
+        const size_t n = cur.size();
+        ov::Tensor ids(ov::element::i64, {1, n}), mask(ov::element::i64, {1, size_t(pos) + n}),
+            pids(ov::element::i64, {1, n}), beam(ov::element::i32, {1});
+        std::copy(cur.begin(), cur.end(), ids.data<int64_t>());
+        std::fill_n(mask.data<int64_t>(), mask.get_size(), 1);
+        for (size_t i = 0; i < n; ++i)
+            pids.data<int64_t>()[i] = pos + int64_t(i);
+        beam.data<int32_t>()[0] = 0;
+        req.set_tensor("input_ids", ids);
+        req.set_tensor("attention_mask", mask);
+        req.set_tensor("position_ids", pids);
+        req.set_tensor("beam_idx", beam);
+        const auto t = Clock::now();
+        req.infer();
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+        if (step == 0) {
+            r.prefill_ms = ms;
+        } else {
+            r.decode_ms += ms;
+            ++r.decode_steps;
+        }
+        ov::Tensor logits = req.get_tensor("logits");
+        const size_t V = logits.get_shape()[2], rows = logits.get_shape()[1];
+        const float* last = logits.data<const float>() + (rows - 1) * V;
+        if (step == 0)
+            r.first.assign(last, last + V);
+        const int64_t next = std::max_element(last, last + V) - last;
+        r.gen.push_back(next);
+        pos += int64_t(n);
+        cur = {next};
+        if (std::find(kEos.begin(), kEos.end(), next) != kEos.end())
+            break;
+    }
+    return r;
+}
+
+std::vector<std::pair<int64_t, double>> top5(const std::vector<float>& l) {
+    const double m = *std::max_element(l.begin(), l.end());
+    double sum = 0;
+    for (float x : l)
+        sum += std::exp(double(x) - m);
+    std::vector<int64_t> idx(l.size());
+    for (size_t i = 0; i < idx.size(); ++i)
+        idx[i] = int64_t(i);
+    std::partial_sort(idx.begin(), idx.begin() + 5, idx.end(), [&](int64_t a, int64_t b) { return l[a] > l[b]; });
+    std::vector<std::pair<int64_t, double>> r;
+    for (int i = 0; i < 5; ++i)
+        r.push_back({idx[i], std::exp(double(l[idx[i]]) - m) / sum});
+    return r;
+}
+
+std::string fmt(const std::vector<std::pair<int64_t, double>>& t) {
+    std::string s = "[";
+    char b[48];
+    for (const auto& [id, p] : t) {
+        std::snprintf(b, sizeof b, "%s(%lld, %.4f)", s.size() > 1 ? " " : "", (long long)id, p);
+        s += b;
+    }
+    return s + "]";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps] [prompt index]\n", argv[0]);
+        return 2;
+    }
+    const std::string mdir = argv[1];
+    const int n_steps = argc > 3 ? std::atoi(argv[3]) : 64;
+    const int only = argc > 4 ? std::atoi(argv[4]) : -1;
+    const bool kv_f32 = argc > 5 && std::string(argv[5]) == "kvf32";
+    ov::Core core;
+    try {
+        core.register_plugin(argv[2], "VULKAN");
+    } catch (const std::exception&) {
+        // already listed in plugins.xml next to libopenvino.so (stage.sh); that registration is used
+        std::printf("note: VULKAN already registered by plugins.xml; using that entry, not %s\n", argv[2]);
+    }
+    ov::genai::Tokenizer tok(mdir);
+    ov::AnyMap cpu_cfg{{"INFERENCE_PRECISION_HINT", "f32"}, {"DYNAMIC_QUANTIZATION_GROUP_SIZE", "0"}};
+    if (kv_f32)
+        cpu_cfg["KV_CACHE_PRECISION"] = "f32";
+    auto cpu = core.compile_model(mdir + "/openvino_model.xml", "CPU", cpu_cfg);
+    std::printf("CPU reference: INFERENCE_PRECISION_HINT=f32 DYNAMIC_QUANTIZATION_GROUP_SIZE=0 KV_CACHE_PRECISION=%s\n",
+                cpu.get_property("KV_CACHE_PRECISION").as<std::string>().c_str());
+    const auto t0 = std::chrono::steady_clock::now();
+    auto vk = core.compile_model(mdir + "/openvino_model.xml", "VULKAN");
+    std::printf("VULKAN compile_model: %.1f s; device: %s\n",
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                core.get_property("VULKAN", ov::device::full_name).c_str());
+
+    int fails = 0;
+    double dec_ms = 0;
+    size_t dec_n = 0;
+    for (size_t pi = 0; pi < kPrompts.size(); ++pi) {
+        if (only >= 0 && size_t(only) != pi)
+            continue;
+        ov::genai::ChatHistory h({{{"role", "user"}, {"content", kPrompts[pi]}}});
+        const std::string text = tok.apply_chat_template(h, true);
+        ov::Tensor enc = tok.encode(text, ov::genai::add_special_tokens(false)).input_ids;
+        std::vector<int64_t> ids(enc.data<int64_t>(), enc.data<int64_t>() + enc.get_size());
+
+        Run a = run(cpu, ids, n_steps), b = run(vk, ids, n_steps);
+        double maxdiff = 0;
+        for (size_t i = 0; i < a.first.size(); ++i)
+            maxdiff = std::max(maxdiff, double(std::fabs(a.first[i] - b.first[i])));
+        auto ta = top5(a.first), tb = top5(b.first);
+        bool ids_eq = true;
+        for (int i = 0; i < 5; ++i)
+            ids_eq &= ta[i].first == tb[i].first;
+        size_t same = 0;
+        while (same < a.gen.size() && same < b.gen.size() && a.gen[same] == b.gen[same])
+            ++same;
+        const bool top1 = ta[0].first == tb[0].first;
+        fails += !top1 || !ids_eq;
+        std::printf("PROMPT %zu %-48.48s n_prompt=%zu\n", pi + 1, ("'" + kPrompts[pi] + "'").c_str(), ids.size());
+        std::printf("  CPU    top5 %s\n  VULKAN top5 %s\n", fmt(ta).c_str(), fmt(tb).c_str());
+        std::printf("  step1 max|logit diff|=%.4g top1_equal=%d top5_ids_equal=%d\n", maxdiff, top1, ids_eq);
+        std::printf("  greedy common prefix %zu / %zu (CPU %zu tokens, VULKAN %zu tokens)%s\n", same,
+                    std::min(a.gen.size(), b.gen.size()), a.gen.size(), b.gen.size(),
+                    a.gen == b.gen ? " IDENTICAL" : "");
+        std::printf("  CPU    text: %s\n", tok.decode(a.gen).c_str());
+        std::printf("  VULKAN text: %s\n", tok.decode(b.gen).c_str());
+        std::printf("  VULKAN prefill %.1f ms (%zu tokens), decode %.2f ms/token over %zu steps; CPU decode %.2f ms/token\n",
+                    b.prefill_ms, ids.size(), b.decode_ms / std::max<size_t>(1, b.decode_steps), b.decode_steps,
+                    a.decode_ms / std::max<size_t>(1, a.decode_steps));
+        std::fflush(stdout);
+        dec_ms += b.decode_ms;
+        dec_n += b.decode_steps;
+    }
+    std::printf("VULKAN mean decode %.2f ms/token\n", dec_ms / std::max<size_t>(1, dec_n));
+    std::printf(fails ? "MODEL TEST FAIL (%d)\n" : "MODEL TEST PASS\n", fails);
+    return fails ? 1 : 0;
+}

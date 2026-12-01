@@ -1,0 +1,104 @@
+cmake_minimum_required(VERSION 3.16)
+project(openvino_vulkan_plugin CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# Inputs (cache variables; the environment variables of the same name are the defaults):
+#   OPENVINO_DIR    the extracted OpenVINO GenAI release archive (holds runtime/cmake, runtime/include, runtime/lib)
+#   OV_DEV_API_DIR  an openvinotoolkit/openvino checkout at the matching tag (holds src/inference/dev_api, ...)
+set(OPENVINO_DIR "$ENV{OPENVINO_DIR}" CACHE PATH "extracted OpenVINO (GenAI) release archive")
+set(OV_DEV_API_DIR "$ENV{OV_DEV_API_DIR}" CACHE PATH "OpenVINO source checkout at the release tag (dev_api headers)")
+set(VULKAN_INCLUDE_DIR "" CACHE PATH "dir holding vulkan/vulkan.h (empty: the system's)")
+option(VULKAN_PLUGIN_TESTS "build the model and GenAI tests (need OpenVINO GenAI)" ON)
+foreach(v OPENVINO_DIR OV_DEV_API_DIR)
+    if(NOT ${v} OR NOT IS_DIRECTORY "${${v}}")
+        message(FATAL_ERROR "set ${v} (environment or -D${v}=...): see README.md")
+    endif()
+    get_filename_component(${v} "${${v}}" ABSOLUTE)
+endforeach()
+set(OV_ROOT ${OPENVINO_DIR}/runtime)
+
+# Reproducible, path-free binaries: OpenVINO's exception macros embed __FILE__, so map every absolute prefix that can
+# reach the compiler (sources, build dir, OpenVINO headers) to a fixed relative name.
+add_compile_options(
+    -ffile-prefix-map=${CMAKE_SOURCE_DIR}=.
+    -ffile-prefix-map=${CMAKE_BINARY_DIR}=build
+    -ffile-prefix-map=${OPENVINO_DIR}=openvino
+    -ffile-prefix-map=${OV_DEV_API_DIR}=openvino-src)
+# the same for the symlink-resolved spellings, in case a find_package() result uses them
+foreach(v OPENVINO_DIR OV_DEV_API_DIR)
+    get_filename_component(real "${${v}}" REALPATH)
+    if(NOT real STREQUAL "${${v}}")
+        string(REPLACE "OPENVINO_DIR" "openvino" to "${v}")
+        string(REPLACE "OV_DEV_API_DIR" "openvino-src" to "${to}")
+        add_compile_options(-ffile-prefix-map=${real}=${to})
+    endif()
+endforeach()
+if(VULKAN_INCLUDE_DIR)
+    add_compile_options(-ffile-prefix-map=${VULKAN_INCLUDE_DIR}=vulkan-headers)
+endif()
+
+find_program(GLSLC glslc REQUIRED)
+# -DVULKAN_LIBRARY=<path> selects the loader to link (the cross build passes an arm64 libvulkan.so.1)
+if(NOT VULKAN_LIBRARY)
+    find_library(VULKAN_LIBRARY NAMES vulkan libvulkan.so.1 REQUIRED)
+endif()
+
+# ---- kernels: GLSL -> SPIR-V (Vulkan 1.2) -> C array text, #included by src/vkrt.cpp
+set(KERNELS embed rmsnorm matvec gateup qkrope attn matvec_q4 gateup_mix)
+set(SPV_DIR ${CMAKE_BINARY_DIR}/spv)
+file(MAKE_DIRECTORY ${SPV_DIR})
+set(SPV_INCS)
+foreach(k ${KERNELS})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
+    set(out ${SPV_DIR}/${k}.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
+        DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/q4.glsl
+        COMMENT "glslc ${k}.comp")
+    list(APPEND SPV_INCS ${out})
+endforeach()
+add_custom_target(kernels DEPENDS ${SPV_INCS})
+
+add_library(vkrt STATIC src/vkrt.cpp)
+add_dependencies(vkrt kernels)
+target_include_directories(vkrt PUBLIC src PRIVATE ${SPV_DIR})
+if(VULKAN_INCLUDE_DIR)
+    target_include_directories(vkrt PUBLIC ${VULKAN_INCLUDE_DIR})
+endif()
+target_link_libraries(vkrt PUBLIC ${VULKAN_LIBRARY})
+set_target_properties(vkrt PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+
+# ---- kernel unit test (Vulkan kernels vs a CPU reference)
+add_executable(kernel_test test/kernel_test.cpp)
+target_link_libraries(kernel_test PRIVATE vkrt)
+
+# ---- the plugin
+find_package(OpenVINO REQUIRED COMPONENTS Runtime PATHS ${OV_ROOT}/cmake NO_DEFAULT_PATH)
+add_library(openvino_vulkan_plugin SHARED src/plugin.cpp src/lower.cpp src/engine.cpp)
+target_compile_definitions(openvino_vulkan_plugin PRIVATE IMPLEMENT_OPENVINO_RUNTIME_PLUGIN)
+target_include_directories(openvino_vulkan_plugin PRIVATE
+    ${OV_DEV_API_DIR}/src/inference/dev_api ${OV_DEV_API_DIR}/src/core/dev_api
+    ${OV_DEV_API_DIR}/src/common/util/include ${OV_DEV_API_DIR}/src/common/itt/include
+    ${OV_DEV_API_DIR}/src/common/conditional_compilation/include)
+target_link_libraries(openvino_vulkan_plugin PRIVATE openvino::runtime vkrt)
+# No RUNPATH: libopenvino is already loaded by the process that loads the plugin and libvulkan.so.1 comes from the
+# system's Vulkan loader, so build-machine paths must not end up in the shipped .so.
+set_target_properties(openvino_vulkan_plugin PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+    SKIP_BUILD_RPATH ON)
+target_link_options(openvino_vulkan_plugin PRIVATE -Wl,--no-undefined -Wl,--as-needed -Wl,--build-id=sha1)
+
+# ---- model test (OpenVINO runtime, CPU vs VULKAN) and GenAI test (LLMPipeline)
+if(VULKAN_PLUGIN_TESTS)
+    find_package(OpenVINOGenAI REQUIRED PATHS ${OV_ROOT}/cmake NO_DEFAULT_PATH)
+    foreach(t model_test genai_test)
+        add_executable(${t} test/${t}.cpp)
+        target_link_libraries(${t} PRIVATE openvino::runtime openvino::genai)
+        target_link_options(${t} PRIVATE -Wl,-rpath-link,${OV_ROOT}/3rdparty/tbb/lib)
+    endforeach()
+endif()

@@ -1,0 +1,53 @@
+#version 450
+// Decode linear layer with OpenVINO's int4 symmetric group-quantized weights used as stored (packed two per byte):
+//   y[OUT_OFF + r] (=|+=) sum_g scale[SCALE_OFF + r*G + g] * sum_{c in group g} W[r, c] * x[c],   G = IN / GS
+// Same tiling as matvec.comp: 8 rows per workgroup, 32 invocations per row, each step reads one uvec4 = 32 weights
+// (GS % 32 == 0, so a step never straddles a group) and applies that group's scale; shared-memory reduction.
+#include "common.glsl"
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 3) readonly buffer W { uvec4 w[]; };     // [rows, IN/2] bytes
+layout(std430, binding = 4) readonly buffer S { float sc[]; };    // [rows][IN/GS]
+layout(std430, binding = 5) buffer Y { float y[]; };
+#define IN        p.u0.x
+#define ROWS      p.u0.y
+#define OUT_OFF   p.u0.z
+#define SCALE_OFF p.u0.w
+#define MODE      p.u1.x
+#define GS        p.u1.y
+const uint TPR = 32u;
+const uint RPW = 8u;
+shared float red[256];
+
+float dot32(uvec4 q, uint xi) {
+    ivec4 i = ivec4(q);
+    return dot(unpack_i4_lo(i.x), x[xi]) + dot(unpack_i4_hi(i.x), x[xi + 1u]) +
+           dot(unpack_i4_lo(i.y), x[xi + 2u]) + dot(unpack_i4_hi(i.y), x[xi + 3u]) +
+           dot(unpack_i4_lo(i.z), x[xi + 4u]) + dot(unpack_i4_hi(i.z), x[xi + 5u]) +
+           dot(unpack_i4_lo(i.w), x[xi + 6u]) + dot(unpack_i4_hi(i.w), x[xi + 7u]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % TPR;
+    uint row = wg_index() * RPW + t / TPR;
+    float acc = 0.0;
+    if (row < ROWS) {
+        uint n32 = IN / 32u, per = GS / 32u;
+        uint base = row * n32, sbase = SCALE_OFF + row * (IN / GS);
+        for (uint j = lane; j < n32; j += TPR)
+            acc += dot32(w[base + j], 8u * j) * sc[sbase + j / per];
+    }
+    red[t] = acc;
+    barrier();
+    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
+        if (lane < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    if (lane == 0u && row < ROWS) {
+        uint o = OUT_OFF + row;
+        y[o] = MODE == 1u ? y[o] + red[t] : red[t];
+    }
+}

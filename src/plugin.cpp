@@ -1,0 +1,380 @@
+#include "plugin.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+
+#include "openvino/core/except.hpp"
+#include "openvino/runtime/internal_properties.hpp"
+#include "openvino/runtime/make_tensor.hpp"
+#include "openvino/runtime/properties.hpp"
+
+namespace ovvk {
+
+void log(const std::string& msg) {
+    std::fprintf(stderr, "[VULKAN] %s\n", msg.c_str());
+    std::fflush(stderr);
+}
+
+bool verbose() {
+    static const bool v = [] {
+        const char* e = std::getenv("OV_VULKAN_VERBOSE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    return v;
+}
+
+bool Config::set(const std::string& key, const ov::Any& value) {
+    if (key != kNCtx)
+        return false;
+    const std::string s = value.as<std::string>();
+    unsigned long v = 0;
+    try {
+        v = std::stoul(s);
+    } catch (const std::exception&) {
+        OPENVINO_THROW("VULKAN: ", kNCtx, " must be a positive integer, got '", s, "'");
+    }
+    OPENVINO_ASSERT(v >= 16 && v <= 65536, "VULKAN: ", kNCtx, " out of range [16, 65536]: ", s);
+    n_ctx = static_cast<uint32_t>(v);
+    return true;
+}
+
+namespace {
+
+// GenAI and Core pass generic keys (performance hints, cache dir, ...). They mean nothing here; say so once per key.
+void note_ignored(const std::string& key) {
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    if (seen.insert(key).second)
+        log("ignoring property " + key + " (not used by VULKAN)");
+}
+
+// The Vulkan device name, for FULL_DEVICE_NAME (created once: instance + device creation is not free).
+std::string device_name() {
+    static std::once_flag once;
+    static std::string name;
+    std::call_once(once, [] {
+        try {
+            vkrt::Device d;
+            name = d.description();
+        } catch (const std::exception& e) {
+            name = std::string("no usable Vulkan device: ") + e.what();
+        }
+    });
+    return name;
+}
+
+std::vector<int64_t> read_ints(const ov::SoPtr<ov::ITensor>& t, const char* what) {
+    const size_t n = t->get_size();
+    std::vector<int64_t> v(n);
+    if (t->get_element_type() == ov::element::i64) {
+        std::memcpy(v.data(), t->data(), n * 8);
+    } else if (t->get_element_type() == ov::element::i32) {
+        auto p = static_cast<const int32_t*>(t->data());
+        for (size_t i = 0; i < n; ++i)
+            v[i] = p[i];
+    } else {
+        OPENVINO_THROW("VULKAN: ", what, " must be i64 or i32, got ", t->get_element_type());
+    }
+    return v;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------- Plugin
+
+Plugin::Plugin() {
+    set_device_name(kDevice);
+}
+
+std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>& model,
+                                                          const ov::AnyMap& properties) const {
+    Config cfg = m_cfg;
+    for (const auto& [k, v] : properties)
+        if (!cfg.set(k, v))
+            note_ignored(k);
+    return std::make_shared<CompiledModel>(model, shared_from_this(), cfg);
+}
+
+std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<const ov::Model>&, const ov::AnyMap&,
+                                                          const ov::SoPtr<ov::IRemoteContext>&) const {
+    OPENVINO_THROW("VULKAN: remote contexts are not supported");
+}
+
+void Plugin::set_property(const ov::AnyMap& properties) {
+    for (const auto& [k, v] : properties)
+        if (!m_cfg.set(k, v))
+            note_ignored(k);
+}
+
+ov::Any Plugin::get_property(const std::string& name, const ov::AnyMap&) const {
+    if (name == ov::supported_properties.name()) {
+        return std::vector<ov::PropertyName>{
+            {ov::supported_properties.name(), ov::PropertyMutability::RO},
+            {ov::available_devices.name(), ov::PropertyMutability::RO},
+            {ov::device::full_name.name(), ov::PropertyMutability::RO},
+            {ov::device::architecture.name(), ov::PropertyMutability::RO},
+            {ov::device::type.name(), ov::PropertyMutability::RO},
+            {ov::device::capabilities.name(), ov::PropertyMutability::RO},
+            {ov::range_for_async_infer_requests.name(), ov::PropertyMutability::RO},
+            {ov::optimal_number_of_infer_requests.name(), ov::PropertyMutability::RO},
+            {ov::execution_devices.name(), ov::PropertyMutability::RO},
+            {kNCtx, ov::PropertyMutability::RW},
+        };
+    }
+    if (name == ov::internal::supported_properties.name())
+        return std::vector<ov::PropertyName>{};
+    if (name == ov::available_devices.name())
+        return std::vector<std::string>{""};
+    if (name == ov::device::full_name.name())
+        return std::string("VULKAN (") + device_name() + ")";
+    if (name == ov::device::architecture.name())
+        return std::string("VULKAN");
+    if (name == ov::device::type.name())
+        return ov::device::Type::INTEGRATED;
+    if (name == ov::device::capabilities.name())
+        return std::vector<std::string>{ov::device::capability::FP32, ov::device::capability::INT8};
+    if (name == ov::range_for_async_infer_requests.name())
+        return std::tuple<unsigned int, unsigned int, unsigned int>{1, 1, 1};
+    if (name == ov::optimal_number_of_infer_requests.name())
+        return 1u;
+    if (name == ov::execution_devices.name())
+        return std::vector<std::string>{kDevice};
+    if (name == kNCtx)
+        return m_cfg.n_ctx;
+    OPENVINO_THROW("VULKAN: unsupported property ", name);
+}
+
+ov::SoPtr<ov::IRemoteContext> Plugin::create_context(const ov::AnyMap&) const {
+    OPENVINO_THROW("VULKAN: remote contexts are not supported");
+}
+ov::SoPtr<ov::IRemoteContext> Plugin::get_default_context(const ov::AnyMap&) const {
+    OPENVINO_THROW("VULKAN: remote contexts are not supported");
+}
+std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream&, const ov::AnyMap&) const {
+    OPENVINO_THROW("VULKAN: import_model is not supported");
+}
+std::shared_ptr<ov::ICompiledModel> Plugin::import_model(std::istream&, const ov::SoPtr<ov::IRemoteContext>&,
+                                                         const ov::AnyMap&) const {
+    OPENVINO_THROW("VULKAN: import_model is not supported");
+}
+std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor&, const ov::AnyMap&) const {
+    OPENVINO_THROW("VULKAN: import_model is not supported");
+}
+std::shared_ptr<ov::ICompiledModel> Plugin::import_model(const ov::Tensor&, const ov::SoPtr<ov::IRemoteContext>&,
+                                                         const ov::AnyMap&) const {
+    OPENVINO_THROW("VULKAN: import_model is not supported");
+}
+
+ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& model, const ov::AnyMap&) const {
+    // The graph is lowered as a whole, so support is all-or-nothing.
+    ov::SupportedOpsMap res;
+    try {
+        lower(*model);
+    } catch (const std::exception& e) {
+        log(std::string("query_model: not supported: ") + e.what());
+        return res;
+    }
+    for (const auto& op : model->get_ordered_ops())
+        res[op->get_friendly_name()] = get_device_name();
+    return res;
+}
+
+// ---------------------------------------------------------------- CompiledModel
+
+CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
+                             const std::shared_ptr<const ov::IPlugin>& plugin, const Config& cfg)
+    : ov::ICompiledModel(model, plugin), m_cfg(cfg), m_name(model->get_friendly_name()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < inputs().size(); ++i) {
+        const auto& names = inputs()[i].get_names();
+        if (names.count("input_ids"))
+            m_ids = int(i);
+        else if (names.count("position_ids"))
+            m_pos = int(i);
+        else if (names.count("beam_idx"))
+            m_beam = int(i);
+        else if (names.count("attention_mask"))
+            m_mask = int(i);
+    }
+    OPENVINO_ASSERT(m_ids >= 0, "VULKAN: the model has no 'input_ids' input (embedding inputs are not supported)");
+    OPENVINO_ASSERT(outputs().size() == 1 && outputs()[0].get_element_type() == ov::element::f32,
+                    "VULKAN: expected one f32 logits output");
+    for (const auto& v : model->get_variables())
+        m_variables.push_back(v->get_info().variable_id);
+
+    const Lowered lw = lower(*model);
+    m_vocab = lw.hp.vocab;
+    m_last_only = lw.last_only;
+    m_engine = std::make_unique<Engine>(lw, m_cfg.n_ctx);
+
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    char tail[96];
+    std::snprintf(tail, sizeof tail, "; logits=%s; compiled in %.1f s", m_last_only ? "last position" : "every position",
+                  secs);
+    log("compiled '" + m_name + "': " + lw.summary + "; " + m_engine->summary() + tail);
+}
+
+void CompiledModel::export_model(std::ostream&) const {
+    OPENVINO_THROW("VULKAN: export_model is not supported");
+}
+
+std::shared_ptr<const ov::Model> CompiledModel::get_runtime_model() const {
+    OPENVINO_THROW("VULKAN: get_runtime_model is not supported (the model runs as fused Vulkan kernels)");
+}
+
+void CompiledModel::set_property(const ov::AnyMap& properties) {
+    for (const auto& [k, v] : properties)
+        note_ignored(k);
+}
+
+ov::Any CompiledModel::get_property(const std::string& name) const {
+    if (name == ov::supported_properties.name()) {
+        return std::vector<ov::PropertyName>{
+            {ov::supported_properties.name(), ov::PropertyMutability::RO},
+            {ov::model_name.name(), ov::PropertyMutability::RO},
+            {ov::optimal_number_of_infer_requests.name(), ov::PropertyMutability::RO},
+            {ov::execution_devices.name(), ov::PropertyMutability::RO},
+            {ov::loaded_from_cache.name(), ov::PropertyMutability::RO},
+            {kNCtx, ov::PropertyMutability::RO},
+        };
+    }
+    if (name == ov::model_name.name())
+        return m_name;
+    if (name == ov::optimal_number_of_infer_requests.name())
+        return 1u;
+    if (name == ov::execution_devices.name())
+        return std::vector<std::string>{kDevice};
+    if (name == ov::loaded_from_cache.name())
+        return false;
+    if (name == kNCtx)
+        return m_cfg.n_ctx;
+    OPENVINO_THROW("VULKAN: unsupported compiled-model property ", name);
+}
+
+std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request() const {
+    return std::make_shared<InferRequest>(std::static_pointer_cast<const CompiledModel>(shared_from_this()));
+}
+
+// ---------------------------------------------------------------- VariableState
+
+VariableState::VariableState(const std::string& name, std::shared_ptr<Session> session)
+    : ov::IVariableState(name), m_session(std::move(session)) {}
+
+// The 2 x layers KV variables of the IR are one Vulkan KV cache, so resetting any of them resets all.
+void VariableState::reset() {
+    m_session->kv_len = 0;
+}
+
+void VariableState::set_state(const ov::SoPtr<ov::ITensor>&) {
+    OPENVINO_THROW("VULKAN: set_state(", m_name, ") is not supported by VULKAN (the KV cache lives on the GPU)");
+}
+
+ov::SoPtr<ov::ITensor> VariableState::get_state() const {
+    OPENVINO_THROW("VULKAN: get_state(", m_name, ") is not supported by VULKAN (the KV cache lives on the GPU)");
+}
+
+// ---------------------------------------------------------------- InferRequest
+
+InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& model)
+    : ov::ISyncInferRequest(model), m_model(model), m_session(std::make_shared<Session>()) {
+    {
+        std::lock_guard<std::mutex> lock(model->m_mu);
+        m_session->id = model->m_next_id++;
+    }
+    for (const auto& port : get_inputs())
+        allocate_tensor(port, [port](ov::SoPtr<ov::ITensor>& t) {
+            const auto& ps = port.get_partial_shape();
+            t = ov::make_tensor(port.get_element_type(), ps.is_dynamic() ? ov::Shape{0} : ps.to_shape());
+        });
+    for (const auto& port : get_outputs())
+        allocate_tensor(port, [port](ov::SoPtr<ov::ITensor>& t) {
+            t = ov::make_tensor(port.get_element_type(), ov::Shape{0, 0, 0});
+        });
+    for (const auto& v : model->m_variables)
+        m_states.emplace_back(std::make_shared<VariableState>(v, m_session));
+}
+
+std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
+    return m_states;
+}
+
+void InferRequest::infer() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const CompiledModel& cm = *m_model;
+    const auto& in = get_inputs();
+    const auto ids_t = get_tensor(in[cm.m_ids]);
+    const auto& ids_shape = ids_t->get_shape();
+    OPENVINO_ASSERT(ids_shape.size() == 2 && ids_shape[0] == 1, "VULKAN: input_ids must be [1, n] (batch 1), got ",
+                    ids_shape);
+    const std::vector<int64_t> ids = read_ints(ids_t, "input_ids");
+    const int64_t n = int64_t(ids.size());
+    OPENVINO_ASSERT(n > 0, "VULKAN: empty input_ids");
+
+    Session& s = *m_session;
+    int64_t p0 = s.kv_len;
+    if (cm.m_pos >= 0) {
+        const auto pos = read_ints(get_tensor(in[cm.m_pos]), "position_ids");
+        OPENVINO_ASSERT(int64_t(pos.size()) == n, "VULKAN: position_ids has ", pos.size(), " values for ", n,
+                        " tokens");
+        p0 = pos[0];
+        for (int64_t i = 1; i < n; ++i)
+            OPENVINO_ASSERT(pos[i] == p0 + i, "VULKAN: position_ids must be consecutive (got ", pos[i], " at ", i,
+                            " after ", p0, ")");
+    }
+    if (cm.m_beam >= 0)
+        for (int64_t b : read_ints(get_tensor(in[cm.m_beam]), "beam_idx"))
+            OPENVINO_ASSERT(b == 0, "VULKAN: beam_idx must be all zeros (batch 1, no beam search reordering)");
+    if (cm.m_mask >= 0)
+        for (int64_t m : read_ints(get_tensor(in[cm.m_mask]), "attention_mask"))
+            OPENVINO_ASSERT(m == 1, "VULKAN: attention_mask must be all ones (no padding with batch 1)");
+    OPENVINO_ASSERT(p0 >= 0 && p0 <= int64_t(s.kv_len), "VULKAN: position_ids start at ", p0, " but only ", s.kv_len,
+                    " positions are cached (a gap cannot be filled)");
+    OPENVINO_ASSERT(p0 + n <= int64_t(cm.m_engine->n_ctx()), "VULKAN: context full: ", p0, " cached + ", n,
+                    " new tokens > n_ctx ", cm.m_engine->n_ctx(), " (set property ", kNCtx, ")");
+
+    const bool last_only = cm.m_last_only;
+    const int64_t V = cm.m_vocab;
+    auto out = get_tensor(get_outputs()[0]);
+    out->set_shape({1, size_t(last_only ? 1 : n), size_t(V)});
+    float* dst = static_cast<float*>(out->data());
+
+    std::lock_guard<std::mutex> lock(cm.m_mu);
+    if (cm.m_owner != s.id) {
+        // the engine's KV cache holds another request's tokens; only a request starting from 0 may take it over
+        OPENVINO_ASSERT(p0 == 0, "VULKAN: the KV cache is held by another infer request of this compiled model; "
+                                 "reset this request's state (one request per compiled model can keep context)");
+        cm.m_owner = s.id;
+    }
+    // A position before the end of the cache means the caller rewound (GenAI trims history this way): the stale slots
+    // are simply overwritten, since attention for position p reads slots 0..p only.
+    s.kv_len = uint32_t(p0);
+    Engine& e = *cm.m_engine;
+    const StepTiming before = e.timing;
+    for (int64_t i = 0; i < n; ++i) {
+        const bool want = !last_only || i == n - 1;
+        e.step(int32_t(ids[size_t(i)]), uint32_t(p0 + i), want ? dst + (last_only ? 0 : i) * V : nullptr);
+        s.kv_len = uint32_t(p0 + i + 1);
+    }
+    if (verbose()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const StepTiming& t = e.timing;
+        const double k = double(t.tokens - before.tokens);
+        char line[320];
+        std::snprintf(line, sizeof line,
+                      "infer: %lld tokens at pos %lld, %.1f ms (%.2f ms/token); per token: write %.1f us, submit "
+                      "%.1f us, wait %.2f ms, readback %.1f us; %llu submits",
+                      (long long)n, (long long)p0, ms, ms / k, (t.write_us - before.write_us) / k,
+                      (t.submit_us - before.submit_us) / k, (t.wait_us - before.wait_us) / k / 1000.0,
+                      (t.read_us - before.read_us) / k, (unsigned long long)(t.submits - before.submits));
+        log(line);
+    }
+}
+
+}  // namespace ovvk
+
+static const ov::Version kVersion = {"2026.4.1-vulkan-0.1", "openvino_vulkan_plugin"};
+OV_DEFINE_PLUGIN_CREATE_FUNCTION(ovvk::Plugin, kVersion)
