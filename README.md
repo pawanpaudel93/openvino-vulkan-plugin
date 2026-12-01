@@ -90,7 +90,9 @@ softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and kee
 3. **OpenVINO GenAI** (`genai_test`): `LLMPipeline(model, "VULKAN")` on the same prompts, reusing one pipeline (the
    state reset works), plus multi-turn chat through both `start_chat()` and `ChatHistory`. A 3-turn `ChatHistory` chat
    with `enable_thinking=false` exercises GenAI's KV trim (Qwen3's template drops the empty think block of earlier
-   turns), and each turn's text is compared with CPU. Prints `failures: 0` on both models.
+   turns), and each turn's text is compared with CPU. The CPU pipeline runs at full precision (f32 inference, no
+   dynamic quantization, f32 KV cache): with CPU defaults, near-ties flip on the CPU side alone. Prints
+   `failures: 0` on both models.
 4. **Lowering checks** (`lower_test`): the unmodified models are fully supported. Edited copies (a q_proj bias, a RoPE
    attention factor, scaled positions, rotate_half without its negation, embedding / residual / logit scaling) are
    rejected with `cannot lower`. Prints `LOWER TEST PASS`.
