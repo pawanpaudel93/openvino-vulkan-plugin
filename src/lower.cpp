@@ -497,7 +497,7 @@ Lowered lower(const ov::Model& model) {
             if (mm_of.count(*m))
                 fail(*m + ": its weight feeds more than one MatMul");
             mm_of[*m] = op.get();
-            check_no_const_arith(op.get(), *m);
+            check_no_const_arith(op.get(), *m == "self.model.embed_tokens" ? "the lm_head (tied to the embedding)" : *m);
         }
         const std::string lm = L.tied ? "self.model.embed_tokens" : "self.lm_head";
         for (int64_t i = 0; i < hp.layers; ++i)
@@ -587,7 +587,13 @@ Lowered lower(const ov::Model& model) {
                             todo.push_back(t->get_input_node_ptr(0));
                     }
                 } else {
-                    has_pos = true;
+                    // the positions themselves: the position_ids input through shape/type-only ops, no arithmetic
+                    // (linear RoPE scaling would multiply here)
+                    const Node* t = in;
+                    while (is(t, "Convert") || is(t, "Unsqueeze") || is(t, "Reshape") || is(t, "Squeeze") ||
+                           is(t, "Transpose") || is(t, "Broadcast"))
+                        t = t->get_input_node_ptr(0);
+                    has_pos = is(t, "Parameter");
                 }
             }
             if (!has_inv || !has_pos)
