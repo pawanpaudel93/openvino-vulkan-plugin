@@ -105,7 +105,10 @@ std::string fmt(const std::vector<std::pair<int64_t, double>>& t) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps] [prompt index]\n", argv[0]);
+        std::fprintf(stderr,
+                     "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all] "
+                     "[kvf32]\n  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n",
+                     argv[0]);
         return 2;
     }
     const std::string mdir = argv[1];
