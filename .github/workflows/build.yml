@@ -1,14 +1,26 @@
 name: build
 
 # Builds the plugin for x86_64 and aarch64 exactly as README.md describes, runs the kernel unit tests on lavapipe
-# (Mesa's software Vulkan device), and prints the sha256 of both plugins. On a tag v*, the two plugins and their
-# checksums are attached to the GitHub release of that tag.
+# (Mesa's software Vulkan device), and prints the sha256 of both plugins.
+# Runs ONLY when started by hand (Actions tab > build > Run workflow, or `gh workflow run build.yml`).
+# With "release" set, it also creates the GitHub release <tag> at the built commit with both plugins and
+# SHA256SUMS attached, as a draft unless "draft" is unset.
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Create a GitHub release with the built plugins"
+        type: boolean
+        default: false
+      tag:
+        description: "Release tag, e.g. v0.1.0 (required when release is set)"
+        type: string
+        default: ""
+      draft:
+        description: "Create the release as a draft"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -95,7 +107,7 @@ jobs:
           path: src/dist/
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: inputs.release
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -105,7 +117,19 @@ jobs:
         with:
           name: openvino-vulkan-plugin
           path: dist
-      - name: Attach to the release
+      - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${GITHUB_REF_NAME}" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          TAG: ${{ inputs.tag }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "tag '$TAG' is not like v1.2.3"; exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $TAG already exists; not changing it"; exit 1
+          fi
+          flags=(); [ "$DRAFT" = true ] && flags+=(--draft)
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "Plugins built by this workflow from $GITHUB_SHA. sha256: see SHA256SUMS. Build steps: README.md." \
+            "${flags[@]}"
