@@ -4,7 +4,7 @@
 //   FMT 0: int8, one scale per row (applied after the sum);
 //   FMT = group size (multiple of 32): int4 packed two per byte, one scale per group (applied as the tile is loaded).
 // Tiled matrix x matrix: a workgroup computes 64 rows x 64 tokens, stepping over the input 16 columns at a time
-// through shared memory, so every weight is read once per 64 tokens (once per chunk) instead of once per token.
+// through shared memory, so every weight is read once per 64-token tile instead of once per token.
 // 256 invocations, each owning 4 rows x 4 tokens. Shared memory: 2 x 16 x 64 floats = 8 KiB.
 // MODE 0: store; 1: add (fused residual add); 2: Y = swish(Y) * v (SwiGLU: the gate's output is already in Y).
 #include "common.glsl"

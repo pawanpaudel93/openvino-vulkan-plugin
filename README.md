@@ -5,7 +5,9 @@ compute kernels. At `compile_model` it lowers the OpenVINO graph to a small set 
 decode step (all layers, every dispatch and barrier) **once** into one command buffer. Each token costs one
 `vkQueueSubmit` and one fence wait, with the token id and position passed in a small host-visible uniform buffer. Host
 work per token stays constant instead of growing with the number of ops, which matters most where the CPU is slow or
-emulated, for example in a browser through a Vulkan-to-WebGPU layer.
+emulated, for example in a browser through a Vulkan-to-WebGPU layer. A prompt is not fed through that step token by
+token: a second program, also recorded once, runs it in chunks of up to 256 tokens (one submit per chunk), so each
+weight is read once per 64-token tile of a chunk instead of once per prompt token.
 
 It works with OpenVINO GenAI unchanged: `ov::genai::LLMPipeline(model_dir, "VULKAN")`.
 
@@ -26,10 +28,13 @@ keys (f32 accumulation, f16 KV cache). Attention runs in two passes: many workgr
 for the query heads of one KV head (GQA heads share one read of K and V) and write a partial online-softmax result,
 then one workgroup per query head merges the partials. The split count is fixed when the step is recorded (about 256
 workgroups for the model, at most one per 32-key tile of `n_ctx` for head_dim 128); splits with no keys yet exit at
-once. The kernels avoid subgroup operations and keep to WebGPU's default limits: at most 256 invocations per
-workgroup, at most 13,312 bytes of shared memory (the split attention; the device check requires that much), at most 7
-storage buffers per kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), and no NaN/Inf
-literals.
+once. Batched prefill has its own kernels for a chunk of T ≤ 256 tokens: embedding gather, RMSNorm, a tiled int8 /
+int4-group matmul (64 rows x 64 tokens per workgroup; fused residual add or SwiGLU), q/k-norm + RoPE + KV-cache store,
+and causal chunk attention (one query head and a block of `2048 / head_dim` tokens per workgroup, online softmax over
+the cache and the chunk's own earlier tokens). The kernels avoid subgroup operations and keep to WebGPU's default
+limits: at most 256 invocations per workgroup, at most 13,312 bytes of shared memory (the split attention; prefill
+attention uses 10,240 and the prefill matmul 8,192; the device check requires 13,312), at most 7 storage buffers per
+kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), and no NaN/Inf literals.
 
 ## Limits (from the code)
 
@@ -42,14 +47,21 @@ literals.
 - `head_dim` must be even, ≤ 256, and `256 % (head_dim / 2) == 0` (e.g. 64, 128, 256). `n_head` must be a multiple of
   `n_kv`. `hidden` and `ffn` must be multiples of 16. int8 row lengths must be multiples of 16; int4 group sizes
   multiples of 32. No zero points (asymmetric weights).
+- Batched prefill needs `head_dim % 8 == 0` (true for 64, 128 and 256); other models prefill one token per submit.
 - Context: property `VULKAN_N_CTX` (default 4096, range 16 to 65536). The KV cache is f16, allocated up front:
-  `2 * layers * n_ctx * n_kv * head_dim * 2` bytes (448 MiB for Qwen3-0.6B at 4096). One layer's K or V cache must
-  fit one 128 MiB binding, and weights + KV cache must fit the device's largest memory heap. Both are checked at
-  `compile_model` before any weight is uploaded.
+  `2 * layers * n_ctx * n_kv * head_dim * 2` bytes (448 MiB for Qwen3-0.6B at 4096). On top come the split
+  attention's partial results (260 KiB for Qwen3-0.6B at 4096) and the batched prefill's chunk activation buffers,
+  `4 * T * (2 * hidden + 2 * n_head * head_dim + 2 * n_kv * head_dim + ffn) + 4 * hidden` bytes (11.0 MiB for
+  Qwen3-0.6B at T = 256; T halves until each buffer fits one 128 MiB binding). One layer's K or V cache must fit one
+  128 MiB binding, and weights + KV cache + these buffers must fit the device's largest memory heap. Both are checked
+  at `compile_model` before any weight is uploaded.
 - Inputs: `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx` must
   be all zeros. Starting `position_ids` below the cached length rewinds the cache. Starting above it is an error.
-- Prefill runs the decode step once per prompt token (one submit each; the lm_head is skipped except where logits are
-  needed). There is no batched prefill yet.
+- Prefill: an `infer()` with 2 or more tokens runs them as `ceil(n / 256)` chunks of up to 256 tokens, one submit each
+  (the chunk size is fixed at 256, `kChunk` in `src/engine.cpp`; see "Measured performance"), then the final norm +
+  lm_head as one more submit per row whose logits are returned (only the last row when the logits are sliced to the
+  last position, as GenAI does; every row otherwise, which costs one submit per prompt token). Single-token infers run
+  the decode step.
 - Logits: `[1, 1, vocab]` when the model's logits are sliced to the last position (as GenAI does), else
   `[1, n, vocab]` with every row computed.
 - KV-cache state: `reset()` works. `get_state()` returns a **zero-filled** tensor of the variable's shape and cached
@@ -72,7 +84,9 @@ literals.
 1. **Kernel unit tests** (`kernel_test`): every kernel against a double-precision CPU reference on random tensors.
    This includes the 2D dispatch grid, row-part embedding, the f16 KV store, split attention over 1 to 4096 positions
    (tile and split edges, one split, uneven splits, 1 to 8 query heads per KV head, `n_ctx` not a multiple of the
-   tile), int4 g32/g64/g128 plus mixed int8/int4 gate/up, and head_dim 64, 128 and 256. Prints `KERNELS PASS`.
+   tile), int4 g32/g64/g128 plus mixed int8/int4 gate/up, and head_dim 64, 128 and 256. The prefill kernels are
+   checked the same way with full, partial and single-token chunks, chunks starting at 0, mid-cache and near position
+   4096, and int8 / int4 / SwiGLU matmuls. Prints `KERNELS PASS`.
 2. **OpenVINO runtime, CPU vs VULKAN** (`model_test`): four chat-templated prompts give the same token ids on CPU
    (`INFERENCE_PRECISION_HINT=f32`, `DYNAMIC_QUANTIZATION_GROUP_SIZE=0`) and VULKAN, then 64 greedy steps.
 
@@ -111,6 +125,11 @@ literals.
   - Long context, int8, a 2,858-token prompt, `VULKAN_N_CTX=4096`, one run each with v0.1.0's single-pass attention
     vs the split attention: prompt 20.7 s → 14.3 s (7.25 → 5.00 ms/token, one token per submit), decode at positions
     2,858-2,861 about 16.2 → 11.1 ms/token, decode at position 3 about 10.0 → 8.7 ms/token; same answer.
+  - Batched prefill (with the split attention), int8, same setup; prompt time for the 2,858-token prompt / time to
+    first answer text for a 1,118-token prompt in the page's chat: one token per submit 14.3 s / 4.25 s; chunks of
+    64 tokens 14.6 s / 5.45 s; 128 tokens 9.5 s / 3.43 s; **256 tokens 8.6-8.9 s / 3.24 s** (v0.1.0: 20.7 s / 5.05 s).
+    Small chunks launch too few matmul and attention workgroups to fill the GPU, hence the chunk size of 256. Same
+    answers in every run; decode is unchanged (about 10.5 ms/token near position 2,860).
   - Split attention is *slower* on lavapipe (below) at long context (prompt 875 s → 1,165 s, decode at about position
     2,870 about 354 → 581 ms/token): its barriers are costly on a CPU, so lavapipe timings don't predict GPU speed.
 - **lavapipe / llvmpipe** (Mesa's *software* rasterizer running on the CPU: not GPU speed, and it varies with host
@@ -192,7 +211,8 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");            // or {{"VULKAN_N_C
 - Property `VULKAN_N_CTX`: KV-cache length in tokens (default 4096). Unknown properties are accepted and ignored, with
   one stderr note per key.
 - Environment `OV_VULKAN_VERBOSE=1`: per-`infer()` timing on stderr, with the host-side split per token (step write,
-  submit, fence wait, logits readback) and the submit count.
+  submit, fence wait, logits readback) and the submit count; a batched prefill adds its chunk count and the same split
+  per chunk.
 - `compile_model` always logs one line: matched ops, hyperparameters, weight/KV/other buffer sizes, the number of
   dispatches and barriers in the recorded step, and the compile time.
 
@@ -203,10 +223,11 @@ On the x86 build (lavapipe is enough; `LD_LIBRARY_PATH` must reach OpenVINO's bu
 ```sh
 export LD_LIBRARY_PATH=$W/ov-x86/runtime/3rdparty/tbb/lib
 build-x86/kernel_test                                                  # KERNELS PASS
-# model_test <model dir> <plugin .so> [n_steps=64] [prompt index, -1 = all] [kvf32 = CPU reference with f32 KV cache]
+# model_test <model dir> <plugin .so> [n_steps=64] [prompt index, -1 = all, long] [kvf32 = CPU reference, f32 KV]
 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64          # MODEL TEST PASS
 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64 -1 kvf32 # CPU with f32 KV
-# long prompt (~2,800 tokens, attention over long contexts); OV_VULKAN_VERBOSE=1 adds the plugin's timing lines
+# long prompt (~2,800 tokens: batched prefill and attention over long contexts), logits sliced to the last position as
+# GenAI does; OV_VULKAN_VERBOSE=1 adds the plugin's timing lines (with the batched prefill's per-chunk split)
 OV_VULKAN_VERBOSE=1 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 16 long kvf32
 build-x86/lower_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so             # LOWER TEST PASS
 ./stage.sh $W/ov-x86/runtime/lib/intel64 build-x86/libopenvino_vulkan_plugin.so
