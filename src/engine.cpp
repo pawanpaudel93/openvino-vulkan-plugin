@@ -35,7 +35,7 @@ std::string mib(VkDeviceSize b) {
 // Prompt tokens per prefill run. Each linear reads its weights once per run, so larger chunks read them less often;
 // the matmul tiles are 64 tokens wide, so a multiple of 64 wastes nothing on full chunks. Chosen by measurement
 // (README "Measured performance").
-constexpr uint32_t kChunk = 64;
+constexpr uint32_t kChunk = 256;
 
 }  // namespace
 
