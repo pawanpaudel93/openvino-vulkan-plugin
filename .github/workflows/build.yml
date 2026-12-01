@@ -1,0 +1,111 @@
+name: build
+
+# Builds the plugin for x86_64 and aarch64 exactly as README.md describes, runs the kernel unit tests on lavapipe
+# (Mesa's software Vulkan device), and prints the sha256 of both plugins. On a tag v*, the two plugins and their
+# checksums are attached to the GitHub release of that tag.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      OV_URL: https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/2026.4.1/linux
+      OV_X86: openvino_genai_ubuntu24_2026.4.1.0_x86_64.tar.gz
+      OV_ARM64: openvino_genai_ubuntu22_2026.4.1.0_arm64.tar.gz
+      OV_TAG_COMMIT: e213a14725769a6a2bf86fc86650aa78a9c05d3e
+      VK_DEB: libvulkan1_1.4.309.0-1_arm64.deb
+      VK_DEB_SHA256: f5f576d8b9e5703702a9f3254c8c5d130bef17da9db4aecd46ba86cec7a08930
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cmake ninja-build git curl glslc \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools g++-aarch64-linux-gnu
+          g++ --version | head -1; aarch64-linux-gnu-g++ --version | head -1; glslc --version | head -1
+
+      - name: OpenVINO release archives (checksum-verified)
+        run: |
+          for A in "$OV_X86" "$OV_ARM64"; do
+            curl -fsSL -o "$A" "$OV_URL/$A"
+            curl -fsSL -o "$A.sha256" "$OV_URL/$A.sha256"
+            sha256sum -c "$A.sha256"
+          done
+          mkdir -p ov-x86 ov-arm64
+          tar -xzf "$OV_X86" -C ov-x86 --strip-components=1
+          tar -xzf "$OV_ARM64" -C ov-arm64 --strip-components=1
+
+      - name: OpenVINO developer-API headers (tag 2026.4.1)
+        run: |
+          git init -q ovsrc
+          git -C ovsrc remote add origin https://github.com/openvinotoolkit/openvino
+          git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.4.1
+          test "$(git -C ovsrc rev-parse '2026.4.1^{commit}')" = "$OV_TAG_COMMIT"
+          git -C ovsrc -c advice.detachedHead=false checkout -q 2026.4.1 -- src/inference/dev_api src/core/dev_api \
+            src/common/util/include src/common/itt/include src/common/conditional_compilation/include
+
+      - name: arm64 Vulkan loader (Debian trixie)
+        run: |
+          curl -fsSL -o "$VK_DEB" "https://deb.debian.org/debian/pool/main/v/vulkan-loader/$VK_DEB"
+          echo "$VK_DEB_SHA256  $VK_DEB" | sha256sum -c
+          dpkg-deb -x "$VK_DEB" vk-arm64
+
+      - name: Build x86_64
+        working-directory: src
+        run: OPENVINO_DIR=$GITHUB_WORKSPACE/ov-x86 OV_DEV_API_DIR=$GITHUB_WORKSPACE/ovsrc ./build-x86.sh build-x86
+
+      - name: Build aarch64
+        working-directory: src
+        run: |
+          OPENVINO_DIR=$GITHUB_WORKSPACE/ov-arm64 OV_DEV_API_DIR=$GITHUB_WORKSPACE/ovsrc \
+            VULKAN_ARM64_LIB=$GITHUB_WORKSPACE/vk-arm64/usr/lib/aarch64-linux-gnu/libvulkan.so.1 ./build-arm64.sh build-arm64
+
+      - name: Kernel unit tests (lavapipe)
+        working-directory: src
+        run: |
+          export LD_LIBRARY_PATH=$GITHUB_WORKSPACE/ov-x86/runtime/3rdparty/tbb/lib
+          ./build-x86/kernel_test | tail -3
+
+      - name: Checks and checksums
+        working-directory: src
+        run: |
+          mkdir -p dist
+          cp build-x86/libopenvino_vulkan_plugin.so dist/libopenvino_vulkan_plugin-x86_64.so
+          cp build-arm64/libopenvino_vulkan_plugin.stripped.so dist/libopenvino_vulkan_plugin-aarch64.so
+          for f in dist/*.so; do
+            n=$(strings "$f" | grep -cE '^/(home|tmp|usr|opt|root|Users)' || true)
+            echo "$f: absolute paths: $n"; test "$n" = 0
+          done
+          (cd dist && sha256sum *.so | tee SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openvino-vulkan-plugin
+          path: src/dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: openvino-vulkan-plugin
+          path: dist
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist/* --clobber --repo "$GITHUB_REPOSITORY"
