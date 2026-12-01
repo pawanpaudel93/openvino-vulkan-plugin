@@ -238,15 +238,15 @@ void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx,
         norm_rope(&k[h * hd], &nw[3 + hd], wk);
     for (float x : v)
         wv.push_back(x);
-    report("qk_norm+rope (q)", c.get<float>(bq, nh * hd), wq, 1e-5);
+    report(("qk_norm+rope hd" + std::to_string(hd) + " (q)").c_str(), c.get<float>(bq, nh * hd), wq, 1e-5);
     // K/V are stored as f16: compare the cache slot (decoded) against the f32 reference with f16 tolerance
     auto kslot = c.get<uint16_t>(kc, nkv * hd, size_t(pos) * nkv * hd);
     auto vslot = c.get<uint16_t>(vc, nkv * hd, size_t(pos) * nkv * hd);
     std::vector<float> kf(nkv * hd), vf(nkv * hd);
     for (size_t i = 0; i < kf.size(); ++i)
         kf[i] = f16::to_f32(kslot[i]), vf[i] = f16::to_f32(vslot[i]);
-    report("qk_norm+rope (K -> cache)", kf, wk, 1e-3);
-    report("V -> cache", vf, wv, 1e-3);
+    report(("qk_norm+rope hd" + std::to_string(hd) + " (K -> cache)").c_str(), kf, wk, 1e-3);
+    report(("V -> cache hd" + std::to_string(hd)).c_str(), vf, wv, 1e-3);
     // other slots untouched
     auto other = c.get<uint16_t>(kc, nkv * hd, 0);
     for (auto x : other)
@@ -295,7 +295,7 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
             want.push_back(acc / sum);
         }
     }
-    report(("attention (kv_len " + std::to_string(L) + ")").c_str(), c.get<float>(bo, nh * hd), want, 1e-5);
+    report(("attention hd" + std::to_string(hd) + " (kv_len " + std::to_string(L) + ")").c_str(), c.get<float>(bo, nh * hd), want, 1e-5);
 }
 
 // A test weight in either format: group 0 = int8 per-row, else int4 grouped (packed two per byte, element 2b in
@@ -405,6 +405,11 @@ int main() {
         test_attn(c, 128, 16, 8, 1024, 0);
         test_attn(c, 128, 16, 8, 1024, 200);
         test_attn(c, 128, 16, 8, 1024, 700);
+        // the other head sizes the kernels support (256 % (head_dim / 2) == 0)
+        test_qkrope(c, 64, 8, 4, 64, 21);
+        test_qkrope(c, 256, 8, 2, 64, 33);
+        test_attn(c, 64, 8, 4, 1024, 300);
+        test_attn(c, 256, 8, 2, 1024, 300);
         // int4 (symmetric, per group), as in the int4-sym-g64 export: q_proj 1024->2048, down 3072->1024 +=
         test_matvec_q4(c, 1024, 2048, 64, 0, "matvec int4 g64 1024->2048");
         test_matvec_q4(c, 3072, 1024, 64, 1, "matvec int4 g64 3072->1024 +=");
