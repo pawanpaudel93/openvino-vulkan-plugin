@@ -44,7 +44,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential cmake ninja-build git curl glslc \
-            libvulkan-dev mesa-vulkan-drivers vulkan-tools g++-aarch64-linux-gnu
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools g++-aarch64-linux-gnu ocl-icd-libopencl1
           g++ --version | head -1; aarch64-linux-gnu-g++ --version | head -1; glslc --version | head -1
 
       - name: OpenVINO release archives (checksum-verified)
@@ -69,7 +69,7 @@ jobs:
 
       - name: arm64 Vulkan loader (Debian trixie)
         run: |
-          curl -fsSL -o "$VK_DEB" "https://deb.debian.org/debian/pool/main/v/vulkan-loader/$VK_DEB"
+          curl -fsSL -o "$VK_DEB" "https://snapshot.debian.org/archive/debian/20250318T204703Z/pool/main/v/vulkan-loader/$VK_DEB"
           echo "$VK_DEB_SHA256  $VK_DEB" | sha256sum -c
           dpkg-deb -x "$VK_DEB" vk-arm64
 
@@ -96,10 +96,11 @@ jobs:
           cp build-x86/libopenvino_vulkan_plugin.so dist/libopenvino_vulkan_plugin-x86_64.so
           cp build-arm64/libopenvino_vulkan_plugin.stripped.so dist/libopenvino_vulkan_plugin-aarch64.so
           for f in dist/*.so; do
-            n=$(strings "$f" | grep -cE '^/(home|tmp|usr|opt|root|Users)' || true)
+            n=$(strings "$f" | grep -c '^/' || true)
             echo "$f: absolute paths: $n"; test "$n" = 0
           done
           (cd dist && sha256sum *.so | tee SHA256SUMS)
+          cp LICENSE NOTICE dist/   # attached to the release with the plugins
 
       - uses: actions/upload-artifact@v4
         with:
