@@ -35,6 +35,9 @@ public:
     StepTiming timing;  // accumulated over all steps
 
 private:
+    void build(const Lowered& model, uint32_t n_ctx);
+    void release();
+
     HParams m_hp;
     uint32_t m_n_ctx = 0;
     std::unique_ptr<vkrt::Device> m_dev;

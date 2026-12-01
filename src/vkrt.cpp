@@ -72,7 +72,45 @@ void compute_barrier(VkCommandBuffer cb) {
 
 // ---------------------------------------------------------------- Device
 
+// What the kernels need from a device (shaders/*.comp), or "" when it has it all.
+std::string Device::unsuitable(VkPhysicalDevice pd) {
+    VkPhysicalDeviceProperties p;
+    vkGetPhysicalDeviceProperties(pd, &p);
+    const VkPhysicalDeviceLimits& l = p.limits;
+    std::string why;
+    auto need = [&](bool ok, const std::string& what) {
+        if (!ok)
+            why += (why.empty() ? "" : ", ") + what;
+    };
+    need(p.apiVersion >= VK_API_VERSION_1_2, "Vulkan 1.2");
+    need(l.maxComputeWorkGroupInvocations >= 256, "256 invocations per workgroup");
+    need(l.maxComputeWorkGroupSize[0] >= 256, "workgroup size x >= 256");
+    need(l.maxPerStageDescriptorStorageBuffers >= kMaxStorageBindings,
+         std::to_string(kMaxStorageBindings) + " storage buffers per stage");
+    need(l.maxPerStageDescriptorUniformBuffers >= 2, "2 uniform buffers per stage");
+    need(l.maxComputeSharedMemorySize >= 8192, "8 KiB of workgroup shared memory");
+    uint32_t nq = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(nq);
+    vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qf.data());
+    bool compute = false;
+    for (const auto& q : qf)
+        compute |= (q.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+    need(compute, "a compute queue");
+    return why.empty() ? "" : std::string(p.deviceName) + " lacks " + why;
+}
+
 Device::Device() {
+    // A throw part-way leaves Vulkan objects that no destructor would free.
+    try {
+        init();
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+void Device::init() {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "openvino_vulkan_plugin";
     app.apiVersion = VK_API_VERSION_1_2;
@@ -81,14 +119,22 @@ Device::Device() {
     check(vkCreateInstance(&ici, nullptr, &m_inst), "vkCreateInstance (is a Vulkan loader + ICD installed?)");
 
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(m_inst, &n, nullptr);
+    check(vkEnumeratePhysicalDevices(m_inst, &n, nullptr), "vkEnumeratePhysicalDevices");
     if (n == 0)
         throw std::runtime_error("VULKAN: no Vulkan physical device found (check vulkaninfo)");
     std::vector<VkPhysicalDevice> devs(n);
-    vkEnumeratePhysicalDevices(m_inst, &n, devs.data());
-    // A real GPU first; a CPU implementation (lavapipe) is used when nothing else exists.
+    const VkResult er = vkEnumeratePhysicalDevices(m_inst, &n, devs.data());
+    if (er != VK_SUCCESS && er != VK_INCOMPLETE)
+        fail("vkEnumeratePhysicalDevices", er);
+    // A real GPU first; a CPU implementation (lavapipe) is used when nothing else exists. Devices without what the
+    // kernels need are skipped.
     int best = -1, best_rank = -1;
+    std::string rejected;
     for (uint32_t i = 0; i < n; ++i) {
+        if (std::string why = unsuitable(devs[i]); !why.empty()) {
+            rejected += (rejected.empty() ? "" : "; ") + why;
+            continue;
+        }
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(devs[i], &p);
         int rank = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU     ? 4
@@ -98,6 +144,8 @@ Device::Device() {
         if (rank > best_rank)
             best = int(i), best_rank = rank;
     }
+    if (best < 0)
+        throw std::runtime_error("VULKAN: no usable Vulkan device: " + rejected);
     m_phys = devs[best];
     vkGetPhysicalDeviceProperties(m_phys, &m_props);
     vkGetPhysicalDeviceMemoryProperties(m_phys, &m_mem);
@@ -140,20 +188,44 @@ Device::Device() {
 }
 
 Device::~Device() {
-    if (!m_dev)
-        return;
-    vkDeviceWaitIdle(m_dev);
-    destroy_buffer(m_staging);
-    for (auto& k : m_kernels) {
-        vkDestroyPipeline(m_dev, k->pipeline, nullptr);
-        vkDestroyPipelineLayout(m_dev, k->layout, nullptr);
-        vkDestroyDescriptorSetLayout(m_dev, k->dsl, nullptr);
-        vkDestroyShaderModule(m_dev, k->module, nullptr);
+    release();
+}
+
+void Device::destroy_kernel(Kernel& k) {
+    // vkDestroy* accept VK_NULL_HANDLE, so a partly created kernel is fine
+    vkDestroyPipeline(m_dev, k.pipeline, nullptr);
+    vkDestroyPipelineLayout(m_dev, k.layout, nullptr);
+    vkDestroyDescriptorSetLayout(m_dev, k.dsl, nullptr);
+    vkDestroyShaderModule(m_dev, k.module, nullptr);
+    k = Kernel{};
+}
+
+// Safe on a partly initialized device (each handle is checked or VK_NULL_HANDLE).
+void Device::release() {
+    if (m_dev) {
+        vkDeviceWaitIdle(m_dev);
+        destroy_buffer(m_staging);
+        for (auto& k : m_kernels)
+            destroy_kernel(*k);
+        m_kernels.clear();
+        vkDestroyFence(m_dev, m_fence, nullptr);
+        vkDestroyCommandPool(m_dev, m_pool, nullptr);
+        vkDestroyDevice(m_dev, nullptr);
+        m_dev = VK_NULL_HANDLE;
     }
-    vkDestroyFence(m_dev, m_fence, nullptr);
-    vkDestroyCommandPool(m_dev, m_pool, nullptr);
-    vkDestroyDevice(m_dev, nullptr);
-    vkDestroyInstance(m_inst, nullptr);
+    if (m_inst)
+        vkDestroyInstance(m_inst, nullptr);
+    m_inst = VK_NULL_HANDLE;
+}
+
+VkDeviceSize Device::device_memory_bytes() const {
+    VkDeviceSize best = 0, any = 0;
+    for (uint32_t i = 0; i < m_mem.memoryHeapCount; ++i) {
+        any = std::max(any, m_mem.memoryHeaps[i].size);
+        if (m_mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            best = std::max(best, m_mem.memoryHeaps[i].size);
+    }
+    return best ? best : any;
 }
 
 std::string Device::description() const {
@@ -220,12 +292,17 @@ Buffer Device::create_buffer(const std::string& name, VkDeviceSize size, Mem mem
         vkDestroyBuffer(m_dev, b.buf, nullptr);
         fail("vkAllocateMemory " + name + " (" + std::to_string(req.size >> 20) + " MiB)", r);
     }
-    check(vkBindBufferMemory(m_dev, b.buf, b.mem, 0), "vkBindBufferMemory");
-    m_allocated += req.size;
-    if (mem != Mem::DeviceLocal) {
-        check(vkMapMemory(m_dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
-        b.coherent = (got & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+    try {
+        check(vkBindBufferMemory(m_dev, b.buf, b.mem, 0), "vkBindBufferMemory");
+        if (mem != Mem::DeviceLocal) {
+            check(vkMapMemory(m_dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map), "vkMapMemory");
+            b.coherent = (got & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        }
+    } catch (...) {
+        destroy_buffer(b);
+        throw;
     }
+    m_allocated += req.size;
     return b;
 }
 
@@ -246,17 +323,25 @@ void Device::one_shot(const std::function<void(VkCommandBuffer)>& rec) {
     ai.commandBufferCount = 1;
     VkCommandBuffer cb;
     check(vkAllocateCommandBuffers(m_dev, &ai, &cb), "vkAllocateCommandBuffers");
-    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cb, &bi);
-    rec(cb);
-    vkEndCommandBuffer(cb);
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cb;
-    check(vkQueueSubmit(m_queue, 1, &si, m_fence), "vkQueueSubmit (upload)");
-    check(vkWaitForFences(m_dev, 1, &m_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences (upload)");
-    vkResetFences(m_dev, 1, &m_fence);
+    try {
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer (upload)");
+        rec(cb);
+        check(vkEndCommandBuffer(cb), "vkEndCommandBuffer (upload)");
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        check(vkQueueSubmit(m_queue, 1, &si, m_fence), "vkQueueSubmit (upload)");
+        check(vkWaitForFences(m_dev, 1, &m_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences (upload)");
+        check(vkResetFences(m_dev, 1, &m_fence), "vkResetFences (upload)");
+    } catch (...) {
+        // leave the fence unsignaled and the command buffer idle before freeing it
+        vkDeviceWaitIdle(m_dev);
+        vkResetFences(m_dev, 1, &m_fence);
+        vkFreeCommandBuffers(m_dev, m_pool, 1, &cb);
+        throw;
+    }
     vkFreeCommandBuffers(m_dev, m_pool, 1, &cb);
 }
 
@@ -313,35 +398,39 @@ const Kernel& Device::kernel(const std::string& name) {
     auto k = std::make_unique<Kernel>();
     k->name = name;
     k->n_storage = e->n_storage;
+    try {
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = e->bytes;
+        smi.pCode = e->code;
+        check(vkCreateShaderModule(m_dev, &smi, nullptr, &k->module), ("vkCreateShaderModule " + name).c_str());
 
-    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smi.codeSize = e->bytes;
-    smi.pCode = e->code;
-    check(vkCreateShaderModule(m_dev, &smi, nullptr, &k->module), ("vkCreateShaderModule " + name).c_str());
-
-    std::vector<VkDescriptorSetLayoutBinding> b(2 + e->n_storage);
-    for (uint32_t i = 0; i < b.size(); ++i) {
-        b[i].binding = i;
-        b[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        b[i].descriptorCount = 1;
-        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        std::vector<VkDescriptorSetLayoutBinding> b(2 + e->n_storage);
+        for (uint32_t i = 0; i < b.size(); ++i) {
+            b[i].binding = i;
+            b[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            b[i].descriptorCount = 1;
+            b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dli.bindingCount = uint32_t(b.size());
+        dli.pBindings = b.data();
+        check(vkCreateDescriptorSetLayout(m_dev, &dli, nullptr, &k->dsl), "vkCreateDescriptorSetLayout");
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &k->dsl;
+        check(vkCreatePipelineLayout(m_dev, &pli, nullptr, &k->layout), "vkCreatePipelineLayout");
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = k->module;
+        cpi.stage.pName = "main";
+        cpi.layout = k->layout;
+        check(vkCreateComputePipelines(m_dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &k->pipeline),
+              ("vkCreateComputePipelines " + name).c_str());
+    } catch (...) {
+        destroy_kernel(*k);  // the parts created so far
+        throw;
     }
-    VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dli.bindingCount = uint32_t(b.size());
-    dli.pBindings = b.data();
-    check(vkCreateDescriptorSetLayout(m_dev, &dli, nullptr, &k->dsl), "vkCreateDescriptorSetLayout");
-    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    pli.setLayoutCount = 1;
-    pli.pSetLayouts = &k->dsl;
-    check(vkCreatePipelineLayout(m_dev, &pli, nullptr, &k->layout), "vkCreatePipelineLayout");
-    VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpi.stage.module = k->module;
-    cpi.stage.pName = "main";
-    cpi.layout = k->layout;
-    check(vkCreateComputePipelines(m_dev, VK_NULL_HANDLE, 1, &cpi, nullptr, &k->pipeline),
-          ("vkCreateComputePipelines " + name).c_str());
     m_kernels.push_back(std::move(k));
     return *m_kernels.back();
 }
@@ -350,6 +439,16 @@ const Kernel& Device::kernel(const std::string& name) {
 
 Program::Program(Device& dev, const Buffer& step, const std::vector<Dispatch>& ds, const Buffer* readback)
     : m_dev(dev) {
+    try {
+        init(step, ds, readback);
+    } catch (...) {
+        release();
+        throw;
+    }
+}
+
+void Program::init(const Buffer& step, const std::vector<Dispatch>& ds, const Buffer* readback) {
+    Device& dev = m_dev;
     VkDevice d = dev.dev();
     const VkDeviceSize slot = dev.uniform_align();
     m_n_dispatches = ds.size();
@@ -449,12 +548,19 @@ Program::Program(Device& dev, const Buffer& step, const std::vector<Dispatch>& d
 }
 
 Program::~Program() {
+    release();
+}
+
+// Safe on a partly built program (unset handles are VK_NULL_HANDLE).
+void Program::release() {
     VkDevice d = m_dev.dev();
     vkDeviceWaitIdle(d);
     vkDestroyFence(d, m_fence, nullptr);
-    vkFreeCommandBuffers(d, m_dev.pool(), 1, &m_cb);
+    if (m_cb)
+        vkFreeCommandBuffers(d, m_dev.pool(), 1, &m_cb);
     vkDestroyDescriptorPool(d, m_dpool, nullptr);
     m_dev.destroy_buffer(m_params);
+    m_fence = VK_NULL_HANDLE, m_cb = VK_NULL_HANDLE, m_dpool = VK_NULL_HANDLE;
 }
 
 void Program::submit() {
@@ -465,8 +571,11 @@ void Program::submit() {
 }
 
 void Program::wait() {
-    check(vkWaitForFences(m_dev.dev(), 1, &m_fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
-    check(vkResetFences(m_dev.dev(), 1, &m_fence), "vkResetFences");
+    const VkResult r = vkWaitForFences(m_dev.dev(), 1, &m_fence, VK_TRUE, UINT64_MAX);
+    // reset even after a failed wait, so the next submit does not reuse a signaled or pending fence
+    const VkResult rr = vkResetFences(m_dev.dev(), 1, &m_fence);
+    check(r, "vkWaitForFences");
+    check(rr, "vkResetFences");
 }
 
 }  // namespace vkrt
