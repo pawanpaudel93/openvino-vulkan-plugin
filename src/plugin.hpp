@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -13,6 +14,7 @@
 #include "openvino/runtime/icompiled_model.hpp"
 #include "openvino/runtime/iplugin.hpp"
 #include "openvino/runtime/isync_infer_request.hpp"
+#include "openvino/op/util/variable.hpp"
 #include "openvino/runtime/ivariable_state.hpp"
 
 namespace ovvk {
@@ -59,6 +61,10 @@ private:
 struct Session {
     uint64_t id = 0;
     uint32_t kv_len = 0;
+    size_t n_variables = 0;
+    // KV trims requested through set_state, per variable name, applied at the next infer(). GenAI trims every
+    // variable in turn (get_state, then set_state with a shorter copy), so each must see the untrimmed length.
+    std::map<std::string, uint32_t> trimmed;
 };
 
 class CompiledModel : public ov::ICompiledModel {
@@ -75,7 +81,7 @@ public:
     bool m_last_only = false;
     int64_t m_vocab = 0;
     int m_ids = -1, m_pos = -1, m_beam = -1, m_mask = -1;  // input indices; -1 = the model has no such input
-    std::vector<std::string> m_variables;
+    std::vector<ov::op::util::VariableInfo> m_variables;
     std::unique_ptr<Engine> m_engine;
     mutable std::mutex m_mu;        // one step at a time on the shared engine
     mutable uint64_t m_owner = 0;   // Session::id whose tokens the KV cache holds
@@ -87,12 +93,17 @@ protected:
 
 class VariableState : public ov::IVariableState {
 public:
-    VariableState(const std::string& name, std::shared_ptr<Session> session);
+    VariableState(const ov::op::util::VariableInfo& info, std::shared_ptr<Session> session);
     void reset() override;
     void set_state(const ov::SoPtr<ov::ITensor>& state) override;
     ov::SoPtr<ov::ITensor> get_state() const override;
 
 private:
+    size_t seq_axis() const;                  // the sequence axis of this variable's KV shape
+    ov::Shape shape(uint32_t seq_len) const;  // this variable's KV shape at a given cached length
+    uint32_t cached_len() const;              // the length get_state reports (after any pending trim)
+
+    ov::op::util::VariableInfo m_info;
     std::shared_ptr<Session> m_session;
 };
 
