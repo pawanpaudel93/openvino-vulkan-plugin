@@ -14,6 +14,7 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
 
 namespace ovvk {
 namespace {
@@ -309,6 +310,7 @@ Lowered lower(const ov::Model& model) {
             fail("RMSNorm epsilons differ between norms");
     hp.rms_eps = eps[0];
 
+    const Node* inv_freq_node = nullptr;
     // rotary inv_freq: the head_dim/2-element constant feeding Sin/Cos, inv_freq[k] = theta^(-2k/head_dim)
     for (const auto& op : ops) {
         if (!(is(op.get(), "Sin") || is(op.get(), "Cos")) || !L.inv_freq.empty())
@@ -326,6 +328,7 @@ Lowered lower(const ov::Model& model) {
                 const size_t k = v.size() - 1;
                 if (v[0] == 1.0 && v[k] > 0 && v[k] < 1) {
                     L.inv_freq = floats(c);
+                    inv_freq_node = c;
                     hp.rope_theta = std::pow(v[k], -double(head_dim) / (2.0 * k));
                 }
                 continue;
@@ -419,12 +422,235 @@ Lowered lower(const ov::Model& model) {
         L.lm_head = get(*m);
         if (int64_t(L.lm_head.cols) != hp.hidden)
             fail("lm_head width differs from hidden size");
+        // an untied lm_head shares the vocabulary with the embedding (token ids index both)
+        if (L.lm_head.rows != L.embed.rows)
+            fail("lm_head has " + std::to_string(L.lm_head.rows) + " rows, the embedding " +
+                 std::to_string(L.embed.rows));
     }
     const auto& out = model.get_results()[0]->get_output_partial_shape(0);
     if (!(out.rank().is_static() && out.size() == 3 && out[2].is_static() && out[2].get_length() == L.lm_head.rows))
         fail("logits shape " + out.to_string() + " is not [batch, seq, " + std::to_string(L.lm_head.rows) + "]");
     hp.vocab = L.lm_head.rows;
     L.last_only = logits_last_only(model);
+
+    // 5. wiring: names and counts above say which weights exist; these checks make sure the graph computes nothing
+    // the fused kernels would skip (biases, scalings, other RoPE variants). Anything else fails here.
+    {
+        // ops seen in the supported exports (and GenAI's slice before the lm_head)
+        static const std::unordered_set<std::string> kAllowed = {
+            "Add", "Assign", "BitwiseAnd", "Broadcast", "Concat", "Constant", "Convert", "Cos", "Divide", "Gather",
+            "LessEqual", "MatMul", "Multiply", "Parameter", "Power", "Range", "ReadValue", "ReduceMean",
+            "ReduceProd", "Reshape", "Result", "ScaledDotProductAttention", "Select", "ShapeOf", "Sin", "Slice",
+            "Split", "Sqrt", "Squeeze", "StridedSlice", "Swish", "Transpose", "Unsqueeze"};
+        for (const auto& [t, n] : type_count)
+            if (!kAllowed.count(t))
+                fail("unsupported op type " + t + " (" + std::to_string(n) + "x) in the graph");
+
+        // constant-only subgraphs (e.g. a bias or scale constant behind a Convert/Reshape)
+        std::unordered_map<const Node*, bool> memo;
+        std::function<bool(const Node*)> const_like = [&](const Node* n) -> bool {
+            if (auto it = memo.find(n); it != memo.end())
+                return it->second;
+            bool c = ov::as_type<const Constant>(n) != nullptr;
+            if (!c && n->get_input_size() > 0 && !is(n, "Parameter") && !is(n, "ReadValue") && !is(n, "ShapeOf")) {
+                c = true;
+                for (size_t i = 0; c && i < n->get_input_size(); ++i)
+                    c = const_like(n->get_input_node_ptr(i));
+            }
+            return memo[n] = c;
+        };
+        auto skip_convert = [](const Node* n) {
+            while (is(n, "Convert"))
+                n = n->get_input_node_ptr(0);
+            return n;
+        };
+        // (Power is not listed: RMSNorm squares its input with a constant exponent)
+        auto arith = [](const Node* n) {
+            return is(n, "Add") || is(n, "Multiply") || is(n, "Subtract") || is(n, "Divide");
+        };
+        // An elementwise op combining `n`'s output with a constant: a bias or a scale the kernels would skip.
+        auto check_no_const_arith = [&](Node* n, const std::string& what) {
+            for (Node* c : consumers(n)) {
+                if (!arith(c))
+                    continue;
+                for (size_t i = 0; i < c->get_input_size(); ++i)
+                    if (c->get_input_node_ptr(i) != n && const_like(c->get_input_node_ptr(i)))
+                        fail(what + " feeds a " + c->get_type_name() + " with a constant (" + c->get_friendly_name() +
+                             "): biases and extra scalings are not supported");
+            }
+        };
+
+        // every linear: x * W^T with the weight on input 1, no constant added to or multiplied into its output
+        std::map<std::string, Node*> mm_of;  // module -> its MatMul
+        for (const auto& op : ops) {
+            if (!is(op.get(), "MatMul"))
+                continue;
+            const std::string* m = matmul_module(op.get());
+            if (!m)
+                continue;
+            auto mm = ov::as_type<const ov::op::v0::MatMul>(op.get());
+            Node* w = op->get_input_node_ptr(1);
+            const std::string* wm = module_of.count(w) ? &module_of.at(w) : matmul_module(w);
+            const bool weight_on_1 = wm && *wm == *m;
+            if (!mm || mm->get_transpose_a() || !mm->get_transpose_b() || !weight_on_1)
+                fail(*m + ": MatMul is not x * W^T with the weight as input 1 (transpose_a=false, transpose_b=true)");
+            if (mm_of.count(*m))
+                fail(*m + ": its weight feeds more than one MatMul");
+            mm_of[*m] = op.get();
+            check_no_const_arith(op.get(), *m);
+        }
+        const std::string lm = L.tied ? "self.model.embed_tokens" : "self.lm_head";
+        for (int64_t i = 0; i < hp.layers; ++i)
+            for (const char* pj : kProjs)
+                if (!mm_of.count("self.model.layers." + std::to_string(i) + "." + pj))
+                    fail("no MatMul reads self.model.layers." + std::to_string(i) + "." + pj);
+        if (!mm_of.count(lm))
+            fail("no lm_head MatMul");
+
+        // logits = the lm_head MatMul itself (optionally converted): no scaling or softcapping after it
+        if (skip_convert(model.get_results()[0]->get_input_node_ptr(0)) != mm_of[lm])
+            fail("the logits are not the lm_head MatMul's output (an op such as a scaling sits in between)");
+
+        // the embedding gather, unscaled
+        Node* gather = nullptr;
+        for (const auto& op : ops) {
+            const std::string* m = is(op.get(), "Gather") ? matmul_module(op.get()) : nullptr;
+            if (m && *m == "self.model.embed_tokens")
+                gather = op.get();
+        }
+        if (!gather)
+            fail("no embedding Gather over the int8 embedding weight");
+        check_no_const_arith(gather, "the embedding");
+
+        // residual stream: x1 = x0 + o_proj(...), x2 = x1 + down_proj(...), layer after layer, from the embedding
+        // to the final norm, with nothing (e.g. a scaling) in between
+        auto residual_add = [&](Node* mm, const std::string& what) -> Node* {
+            Node* add = nullptr;
+            for (Node* c : consumers(mm))
+                if (is(c, "Add"))
+                    add = c;
+            if (!add || consumers(mm).size() != 1)
+                fail(what + ": its output is not added to the residual stream directly");
+            return add;
+        };
+        auto other_input = [&](Node* add, Node* mine) {
+            Node* a = add->get_input_node_ptr(0);
+            return skip_convert(a == mine ? add->get_input_node_ptr(1) : a);
+        };
+        const Node* x = skip_convert(gather);
+        for (int64_t i = 0; i < hp.layers; ++i) {
+            const std::string pre = "self.model.layers." + std::to_string(i) + ".";
+            Node* o = mm_of[pre + "self_attn.o_proj"];
+            Node* a1 = residual_add(o, pre + "self_attn.o_proj");
+            if (other_input(a1, o) != x)
+                fail("layer " + std::to_string(i) + ": the attention residual add does not take the previous residual "
+                     "stream directly (an extra op such as a scaling sits in between)");
+            Node* d = mm_of[pre + "mlp.down_proj"];
+            Node* a2 = residual_add(d, pre + "mlp.down_proj");
+            if (other_input(a2, d) != a1)
+                fail("layer " + std::to_string(i) + ": the MLP residual add does not take the attention residual sum "
+                     "directly");
+            check_no_const_arith(a1, "layer " + std::to_string(i) + "'s attention residual sum");
+            check_no_const_arith(a2, "layer " + std::to_string(i) + "'s MLP residual sum");
+            x = a2;
+        }
+
+        // RoPE: one Cos and one Sin of cat(freqs, freqs) (NeoX layout), freqs = positions x inv_freq (one MatMul,
+        // nothing scaling it), and cos/sin used unscaled
+        if (type_count["Cos"] != 1 || type_count["Sin"] != 1)
+            fail("expected one Cos and one Sin (shared rotary embedding), found " +
+                 std::to_string(type_count["Cos"]) + "/" + std::to_string(type_count["Sin"]));
+        size_t n_rot = 0;
+        for (const auto& op : ops) {
+            if (!is(op.get(), "Cos") && !is(op.get(), "Sin"))
+                continue;
+            const Node* cat = op->get_input_node_ptr(0);
+            if (!is(cat, "Concat") || cat->get_input_size() != 2 ||
+                cat->input_value(0) != cat->input_value(1))
+                fail("the rotary angles are not cat(freqs, freqs) (only NeoX/rotate_half RoPE is supported)");
+            const Node* f = cat->get_input_node_ptr(0);
+            while (is(f, "Transpose") || is(f, "Convert") || is(f, "Reshape") || is(f, "Unsqueeze"))
+                f = f->get_input_node_ptr(0);
+            if (!is(f, "MatMul"))
+                fail("the rotary angles are not positions x inv_freq (" + std::string(f->get_type_name()) +
+                     " in between)");
+            bool has_inv = false, has_pos = false;
+            for (size_t i = 0; i < 2; ++i) {
+                const Node* in = f->get_input_node_ptr(i);
+                if (const_like(in)) {
+                    std::vector<const Node*> todo{in};
+                    while (!todo.empty()) {
+                        const Node* t = todo.back();
+                        todo.pop_back();
+                        has_inv |= t == inv_freq_node;
+                        if (is(t, "Convert") || is(t, "Reshape") || is(t, "Unsqueeze") || is(t, "Broadcast"))
+                            todo.push_back(t->get_input_node_ptr(0));
+                    }
+                } else {
+                    has_pos = true;
+                }
+            }
+            if (!has_inv || !has_pos)
+                fail("the rotary angles are not positions x the inv_freq constant (scaled frequencies or positions)");
+            // cos/sin go (through Unsqueeze/Convert) into Multiplies with q/k only
+            std::vector<Node*> todo{op.get()};
+            while (!todo.empty()) {
+                Node* t = todo.back();
+                todo.pop_back();
+                for (Node* c : consumers(t)) {
+                    if (is(c, "Unsqueeze") || is(c, "Convert") || is(c, "Reshape") || is(c, "Broadcast")) {
+                        todo.push_back(c);
+                        continue;
+                    }
+                    if (!is(c, "Multiply"))
+                        fail(std::string(op->get_type_name()) + " of the rotary angles feeds a " + c->get_type_name() +
+                             " (" + c->get_friendly_name() + "): only q/k * cos + rotate_half(q/k) * sin is supported");
+                    Node* other = c->get_input_node_ptr(0) == t ? c->get_input_node_ptr(1) : c->get_input_node_ptr(0);
+                    if (const_like(other))
+                        fail("the rotary cos/sin are scaled by a constant (" + c->get_friendly_name() +
+                             "): attention-factor RoPE variants are not supported");
+                    if (is(op.get(), "Sin")) {
+                        // rotate_half(x) = cat(-x[half:], x[:half]) with step-1 slices of the same x
+                        auto slice_of = [&](const Node* sl, int64_t start, int64_t stop, const Node*& src) {
+                            if (!is(sl, "Slice") || sl->get_input_size() < 4)
+                                return false;
+                            auto c1 = ov::as_type<const Constant>(sl->get_input_node_ptr(1));
+                            auto c2 = ov::as_type<const Constant>(sl->get_input_node_ptr(2));
+                            auto c3 = ov::as_type<const Constant>(sl->get_input_node_ptr(3));
+                            if (!c1 || !c2 || !c3)
+                                return false;
+                            auto b = c1->cast_vector<int64_t>(), e = c2->cast_vector<int64_t>(),
+                                 st = c3->cast_vector<int64_t>();
+                            src = sl->get_input_node_ptr(0);
+                            return b.size() == 1 && e.size() == 1 && st == std::vector<int64_t>{1} && b[0] == start &&
+                                   (e[0] == stop || (stop < 0 && e[0] >= hp.head_dim));
+                        };
+                        const Node* r = other;
+                        const Node *s0 = nullptr, *s1 = nullptr;
+                        bool ok = is(r, "Concat") && r->get_input_size() == 2 && is(r->get_input_node_ptr(0), "Multiply");
+                        if (ok) {
+                            const Node* neg = r->get_input_node_ptr(0);
+                            const Node* a = neg->get_input_node_ptr(0);
+                            const Node* m1 = neg->get_input_node_ptr(1);
+                            if (const_like(a))
+                                std::swap(a, m1);
+                            auto mc = ov::as_type<const Constant>(skip_convert(m1));
+                            ok = mc && ov::shape_size(mc->get_shape()) == 1 && mc->cast_vector<double>()[0] == -1.0 &&
+                                 slice_of(a, hp.head_dim / 2, -1, s0) &&
+                                 slice_of(r->get_input_node_ptr(1), 0, hp.head_dim / 2, s1) && s0 == s1;
+                        }
+                        if (!ok)
+                            fail("the rotary sin term is not rotate_half(x) * sin with rotate_half(x) = "
+                                 "cat(-x[half:], x[:half]) (" + c->get_friendly_name() +
+                                 "): only NeoX RoPE is supported");
+                        ++n_rot;
+                    }
+                }
+            }
+        }
+        if (n_rot != size_t(2 * hp.layers))
+            fail(std::to_string(n_rot) + " rotary (q/k) applications for " + std::to_string(hp.layers) + " layers");
+    }
 
     // kernel constraints (shaders/*.comp)
     if (hp.head_dim % 2 || hp.head_dim > 256 || 256 % (hp.head_dim / 2))
