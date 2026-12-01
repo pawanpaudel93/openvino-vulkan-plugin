@@ -69,8 +69,8 @@ struct Ctx {
     const Buffer* buf(const std::string& name, const std::vector<T>& v) {
         return buf(name, v.data(), v.size() * sizeof(T));
     }
-    void run(const std::vector<Dispatch>& ds, uint32_t token, uint32_t pos) {
-        Step s{token, pos, 0, 0};
+    void run(const std::vector<Dispatch>& ds, uint32_t token, uint32_t pos, uint32_t n = 0, uint32_t row = 0) {
+        Step s{token, pos, n, row};
         std::memcpy(step.map, &s, sizeof s);
         Program prog(dev, step, ds, nullptr);
         prog.submit();
@@ -404,6 +404,240 @@ void test_gateup_mix(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs_g, uint32_t
     report(name, got, want, 1e-5);
 }
 
+// ---- batched prefill kernels (pf_*.comp): a chunk buffer of T rows of which the first cnt are live
+
+// rows >= cnt of a [T][width] output must be left as they were
+void check_untouched(const char* name, const std::vector<float>& got, const std::vector<float>& before, uint32_t cnt,
+                     uint32_t T, uint32_t width) {
+    for (size_t i = size_t(cnt) * width; i < size_t(T) * width; ++i)
+        if (got[i] != before[i]) {
+            std::printf("  %s wrote past the chunk's %u tokens (index %zu)\n", name, cnt, i);
+            ++failures;
+            return;
+        }
+}
+
+void test_pf_mm(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group, uint32_t mode) {
+    QWeight w = make_weight(rows, in, group);
+    std::vector<float> sc(7, 0.f);  // scale_off 7 checks the offset
+    sc.insert(sc.end(), w.scale.begin(), w.scale.end());
+    auto x = randf(size_t(T) * in);
+    auto y0 = randf(size_t(T) * rows, -2, 2);
+    const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w.bytes), *bs = c.buf("s", sc), *by = c.buf("y", y0);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("pf_mm");
+    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[3] = 7, d.params.u[4] = mode, d.params.u[5] = group;
+    d.storage = {{bx}, {bw}, {bs}, {by}};
+    d.groups = (rows + 63) / 64 * ((T + 63) / 64);
+    c.run({d}, 0, 0, cnt);
+    auto all = c.get<float>(by, size_t(T) * rows);
+    std::vector<float> got(all.begin(), all.begin() + size_t(cnt) * rows);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < cnt; ++t) {
+        std::vector<float> xt(x.begin() + size_t(t) * in, x.begin() + size_t(t + 1) * in);
+        for (uint32_t r = 0; r < rows; ++r) {
+            const double v = ref_dot(w, r, xt), y = y0[size_t(t) * rows + r];
+            want.push_back(mode == 0 ? v : mode == 1 ? y + v : y / (1.0 + std::exp(-y)) * v);
+        }
+    }
+    const std::string name = std::string("pf_mm ") + (group ? "int4 g" + std::to_string(group) : "int8") + " " +
+                             std::to_string(in) + "->" + std::to_string(rows) + " T" + std::to_string(T) + " n" +
+                             std::to_string(cnt) + (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
+    report(name.c_str(), got, want, 1e-5);
+    check_untouched(name.c_str(), all, y0, cnt, T, rows);
+}
+
+void test_pf_rmsnorm(Ctx& c, uint32_t n, uint32_t T, uint32_t cnt) {
+    auto x = randf(size_t(T) * n, -3, 3);
+    auto w = randf(n + 5, 0.5f, 1.5f);
+    const float eps = 1e-6f;
+    auto y0 = randf(size_t(T) * n);
+    const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w), *by = c.buf("y", y0);
+    auto ref_row = [&](uint32_t row, std::vector<double>& out) {
+        double ss = 0;
+        for (uint32_t i = 0; i < n; ++i)
+            ss += double(x[size_t(row) * n + i]) * x[size_t(row) * n + i];
+        const double r = 1.0 / std::sqrt(ss / n + eps);
+        for (uint32_t i = 0; i < n; ++i)
+            out.push_back(x[size_t(row) * n + i] * r * w[5 + i]);
+    };
+    Dispatch d;
+    d.kernel = &c.dev.kernel("pf_rmsnorm");
+    d.params.u[0] = n, d.params.u[1] = 5, d.params.u[2] = 0, d.params.f[0] = eps;
+    d.storage = {{bx}, {bw}, {by}};
+    d.groups = T;
+    c.run({d}, 0, 0, cnt);
+    auto all = c.get<float>(by, size_t(T) * n);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < cnt; ++t)
+        ref_row(t, want);
+    report(("pf_rmsnorm T" + std::to_string(T) + " n" + std::to_string(cnt)).c_str(),
+           std::vector<float>(all.begin(), all.begin() + size_t(cnt) * n), want, 1e-5);
+    check_untouched("pf_rmsnorm", all, y0, cnt, T, n);
+    // one selected row -> output row 0 (the final norm before the lm_head)
+    const uint32_t row = cnt - 1;
+    const Buffer* bl = c.buf("yl", nullptr, n * 4);
+    d.params.u[2] = 1;
+    d.storage = {{bx}, {bw}, {bl}};
+    c.run({d}, 0, 0, 0, row);
+    want.clear();
+    ref_row(row, want);
+    report(("pf_rmsnorm row " + std::to_string(row)).c_str(), c.get<float>(bl, n), want, 1e-5);
+}
+
+void test_pf_embed(Ctx& c, uint32_t rows, uint32_t cols, uint32_t T, const std::vector<uint32_t>& ids) {
+    const uint32_t cnt = uint32_t(ids.size());
+    auto w = randi8(size_t(rows) * cols);
+    auto sc = randf(rows, 0.001f, 0.02f);
+    const uint32_t split = rows / 2;
+    const Buffer* wa = c.buf("wa", w.data(), size_t(split) * cols);
+    const Buffer* wb = c.buf("wb", w.data() + size_t(split) * cols, size_t(rows - split) * cols);
+    std::vector<uint32_t> idv(ids);
+    idv.resize(T, 0);  // ids past cnt: token 0, which must not be gathered
+    auto x0 = randf(size_t(T) * cols);
+    const Buffer *bs = c.buf("s", sc), *bi = c.buf("ids", idv), *bx = c.buf("x", x0);
+    std::vector<Dispatch> ds(2);
+    for (int part = 0; part < 2; ++part) {
+        ds[part].kernel = &c.dev.kernel("pf_embed");
+        ds[part].params.u[0] = part ? split : 0, ds[part].params.u[1] = part ? rows - split : split;
+        ds[part].params.u[2] = cols, ds[part].params.u[3] = 0;
+        ds[part].storage = {{part ? wb : wa}, {bs}, {bi}, {bx}};
+        ds[part].groups = T;
+        ds[part].barrier_after = false;
+    }
+    c.run(ds, 0, 0, cnt);
+    auto all = c.get<float>(bx, size_t(T) * cols);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < cnt; ++t)
+        for (uint32_t i = 0; i < cols; ++i)
+            want.push_back(double(sc[ids[t]]) * w[size_t(ids[t]) * cols + i]);
+    report(("pf_embed T" + std::to_string(T) + " n" + std::to_string(cnt)).c_str(),
+           std::vector<float>(all.begin(), all.begin() + size_t(cnt) * cols), want, 1e-6);
+    check_untouched("pf_embed", all, x0, cnt, T, cols);
+}
+
+std::vector<float> rope_table(uint32_t hd, uint32_t n_ctx) {
+    const uint32_t half = hd / 2;
+    std::vector<float> rope(size_t(n_ctx) * half * 2);
+    for (uint32_t p = 0; p < n_ctx; ++p)
+        for (uint32_t i = 0; i < half; ++i) {
+            const float a = float(p) * float(std::pow(1e6, -2.0 * i / hd));
+            rope[(size_t(p) * half + i) * 2] = float(std::cos(double(a)));
+            rope[(size_t(p) * half + i) * 2 + 1] = float(std::sin(double(a)));
+        }
+    return rope;
+}
+
+// per-token q/k norm + RoPE at positions p0 .. p0+cnt-1, K/V into the cache at those slots
+void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t p0, uint32_t T,
+                    uint32_t cnt) {
+    const uint32_t half = hd / 2, qw = nh * hd, kw = nkv * hd;
+    auto q = randf(size_t(T) * qw, -2, 2), k = randf(size_t(T) * kw, -2, 2), v = randf(size_t(T) * kw, -2, 2);
+    auto nw = randf(2 * hd + 3, 0.5f, 1.5f);
+    auto rope = rope_table(hd, n_ctx);
+    const float eps = 1e-6f;
+    const Buffer *bq = c.buf("q", q), *bk = c.buf("k", k), *bv = c.buf("v", v), *bn = c.buf("n", nw),
+                 *br = c.buf("rope", rope);
+    const Buffer* kc = c.buf("kc", nullptr, size_t(n_ctx) * kw * 2);
+    const Buffer* vc = c.buf("vc", nullptr, size_t(n_ctx) * kw * 2);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("pf_qkrope");
+    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.u[3] = 3, d.params.u[4] = 3 + hd;
+    d.params.f[0] = eps;
+    d.storage = {{bq}, {bk}, {bv}, {bn}, {br}, {kc}, {vc}};
+    d.groups = T * (nh + nkv);
+    c.run({d}, 0, p0, cnt);
+    auto norm_rope = [&](const float* x, const float* w, uint32_t pos, std::vector<double>& out) {
+        double ss = 0;
+        for (uint32_t i = 0; i < hd; ++i)
+            ss += double(x[i]) * x[i];
+        const double r = 1.0 / std::sqrt(ss / hd + eps);
+        std::vector<double> s(hd);
+        for (uint32_t i = 0; i < hd; ++i)
+            s[i] = x[i] * r * w[i];
+        for (uint32_t i = 0; i < hd; ++i) {
+            const uint32_t j = i % half;
+            const double cs = rope[(size_t(pos) * half + j) * 2], sn = rope[(size_t(pos) * half + j) * 2 + 1];
+            out.push_back(i < half ? s[i] * cs - s[i + half] * sn : s[i] * cs + s[i - half] * sn);
+        }
+    };
+    std::vector<double> wq, wk, wv;
+    for (uint32_t t = 0; t < cnt; ++t) {
+        for (uint32_t h = 0; h < nh; ++h)
+            norm_rope(&q[size_t(t) * qw + h * hd], &nw[3], p0 + t, wq);
+        for (uint32_t h = 0; h < nkv; ++h)
+            norm_rope(&k[size_t(t) * kw + h * hd], &nw[3 + hd], p0 + t, wk);
+        for (uint32_t i = 0; i < kw; ++i)
+            wv.push_back(v[size_t(t) * kw + i]);
+    }
+    const std::string tag = "hd" + std::to_string(hd) + " p0 " + std::to_string(p0) + " n" + std::to_string(cnt);
+    auto qall = c.get<float>(bq, size_t(T) * qw);
+    report(("pf_qkrope (q) " + tag).c_str(), std::vector<float>(qall.begin(), qall.begin() + size_t(cnt) * qw), wq,
+           1e-5);
+    check_untouched("pf_qkrope q", qall, q, cnt, T, qw);
+    auto kall = c.get<uint16_t>(kc, size_t(n_ctx) * kw), vall = c.get<uint16_t>(vc, size_t(n_ctx) * kw);
+    std::vector<float> kf, vf;
+    for (size_t i = size_t(p0) * kw; i < size_t(p0 + cnt) * kw; ++i)
+        kf.push_back(f16::to_f32(kall[i])), vf.push_back(f16::to_f32(vall[i]));
+    report(("pf_qkrope (K -> cache) " + tag).c_str(), kf, wk, 1e-3);
+    report(("pf_qkrope (V -> cache) " + tag).c_str(), vf, wv, 1e-3);
+    for (size_t i = 0; i < kall.size(); ++i)
+        if ((i < size_t(p0) * kw || i >= size_t(p0 + cnt) * kw) && (kall[i] != 0 || vall[i] != 0)) {
+            std::printf("  pf_qkrope wrote outside slots %u..%u\n", p0, p0 + cnt - 1);
+            ++failures;
+            break;
+        }
+}
+
+// causal chunk attention: query t (position p0 + t) over cache slots 0 .. p0 + t
+void test_pf_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t p0, uint32_t T,
+                  uint32_t cnt) {
+    const uint32_t qw = nh * hd, kw = nkv * hd;
+    auto q = randf(size_t(T) * qw, -1, 1);
+    std::vector<uint16_t> kc(size_t(n_ctx) * kw), vc(kc.size());
+    std::normal_distribution<float> nd(0.f, 1.f);
+    for (size_t i = 0; i < kc.size(); ++i)
+        kc[i] = f16::from_f32(nd(rng) * 2.f), vc[i] = f16::from_f32(nd(rng));
+    const float scale = 1.f / std::sqrt(float(hd));
+    auto o0 = randf(size_t(T) * qw);
+    const Buffer *bq = c.buf("q", q), *bk = c.buf("kc", kc), *bv = c.buf("vc", vc), *bo = c.buf("o", o0);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("pf_attn");
+    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.f[0] = scale;
+    d.storage = {{bq}, {bk}, {bv}, {bo}};
+    const uint32_t bq_rows = 2048 / hd;
+    d.groups = nh * ((T + bq_rows - 1) / bq_rows);
+    c.run({d}, 0, p0, cnt);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < cnt; ++t)
+        for (uint32_t h = 0; h < nh; ++h) {
+            const uint32_t kvh = h / (nh / nkv), L = p0 + t + 1;
+            std::vector<double> s(L);
+            double m = -1e300;
+            for (uint32_t j = 0; j < L; ++j) {
+                double acc = 0;
+                for (uint32_t i = 0; i < hd; ++i)
+                    acc += double(q[size_t(t) * qw + h * hd + i]) * f16::to_f32(kc[(size_t(j) * nkv + kvh) * hd + i]);
+                s[j] = acc * scale;
+                m = std::max(m, s[j]);
+            }
+            double sum = 0;
+            for (auto& x : s)
+                sum += (x = std::exp(x - m));
+            for (uint32_t i = 0; i < hd; ++i) {
+                double acc = 0;
+                for (uint32_t j = 0; j < L; ++j)
+                    acc += s[j] * f16::to_f32(vc[(size_t(j) * nkv + kvh) * hd + i]);
+                want.push_back(acc / sum);
+            }
+        }
+    auto all = c.get<float>(bo, size_t(T) * qw);
+    const std::string name = "pf_attn hd" + std::to_string(hd) + " p0 " + std::to_string(p0) + " T" +
+                             std::to_string(T) + " n" + std::to_string(cnt);
+    report(name.c_str(), std::vector<float>(all.begin(), all.begin() + size_t(cnt) * qw), want, 1e-5);
+    check_untouched(name.c_str(), all, o0, cnt, T, qw);
+}
+
 }  // namespace
 
 int main() {
@@ -451,6 +685,34 @@ int main() {
         test_gateup_mix(c, 1024, 3072, 64, 0, "gateup_mix int4/int8");
         test_gateup_mix(c, 1024, 3072, 0, 64, "gateup_mix int8/int4");
         test_gateup_mix(c, 1024, 3072, 0, 0, "gateup_mix int8/int8");
+        // batched prefill: chunk buffers of T rows, cnt live (full, odd, partial, a single token, two token tiles)
+        test_pf_mm(c, 1024, 1000, 64, 64, 0, 0);
+        test_pf_mm(c, 1024, 1000, 64, 37, 0, 1);
+        test_pf_mm(c, 1024, 2048, 64, 64, 64, 0);
+        test_pf_mm(c, 3072, 1024, 64, 5, 64, 1);
+        test_pf_mm(c, 1024, 1000, 64, 17, 128, 0);
+        test_pf_mm(c, 1024, 100, 64, 1, 32, 1);
+        test_pf_mm(c, 1024, 100, 128, 70, 0, 0);
+        test_pf_mm(c, 1024, 3072, 64, 33, 0, 2);
+        test_pf_mm(c, 1024, 3072, 64, 64, 64, 2);
+        test_pf_mm(c, 16, 70, 32, 3, 0, 0);
+        test_pf_rmsnorm(c, 1024, 64, 64);
+        test_pf_rmsnorm(c, 1024, 64, 23);
+        test_pf_embed(c, 1000, 1024, 64, {3, 777, 500, 499, 3, 999, 0});
+        test_pf_qkrope(c, 128, 16, 8, 256, 0, 64, 64);
+        test_pf_qkrope(c, 128, 16, 8, 256, 100, 64, 37);
+        test_pf_qkrope(c, 64, 8, 4, 256, 7, 64, 1);
+        test_pf_qkrope(c, 256, 8, 2, 256, 33, 64, 50);
+        test_pf_attn(c, 128, 16, 8, 1024, 0, 64, 64);
+        test_pf_attn(c, 128, 16, 8, 1024, 0, 64, 1);
+        test_pf_attn(c, 128, 16, 8, 1024, 100, 64, 37);
+        test_pf_attn(c, 128, 16, 8, 1024, 129, 128, 100);
+        test_pf_attn(c, 128, 16, 8, 4096, 4096 - 50, 64, 50);
+        test_pf_attn(c, 128, 16, 8, 4096, 4096 - 64, 64, 64);
+        test_pf_attn(c, 64, 8, 4, 1024, 300, 64, 64);
+        test_pf_attn(c, 64, 8, 4, 1024, 0, 64, 45);
+        test_pf_attn(c, 256, 8, 2, 1024, 77, 64, 13);
+        test_pf_attn(c, 256, 8, 2, 1024, 0, 64, 64);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

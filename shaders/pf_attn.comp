@@ -1,0 +1,113 @@
+#version 450
+// Prefill attention for a chunk, causal: the query of chunk token i (position st.pos + i) attends to KV slots
+// 0 .. st.pos + i, i.e. the earlier chunks plus this chunk's own causal part (written by pf_qkrope before this runs).
+// GQA: query head h reads KV head h / (NH / NKV). f32 accumulation, f16 KV cache, online softmax.
+//
+// A workgroup takes one query head and a block of BQ chunk tokens, BQ = 2048 / HD (16 at head_dim 128), so a chunk
+// of T tokens spreads over NH * ceil(T / BQ) workgroups. It walks the keys in tiles of BK = 256 / BQ = HD / 8, all its
+// queries sharing each key and value read:
+//   1. scores: invocation (i, j) = (t / BK, t % BK) computes q_i . k_j (masked to -1e30 past query i's position);
+//   2. softmax: invocation i < BQ keeps query i's running max and sum, rescales and turns its scores into weights;
+//   3. values: invocation (i, c) = (t / BK, t % BK) owns 8 output dims of query i, acc = acc * f_i + sum_j p_ij v_j.
+// Shared memory: q block 2048 floats + 256 scores + 256 per-row factors = 10 KiB. Needs HD % 8 == 0, 8 <= HD <= 256.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer Q { float q[]; };     // [chunk][NH*HD] (normed, roped)
+layout(std430, binding = 3) readonly buffer KC { uint kc[]; };    // [n_ctx][NKV][HD/2] packed f16 pairs
+layout(std430, binding = 4) readonly buffer VC { uvec4 vc[]; };   // the same layout, 4 pairs per uvec4
+layout(std430, binding = 5) writeonly buffer O { float o[]; };    // [chunk][NH*HD]
+#define HD    p.u0.x
+#define NH    p.u0.y
+#define NKV   p.u0.z
+#define SCALE p.f0.x
+const float NEG = -1e30;
+shared float qs[2048];
+shared float ps[256];
+shared float fs[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint idx = wg_index();
+    uint h = idx % NH;
+    uint BQ = 2048u / HD, BK = HD / 8u;
+    uint q0 = (idx / NH) * BQ;
+    uint cnt = st.n;
+    if (q0 >= cnt)
+        return;  // the whole workgroup: this query block is past the chunk's end
+    uint kvh = h / (NH / NKV);
+    uint half_hd = HD / 2u;
+    uint stride = NH * HD;
+    for (uint e = t; e < BQ * HD; e += 256u) {
+        uint tok = q0 + e / HD;
+        qs[e] = tok < cnt ? q[tok * stride + h * HD + e % HD] : 0.0;
+    }
+    barrier();
+    uint i = t / BK, j = t % BK;
+    // the last slot query i may read (rows past the chunk's end act as its last row and are not written)
+    uint lim = st.pos + min(q0 + i, cnt - 1u);
+    uint kend = st.pos + min(q0 + BQ, cnt) - 1u;  // the block's last slot
+    float m = NEG, l = 0.0;                        // row stats, used by invocations t < BQ (row t)
+    vec2 acc0 = vec2(0.0), acc1 = vec2(0.0), acc2 = vec2(0.0), acc3 = vec2(0.0);
+    for (uint k0 = 0u; k0 <= kend; k0 += BK) {
+        uint key = k0 + j;
+        float s = NEG;
+        if (key <= lim) {
+            uint kb = (key * NKV + kvh) * half_hd, qb = i * HD;
+            float d = 0.0;
+            for (uint jj = 0u; jj < half_hd; ++jj) {
+                vec2 kk = unpackHalf2x16(kc[kb + jj]);
+                d += qs[qb + 2u * jj] * kk.x + qs[qb + 2u * jj + 1u] * kk.y;
+            }
+            s = d * SCALE;
+        }
+        ps[t] = s;
+        barrier();
+        if (t < BQ) {
+            float mx = NEG;
+            for (uint jj = 0u; jj < BK; ++jj)
+                mx = max(mx, ps[t * BK + jj]);
+            float nm = max(m, mx);   // finite from the first tile on: slot 0 is valid for every row
+            float f = exp(m - nm);   // 0 on the first tile (m = -1e30): l and acc are 0 then
+            float sum = 0.0;
+            for (uint jj = 0u; jj < BK; ++jj) {
+                float pv = exp(ps[t * BK + jj] - nm);  // masked scores give exp(-1e30 - nm) = 0
+                ps[t * BK + jj] = pv;
+                sum += pv;
+            }
+            l = l * f + sum;
+            m = nm;
+            fs[t] = f;
+        }
+        barrier();
+        float f = fs[i];
+        acc0 *= f;
+        acc1 *= f;
+        acc2 *= f;
+        acc3 *= f;
+        uint n = min(BK, kend + 1u - k0);  // keys past the block's last slot are never read
+        for (uint jj = 0u; jj < n; ++jj) {
+            float pv = ps[i * BK + jj];
+            uvec4 vv = vc[((k0 + jj) * NKV + kvh) * (half_hd / 4u) + j];
+            acc0 += pv * unpackHalf2x16(vv.x);
+            acc1 += pv * unpackHalf2x16(vv.y);
+            acc2 += pv * unpackHalf2x16(vv.z);
+            acc3 += pv * unpackHalf2x16(vv.w);
+        }
+        barrier();  // ps and fs are rewritten by the next tile
+    }
+    if (t < BQ)
+        fs[t] = l;
+    barrier();
+    uint tok = q0 + i;
+    if (tok < cnt) {
+        float inv = 1.0 / fs[i];
+        uint ob = tok * stride + h * HD + 8u * j;
+        o[ob + 0u] = acc0.x * inv;
+        o[ob + 1u] = acc0.y * inv;
+        o[ob + 2u] = acc1.x * inv;
+        o[ob + 3u] = acc1.y * inv;
+        o[ob + 4u] = acc2.x * inv;
+        o[ob + 5u] = acc2.y * inv;
+        o[ob + 6u] = acc3.x * inv;
+        o[ob + 7u] = acc3.y * inv;
+    }
+}

@@ -35,6 +35,21 @@ const uint32_t kSpvMatvecQ4[] = {
 const uint32_t kSpvGateupMix[] = {
 #include "gateup_mix.spv.inc"
 };
+const uint32_t kSpvPfEmbed[] = {
+#include "pf_embed.spv.inc"
+};
+const uint32_t kSpvPfRmsnorm[] = {
+#include "pf_rmsnorm.spv.inc"
+};
+const uint32_t kSpvPfMm[] = {
+#include "pf_mm.spv.inc"
+};
+const uint32_t kSpvPfQkrope[] = {
+#include "pf_qkrope.spv.inc"
+};
+const uint32_t kSpvPfAttn[] = {
+#include "pf_attn.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -49,6 +64,9 @@ const Embedded kEmbedded[] = {
     {"qkrope", kSpvQkrope, sizeof kSpvQkrope, 7},    {"attn_split", kSpvAttnSplit, sizeof kSpvAttnSplit, 4},
     {"attn_merge", kSpvAttnMerge, sizeof kSpvAttnMerge, 2},
     {"matvec_q4", kSpvMatvecQ4, sizeof kSpvMatvecQ4, 4}, {"gateup_mix", kSpvGateupMix, sizeof kSpvGateupMix, 5},
+    {"pf_embed", kSpvPfEmbed, sizeof kSpvPfEmbed, 4},    {"pf_rmsnorm", kSpvPfRmsnorm, sizeof kSpvPfRmsnorm, 3},
+    {"pf_mm", kSpvPfMm, sizeof kSpvPfMm, 4},             {"pf_qkrope", kSpvPfQkrope, sizeof kSpvPfQkrope, 7},
+    {"pf_attn", kSpvPfAttn, sizeof kSpvPfAttn, 4},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

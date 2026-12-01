@@ -2,15 +2,15 @@
 //   binding 0: Step   - uniform, host-visible, rewritten before each submit (the only per-token data)
 //   binding 1: Params - uniform, written once at compile time, one 256-byte slot per dispatch (dims, offsets)
 //   binding 2..: storage buffers (at most 7 per kernel: WebGPU allows 8 per stage)
-// WebGPU limits (the kernels also run through kwvk, unkernel's Vulkan-to-WebGPU layer) respected by all kernels: no subgroup ops, <= 256 invocations, shared memory well under 16 KiB,
+// WebGPU limits (the kernels also run through kwvk, unkernel's Vulkan-to-WebGPU layer) respected by all kernels: no subgroup ops, <= 256 invocations, shared memory <= 13312 bytes (attn_split; WebGPU: 16 KiB),
 // no NaN/Inf literals (-1e30 stands for minus infinity), read-only buffers declared readonly.
 #extension GL_GOOGLE_include_directive : enable
 
 layout(std140, set = 0, binding = 0) uniform Step {
     uint token;  // token id fed to the embedding gather
     uint pos;    // position of this token = its KV slot; attention covers slots [0, pos]
-    uint pad0;
-    uint pad1;
+    uint n;      // prefill programs: tokens in this chunk (the chunk's positions are pos .. pos + n - 1); decode: 0
+    uint row;    // prefill logits program: the chunk row whose logits are computed
 } st;
 
 layout(std140, set = 0, binding = 1) uniform Params {

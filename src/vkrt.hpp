@@ -22,7 +22,8 @@ constexpr VkDeviceSize kMaxBinding = 128ull << 20;
 // The most storage buffers one kernel binds (qkrope.comp: 7); devices must allow this many per stage.
 constexpr uint32_t kMaxStorageBindings = 7;
 // The most workgroup shared memory one kernel uses (attn_split.comp: 2304 + 512 + 256 + 256 words); devices must
-// allow this much. WebGPU's default maxComputeWorkgroupStorageSize is 16384.
+// allow this much. The prefill kernels use less (pf_attn.comp: 2048 + 256 + 256 words = 10240 bytes; pf_mm.comp:
+// 2 x 16 x 64 words = 8192 bytes). WebGPU's default maxComputeWorkgroupStorageSize is 16384.
 constexpr uint32_t kSharedBytes = (2304 + 512 + 256 + 256) * 4;
 
 // How decode attention is split (attn_split.comp + attn_merge.comp; the shaders derive the same tile size from HD).
@@ -71,9 +72,11 @@ struct Params {
     float f[4] = {};
 };
 
-// Per-token data; layout matches `Step` in common.glsl.
+// Per-token data; layout matches `Step` in common.glsl. Prefill programs use pos as the chunk's first position and
+// n as its token count (their token ids are in a separate host-visible buffer); the prefill logits program reads
+// `row`, the chunk row whose logits it computes.
 struct Step {
-    uint32_t token = 0, pos = 0, pad0 = 0, pad1 = 0;
+    uint32_t token = 0, pos = 0, n = 0, row = 0;
 };
 
 struct Kernel {

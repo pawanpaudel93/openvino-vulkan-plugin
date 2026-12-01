@@ -1,0 +1,30 @@
+#version 450
+// Prefill embedding gather: x[t][c] = scale[ids[t]] * W[ids[t], c] for the chunk's tokens t < st.n. One workgroup
+// per token; one dispatch per row part of the table (as embed.comp), only the part holding the token writes.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer W { uint w[]; };      // this part's rows, int8 packed 4 per uint
+layout(std430, binding = 3) readonly buffer S { float sc[]; };    // all per-row scales (f32)
+layout(std430, binding = 4) readonly buffer I { uint ids[]; };    // the chunk's token ids (host-visible)
+layout(std430, binding = 5) writeonly buffer X { float x[]; };    // [chunk][COLS]
+#define ROW_BEGIN p.u0.x
+#define ROWS      p.u0.y
+#define COLS      p.u0.z
+#define SCALE_OFF p.u0.w
+void main() {
+    uint t = wg_index();
+    if (t >= st.n)
+        return;
+    uint tok = ids[t];
+    if (tok < ROW_BEGIN || tok >= ROW_BEGIN + ROWS)
+        return;
+    float s = sc[SCALE_OFF + tok];
+    uint base = (tok - ROW_BEGIN) * (COLS / 4u), out_base = t * COLS;
+    for (uint i = gl_LocalInvocationID.x; i < COLS / 4u; i += 256u) {
+        vec4 v = unpack_i8x4(w[base + i]) * s;
+        x[out_base + 4u * i] = v.x;
+        x[out_base + 4u * i + 1u] = v.y;
+        x[out_base + 4u * i + 2u] = v.z;
+        x[out_base + 4u * i + 3u] = v.w;
+    }
+}

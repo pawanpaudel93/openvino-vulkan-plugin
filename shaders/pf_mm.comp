@@ -1,0 +1,106 @@
+#version 450
+// Prefill linear layer for a chunk of tokens: Y[t][r] (=|+=|swiglu) sum_c W[r, c] * X[t][c] for t < st.n, with
+// OpenVINO's weights used as stored:
+//   FMT 0: int8, one scale per row (applied after the sum);
+//   FMT = group size (multiple of 32): int4 packed two per byte, one scale per group (applied as the tile is loaded).
+// Tiled matrix x matrix: a workgroup computes 64 rows x 64 tokens, stepping over the input 16 columns at a time
+// through shared memory, so every weight is read once per 64 tokens (once per chunk) instead of once per token.
+// 256 invocations, each owning 4 rows x 4 tokens. Shared memory: 2 x 16 x 64 floats = 8 KiB.
+// MODE 0: store; 1: add (fused residual add); 2: Y = swish(Y) * v (SwiGLU: the gate's output is already in Y).
+#include "common.glsl"
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };     // [chunk][IN]
+layout(std430, binding = 3) readonly buffer W { uint w[]; };     // [ROWS][IN] int8, or [ROWS][IN/2] int4 bytes
+layout(std430, binding = 4) readonly buffer S { float sc[]; };
+layout(std430, binding = 5) buffer Y { float y[]; };             // [chunk][ROWS]
+#define IN        p.u0.x
+#define ROWS      p.u0.y
+#define SCALE_OFF p.u0.w
+#define MODE      p.u1.x
+#define FMT       p.u1.y
+const uint BM = 64u, BN = 64u, BK = 16u;
+shared float ws[BK][BM];
+shared float xs[BK][BN];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint n_rt = (ROWS + BM - 1u) / BM;
+    uint idx = wg_index();
+    uint row0 = (idx % n_rt) * BM, tok0 = (idx / n_rt) * BN;
+    uint cnt = st.n;
+    if (tok0 >= cnt)
+        return;  // the whole workgroup: this token tile is past the chunk's end
+    uint tr = t % 16u, tn = t / 16u;
+    float acc[16];
+    for (uint i = 0u; i < 16u; ++i)
+        acc[i] = 0.0;
+    // loaders: X tile 64 tokens x 16 columns = 256 vec4 (one each); W tile 64 rows x 16 columns
+    uint lx_tok = t / 4u, lx_q = t % 4u;
+    bool lx_ok = tok0 + lx_tok < cnt;
+    for (uint k0 = 0u; k0 < IN; k0 += BK) {
+        vec4 xv = lx_ok ? x[((tok0 + lx_tok) * IN + k0) / 4u + lx_q] : vec4(0.0);
+        xs[lx_q * 4u + 0u][lx_tok] = xv.x;
+        xs[lx_q * 4u + 1u][lx_tok] = xv.y;
+        xs[lx_q * 4u + 2u][lx_tok] = xv.z;
+        xs[lx_q * 4u + 3u][lx_tok] = xv.w;
+        if (FMT == 0u) {  // 64 rows x 4 words of 4 int8
+            uint r = t / 4u, q = t % 4u;
+            vec4 v = row0 + r < ROWS ? unpack_i8x4(w[((row0 + r) * IN + k0) / 4u + q]) : vec4(0.0);
+            ws[q * 4u + 0u][r] = v.x;
+            ws[q * 4u + 1u][r] = v.y;
+            ws[q * 4u + 2u][r] = v.z;
+            ws[q * 4u + 3u][r] = v.w;
+        } else if (t < 128u) {  // 64 rows x 2 words of 8 int4; 16 columns never straddle a group (FMT % 32 == 0)
+            uint r = t / 2u, q = t % 2u;
+            vec4 lo = vec4(0.0), hi = vec4(0.0);
+            if (row0 + r < ROWS) {
+                int i = int(w[((row0 + r) * IN + k0) / 8u + q]);
+                float s = sc[SCALE_OFF + (row0 + r) * (IN / FMT) + k0 / FMT];
+                lo = unpack_i4_lo(i) * s;
+                hi = unpack_i4_hi(i) * s;
+            }
+            ws[q * 8u + 0u][r] = lo.x;
+            ws[q * 8u + 1u][r] = lo.y;
+            ws[q * 8u + 2u][r] = lo.z;
+            ws[q * 8u + 3u][r] = lo.w;
+            ws[q * 8u + 4u][r] = hi.x;
+            ws[q * 8u + 5u][r] = hi.y;
+            ws[q * 8u + 6u][r] = hi.z;
+            ws[q * 8u + 7u][r] = hi.w;
+        }
+        barrier();
+        for (uint k = 0u; k < BK; ++k) {
+            vec4 a = vec4(ws[k][tr], ws[k][tr + 16u], ws[k][tr + 32u], ws[k][tr + 48u]);
+            vec4 b = vec4(xs[k][tn], xs[k][tn + 16u], xs[k][tn + 32u], xs[k][tn + 48u]);
+            for (uint j = 0u; j < 4u; ++j) {
+                acc[j * 4u + 0u] += a[j] * b.x;
+                acc[j * 4u + 1u] += a[j] * b.y;
+                acc[j * 4u + 2u] += a[j] * b.z;
+                acc[j * 4u + 3u] += a[j] * b.w;
+            }
+        }
+        barrier();  // the tiles are overwritten by the next step
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        uint row = row0 + tr + 16u * j;
+        if (row >= ROWS)
+            continue;
+        float s = FMT == 0u ? sc[SCALE_OFF + row] : 1.0;
+        for (uint b = 0u; b < 4u; ++b) {
+            uint tok = tok0 + tn + 16u * b;
+            if (tok >= cnt)
+                continue;
+            uint o = tok * ROWS + row;
+            float v = s * acc[j * 4u + b];
+            if (MODE == 0u) {
+                y[o] = v;
+            } else if (MODE == 1u) {
+                y[o] += v;
+            } else {
+                float g = y[o];
+                // swish(g) = g * sigmoid(g); the clamp keeps exp() finite (as gateup.comp)
+                y[o] = g / (1.0 + exp(clamp(-g, -80.0, 80.0))) * v;
+            }
+        }
+    }
+}

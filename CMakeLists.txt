@@ -50,7 +50,9 @@ if(NOT VULKAN_LIBRARY)
 endif()
 
 # ---- kernels: GLSL -> SPIR-V (Vulkan 1.2) -> C array text, #included by src/vkrt.cpp
-set(KERNELS embed rmsnorm matvec gateup qkrope attn_split attn_merge matvec_q4 gateup_mix)
+# pf_*: the batched prefill kernels (a chunk of prompt tokens per run)
+set(KERNELS embed rmsnorm matvec gateup qkrope attn_split attn_merge matvec_q4 gateup_mix pf_embed pf_rmsnorm pf_mm pf_qkrope
+    pf_attn)
 set(SPV_DIR ${CMAKE_BINARY_DIR}/spv)
 file(MAKE_DIRECTORY ${SPV_DIR})
 set(SPV_INCS)

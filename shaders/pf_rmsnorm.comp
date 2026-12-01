@@ -1,0 +1,41 @@
+#version 450
+// Prefill RMSNorm (as rmsnorm.comp: y = x * (1 / sqrt(mean(x^2) + eps)) * w), one workgroup per token row:
+//   ROW_MODE 0: rows t < st.n of x -> the same rows of y;
+//   ROW_MODE 1: only row st.row of x -> y row 0 (the final norm before the lm_head, for one position);
+//               the row is st.row, so the host picks the row per run without re-recording.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { float x[]; };
+layout(std430, binding = 3) readonly buffer N { float nw[]; };   // all norm weights; this one at W_OFF
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+#define LEN      p.u0.x
+#define W_OFF    p.u0.y
+#define ROW_MODE p.u0.z
+#define EPS      p.f0.x
+shared float red[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row = wg_index();
+    uint in_row = row, out_row = row;
+    if (ROW_MODE == 1u) {
+        if (row != 0u)
+            return;
+        in_row = st.row;
+    } else if (row >= st.n) {
+        return;
+    }
+    uint ib = in_row * LEN, ob = out_row * LEN;
+    float acc = 0.0;
+    for (uint i = t; i < LEN; i += 256u)
+        acc += x[ib + i] * x[ib + i];
+    red[t] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    float r = 1.0 / sqrt(red[0] / float(LEN) + EPS);
+    for (uint i = t; i < LEN; i += 256u)
+        y[ob + i] = x[ib + i] * r * nw[W_OFF + i];
+}
