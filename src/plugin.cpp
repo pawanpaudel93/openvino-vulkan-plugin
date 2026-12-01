@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <set>
 
@@ -204,7 +205,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
     OPENVINO_ASSERT(outputs().size() == 1 && outputs()[0].get_element_type() == ov::element::f32,
                     "VULKAN: expected one f32 logits output");
     for (const auto& v : model->get_variables())
-        m_variables.push_back(v->get_info().variable_id);
+        m_variables.push_back(v->get_info());
 
     const Lowered lw = lower(*model);
     m_vocab = lw.hp.vocab;
@@ -261,20 +262,70 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 
 // ---------------------------------------------------------------- VariableState
 
-VariableState::VariableState(const std::string& name, std::shared_ptr<Session> session)
-    : ov::IVariableState(name), m_session(std::move(session)) {}
+VariableState::VariableState(const ov::op::util::VariableInfo& info, std::shared_ptr<Session> session)
+    : ov::IVariableState(info.variable_id), m_info(info), m_session(std::move(session)) {}
 
 // The 2 x layers KV variables of the IR are one Vulkan KV cache, so resetting any of them resets all.
 void VariableState::reset() {
     m_session->kv_len = 0;
+    m_session->trimmed.clear();
 }
 
-void VariableState::set_state(const ov::SoPtr<ov::ITensor>&) {
-    OPENVINO_THROW("VULKAN: set_state(", m_name, ") is not supported by VULKAN (the KV cache lives on the GPU)");
+// The variable's shape [batch, n_kv, seq, head_dim] as the model declares it, with batch 1 and the sequence axis (the
+// one dynamic axis besides batch) set to seq_len.
+size_t VariableState::seq_axis() const {
+    const ov::PartialShape& ps = m_info.data_shape;
+    OPENVINO_ASSERT(ps.rank().is_static() && ps.size() == 4, "VULKAN: variable ", m_name, " has shape ", ps,
+                    ", expected a rank-4 KV cache");
+    size_t axis = 0;
+    for (size_t i = 1; i < 4; ++i)
+        if (ps[i].is_dynamic()) {
+            OPENVINO_ASSERT(axis == 0, "VULKAN: variable ", m_name, " has more than one dynamic axis: ", ps);
+            axis = i;
+        }
+    OPENVINO_ASSERT(axis != 0, "VULKAN: variable ", m_name, " has no dynamic sequence axis: ", ps);
+    return axis;
 }
 
+ov::Shape VariableState::shape(uint32_t seq_len) const {
+    const ov::PartialShape& ps = m_info.data_shape;
+    const size_t seq = seq_axis();
+    ov::Shape s(4);
+    for (size_t i = 0; i < 4; ++i)
+        s[i] = i == seq ? seq_len : ps[i].is_static() ? size_t(ps[i].get_length()) : 1;  // dynamic batch -> 1
+    return s;
+}
+
+uint32_t VariableState::cached_len() const {
+    auto it = m_session->trimmed.find(m_name);
+    return it != m_session->trimmed.end() ? it->second : m_session->kv_len;
+}
+
+// The KV cache lives on the GPU in f16 for all variables together, so get_state does not return its contents: it
+// returns a zero-filled tensor of the right shape and current length. That is what GenAI's KV trim
+// (utils::trim_kv_cache) needs: it reads the shape, copies a shorter prefix and hands it back to set_state.
 ov::SoPtr<ov::ITensor> VariableState::get_state() const {
-    OPENVINO_THROW("VULKAN: get_state(", m_name, ") is not supported by VULKAN (the KV cache lives on the GPU)");
+    auto t = ov::make_tensor(m_info.data_type, shape(cached_len()));
+    std::memset(t->data(), 0, t->get_byte_size());
+    return t;
+}
+
+// Only shortening is supported (a trim): the tensor must have this variable's shape with a sequence length no
+// longer than the cached one. Its contents are not uploaded; the cached positions beyond the new length are dropped.
+void VariableState::set_state(const ov::SoPtr<ov::ITensor>& state) {
+    const uint32_t len = cached_len();
+    const size_t seq = seq_axis();
+    const ov::Shape have = shape(len), got = state->get_shape();
+    bool ok = got.size() == 4 && state->get_element_type() == m_info.data_type;
+    for (size_t i = 0; ok && i < 4; ++i)
+        ok = i == seq ? got[i] <= len : got[i] == have[i];
+    OPENVINO_ASSERT(ok, "VULKAN: set_state(", m_name, ") supports only trimming the KV cache: expected ",
+                    m_info.data_type, " ", have, " with a sequence length (axis ", seq, ") <= ", len, ", got ",
+                    state->get_element_type(), " ", got);
+    m_session->trimmed[m_name] = uint32_t(got[seq]);
+    if (verbose())
+        log("set_state(" + m_name + "): KV cache trimmed from " + std::to_string(len) + " to " +
+            std::to_string(got[seq]) + " positions");
 }
 
 // ---------------------------------------------------------------- InferRequest
@@ -296,6 +347,7 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& model)
         });
     for (const auto& v : model->m_variables)
         m_states.emplace_back(std::make_shared<VariableState>(v, m_session));
+    m_session->n_variables = model->m_variables.size();
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
@@ -315,6 +367,17 @@ void InferRequest::infer() {
     OPENVINO_ASSERT(n > 0, "VULKAN: empty input_ids");
 
     Session& s = *m_session;
+    if (!s.trimmed.empty()) {
+        // a trim through set_state: GenAI shortens every KV variable by the same amount before the next infer
+        const uint32_t len = s.trimmed.begin()->second;
+        bool same = s.trimmed.size() == s.n_variables;
+        for (const auto& [name, l] : s.trimmed)
+            same &= l == len;
+        OPENVINO_ASSERT(same, "VULKAN: set_state trimmed ", s.trimmed.size(), " of ", s.n_variables,
+                        " KV variables, or to different lengths; all must be trimmed to the same length");
+        s.kv_len = std::min(s.kv_len, len);
+        s.trimmed.clear();
+    }
     int64_t p0 = s.kv_len;
     if (cm.m_pos >= 0) {
         const auto pos = read_ints(get_tensor(in[cm.m_pos]), "position_ids");
