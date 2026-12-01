@@ -3,20 +3,5 @@ Copyright 2026 Pawan Paudel
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Provenance
-----------
-All source files in this repository (C++ in src/ and test/, GLSL in shaders/, Python in test/, CMake and shell
-scripts) were written for this project. No code was copied or adapted from ggml/llama.cpp (including its Vulkan
-shaders) or from OpenVINO's template plugin.
-
-This was checked by comparing every non-trivial line (30 characters or more, whitespace-normalized) of this
-repository against:
-  - ggml/src/ggml-vulkan/vulkan-shaders (llama.cpp commit 5b1ba66b59ef0e53d614ef525e6c1541855d3ca2): 0 identical lines
-    in the shaders. In the C++ against ggml-vulkan, only two generic "} catch (const std::exception& e) {" lines.
-  - src/plugins/template of openvinotoolkit/openvino at tag 2026.4.1: no shared implementation lines. The only
-    identical lines are #include directives, "catch" clauses, and the override declarations that OpenVINO's public
-    plugin developer API (ov::IPlugin, ov::ICompiledModel, ov::ISyncInferRequest, ov::IVariableState) prescribes.
-
-The plugin is built against, and links to, OpenVINO (Apache-2.0, https://github.com/openvinotoolkit/openvino): it
-includes OpenVINO's public and developer-API headers and uses its OV_DEFINE_PLUGIN_CREATE_FUNCTION macro. It loads the
-system Vulkan loader (libvulkan.so.1). Neither is redistributed in this repository.
+All source files were written for this project; no third-party code is included. See "Provenance" in README.md for
+how this was checked and for the OpenVINO headers the plugin is built against.

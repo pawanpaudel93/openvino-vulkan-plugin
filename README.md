@@ -29,21 +29,29 @@ softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and kee
 ## Limits (from the code)
 
 - Graphs that don't match the structure above fail at `compile_model` with `VULKAN: cannot lower this model: ...`.
-  `query_model` reports either all nodes or none.
+  Besides the weights, the lowering checks the wiring the fused kernels assume. It rejects ops outside the
+  supported set, a constant added to or multiplied into a linear output (biases, scalings), anything between the
+  residual adds, scaled embeddings or logits, and RoPE that is not NeoX `rotate_half` over `cat(freqs, freqs)` of
+  `positions x inv_freq` with unscaled cos/sin (YaRN attention factors, linear position scaling, interleaved
+  rotation). `query_model` reports either all nodes or none.
 - `head_dim` must be even, ≤ 256, and `256 % (head_dim / 2) == 0` (e.g. 64, 128, 256). `n_head` must be a multiple of
   `n_kv`. `hidden` and `ffn` must be multiples of 16. int8 row lengths must be multiples of 16; int4 group sizes
   multiples of 32. No zero points (asymmetric weights).
 - Context: property `VULKAN_N_CTX` (default 4096, range 16 to 65536). The KV cache is f16, allocated up front:
   `2 * layers * n_ctx * n_kv * head_dim * 2` bytes (448 MiB for Qwen3-0.6B at 4096). One layer's K or V cache must
-  fit one 128 MiB binding.
+  fit one 128 MiB binding, and weights + KV cache must fit the device's largest memory heap. Both are checked at
+  `compile_model` before any weight is uploaded.
 - Inputs: `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx` must
   be all zeros. Starting `position_ids` below the cached length rewinds the cache. Starting above it is an error.
 - Prefill runs the decode step once per prompt token (one submit each; the lm_head is skipped except where logits are
   needed). There is no batched prefill yet.
 - Logits: `[1, 1, vocab]` when the model's logits are sliced to the last position (as GenAI does), else
   `[1, n, vocab]` with every row computed.
-- `IVariableState::get_state` / `set_state` throw "not supported by VULKAN" (the KV cache lives on the GPU);
-  `reset()` works. `import_model` / `export_model` and remote contexts are not supported.
+- KV-cache state: `reset()` works. `get_state()` returns a **zero-filled** tensor of the variable's shape and cached
+  length, not the cache contents (the cache lives on the GPU in f16). `set_state()` accepts only a shorter tensor of
+  that shape, which trims the cache. Every variable must be trimmed to the same length before the next `infer()`.
+  This is how OpenVINO GenAI trims the cache in chat mode (`utils::trim_kv_cache`). Anything else fails with a clear
+  error. `import_model` / `export_model` and remote contexts are not supported.
 - One infer request per compiled model holds the KV cache. Another request may take it over only by starting at
   position 0.
 
@@ -58,7 +66,7 @@ softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and kee
 
 1. **Kernel unit tests** (`kernel_test`): every kernel against a double-precision CPU reference on random tensors.
    This includes the 2D dispatch grid, row-part embedding, the f16 KV store, attention over 1 to 701 positions, and
-   int4 g32/g64/g128 plus mixed int8/int4 gate/up. Prints `KERNELS PASS`.
+   int4 g32/g64/g128 plus mixed int8/int4 gate/up, and head_dim 64, 128 and 256. Prints `KERNELS PASS`.
 2. **OpenVINO runtime, CPU vs VULKAN** (`model_test`): four chat-templated prompts give the same token ids on CPU
    (`INFERENCE_PRECISION_HINT=f32`, `DYNAMIC_QUANTIZATION_GROUP_SIZE=0`) and VULKAN, then 64 greedy steps.
 
@@ -80,8 +88,12 @@ softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and kee
    With an f32 KV cache on the CPU, greedy output is identical for all 64 steps on both models. `test/chatcheck.py`
    repeats this for one prompt across several CPU configs and prints the first divergence with its logit margins.
 3. **OpenVINO GenAI** (`genai_test`): `LLMPipeline(model, "VULKAN")` on the same prompts, reusing one pipeline (the
-   state reset works), plus multi-turn chat through both `start_chat()` and `ChatHistory`. Prints `failures: 0` on
-   both models.
+   state reset works), plus multi-turn chat through both `start_chat()` and `ChatHistory`. A 3-turn `ChatHistory` chat
+   with `enable_thinking=false` exercises GenAI's KV trim (Qwen3's template drops the empty think block of earlier
+   turns), and each turn's text is compared with CPU. Prints `failures: 0` on both models.
+4. **Lowering checks** (`lower_test`): the unmodified models are fully supported. Edited copies (a q_proj bias, a RoPE
+   attention factor, scaled positions, rotate_half without its negation, embedding / residual / logit scaling) are
+   rejected with `cannot lower`. Prints `LOWER TEST PASS`.
 
 ## Measured performance
 
@@ -97,11 +109,12 @@ softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and kee
 ## Build (Ubuntu 24.04, x86_64 host)
 
 Tested toolchain: Ubuntu 24.04, `g++` 13.3.0, `aarch64-linux-gnu-g++` 13.3.0, `glslc` from shaderc 2023.8
-(glslang 14.0.0), cmake 3.28.3, ninja 1.11.1, libvulkan-dev 1.3.275. Run from a work directory `$W`:
+(glslang 14.0.0), cmake 3.28.3, ninja 1.11.1, libvulkan-dev 1.3.275, ocl-icd-libopencl1 2.3.2. Run from a work
+directory `$W`:
 
 ```sh
 sudo apt-get install -y build-essential cmake ninja-build git curl glslc libvulkan-dev mesa-vulkan-drivers \
-    vulkan-tools g++-aarch64-linux-gnu qemu-user-static
+    vulkan-tools g++-aarch64-linux-gnu ocl-icd-libopencl1   # libopenvino_genai.so needs libOpenCL.so.1 to link the tests
 W=$PWD
 
 # 1. OpenVINO GenAI 2026.4.1 release archives (x86_64 to build and test, arm64 to cross-build), checksum-verified
@@ -123,14 +136,13 @@ git -C ovsrc rev-parse "2026.4.1^{commit}"    # must print e213a14725769a6a2bf86
 git -C ovsrc -c advice.detachedHead=false checkout -q 2026.4.1 -- src/inference/dev_api src/core/dev_api \
     src/common/util/include src/common/itt/include src/common/conditional_compilation/include
 
-# 3. arm64 Vulkan loader to link the cross build against (Debian trixie libvulkan1 1.4.309.0-1)
-curl -fsSL -o libvulkan1_arm64.deb \
-    https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan1_1.4.309.0-1_arm64.deb
+# 3. arm64 Vulkan loader to link the cross build against (Debian trixie libvulkan1 1.4.309.0-1, pinned snapshot)
+curl -fsSL -o libvulkan1_arm64.deb https://snapshot.debian.org/archive/debian/20250318T204703Z/pool/main/v/vulkan-loader/libvulkan1_1.4.309.0-1_arm64.deb
 echo "f5f576d8b9e5703702a9f3254c8c5d130bef17da9db4aecd46ba86cec7a08930  libvulkan1_arm64.deb" | sha256sum -c
 dpkg-deb -x libvulkan1_arm64.deb vk-arm64
 
-# 4. Build (from the source tree)
-cd <source tree>
+# 4. Source and build
+git clone https://github.com/pawanpaudel93/openvino-vulkan-plugin && cd openvino-vulkan-plugin
 OPENVINO_DIR=$W/ov-x86 OV_DEV_API_DIR=$W/ovsrc ./build-x86.sh build-x86
 OPENVINO_DIR=$W/ov-arm64 OV_DEV_API_DIR=$W/ovsrc \
     VULKAN_ARM64_LIB=$W/vk-arm64/usr/lib/aarch64-linux-gnu/libvulkan.so.1 ./build-arm64.sh build-arm64
@@ -138,8 +150,8 @@ OPENVINO_DIR=$W/ov-arm64 OV_DEV_API_DIR=$W/ovsrc \
 
 Outputs: `build-x86/libopenvino_vulkan_plugin.so` and `build-arm64/libopenvino_vulkan_plugin.stripped.so`. The build
 maps every absolute source, build and OpenVINO path to a relative name (`-ffile-prefix-map`), so that the `.so` holds no
-absolute paths and builds from different directories match. To check: `strings <plugin .so> | grep -E '^/(home|tmp|usr|opt)'`
-should print nothing, and two arm64 builds in different directories should give the same `sha256sum`.
+absolute paths and builds from different directories match. To check: `strings <plugin .so> | grep '^/'` should print
+nothing, and two builds in different directories should give the same `sha256sum`.
 
 The arm64 plugin needs only `libopenvino.so.2641`, `libvulkan.so.1`, `libstdc++.so.6` (GCC 13 or newer),
 `libm.so.6`, `libgcc_s.so.1` and `libc.so.6` (glibc 2.38 or newer, e.g. Debian 13).
@@ -178,12 +190,32 @@ On the x86 build (lavapipe is enough; `LD_LIBRARY_PATH` must reach OpenVINO's bu
 ```sh
 export LD_LIBRARY_PATH=$W/ov-x86/runtime/3rdparty/tbb/lib
 build-x86/kernel_test                                                  # KERNELS PASS
+# model_test <model dir> <plugin .so> [n_steps=64] [prompt index, -1 = all] [kvf32 = CPU reference with f32 KV cache]
 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64          # MODEL TEST PASS
 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64 -1 kvf32 # CPU with f32 KV
+build-x86/lower_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so             # LOWER TEST PASS
 ./stage.sh $W/ov-x86/runtime/lib/intel64 build-x86/libopenvino_vulkan_plugin.so
 build-x86/genai_test <model dir> CPU VULKAN                            # failures: 0
 python3 test/chatcheck.py <model dir> build-x86/libopenvino_vulkan_plugin.so out.json  # needs openvino, transformers
 ```
+
+## Provenance
+
+All source files in this repository (C++ in `src/` and `test/`, GLSL in `shaders/`, Python in `test/`, CMake and
+shell scripts) were written for this project. No code was copied or adapted from ggml/llama.cpp (including its Vulkan
+shaders) or from OpenVINO's template plugin.
+
+This was checked by comparing every non-trivial line (30 characters or more, whitespace-normalized) against:
+- `ggml/src/ggml-vulkan/vulkan-shaders` (llama.cpp commit 5b1ba66b59ef0e53d614ef525e6c1541855d3ca2): 0 identical lines
+  in the shaders. Against the ggml-vulkan C++, only two generic `} catch (const std::exception& e) {` lines.
+- `src/plugins/template` of openvinotoolkit/openvino at tag 2026.4.1: no shared implementation lines. The only
+  identical lines are `#include` directives, `catch` clauses, and the override declarations that OpenVINO's public
+  plugin developer API (`ov::IPlugin`, `ov::ICompiledModel`, `ov::ISyncInferRequest`, `ov::IVariableState`)
+  prescribes.
+
+The plugin is built against, and links to, OpenVINO (Apache-2.0, https://github.com/openvinotoolkit/openvino). It
+includes OpenVINO's public and developer-API headers and uses its `OV_DEFINE_PLUGIN_CREATE_FUNCTION` macro. It loads
+the system Vulkan loader (`libvulkan.so.1`). Neither is redistributed here.
 
 ## License
 
