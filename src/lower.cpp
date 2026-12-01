@@ -134,7 +134,6 @@ Lowered lower(const ov::Model& model) {
         Linear l;
         l.module = module;
         l.w = static_cast<const int8_t*>(c->get_data_ptr());  // i4: two per byte, as OpenVINO stores them
-        l.rows = uint32_t(ws[0]);
         if (et == ov::element::i8) {
             if (ws.size() != 2 || ss != ov::Shape{ws[0], 1} || ws[1] % 16)
                 fail(module + ": int8 weight " + ws.to_string() + " / scale " + ss.to_string() +
@@ -148,6 +147,10 @@ Lowered lower(const ov::Model& model) {
             l.group = uint32_t(ws[2]);
             l.cols = uint32_t(ws[1] * ws[2]);
         }
+        l.rows = uint32_t(ws[0]);  // after the rank checks above
+        // a zero dimension passes the "multiple of 16/32" checks above but would divide by zero later
+        if (l.rows == 0 || l.cols == 0 || (et != ov::element::i8 && l.group == 0))
+            fail(module + ": weight " + ws.to_string() + " has an empty dimension");
         l.scale = floats(s->second);  // f16 -> f32 is exact; int4: [out][groups]
         lin[module] = std::move(l);
         module_of[c] = module;
@@ -282,6 +285,10 @@ Lowered lower(const ov::Model& model) {
     hp.n_head = q0.rows / head_dim;
     hp.n_kv = k0.rows / head_dim;
     hp.ffn = g0.rows;
+    // checked here, before anything divides by them (n_head % n_kv below, per-head work splits in the engine)
+    if (hp.n_head == 0 || hp.n_kv == 0 || hp.ffn == 0 || q0.rows % head_dim || k0.rows % head_dim)
+        fail("q_proj/k_proj rows (" + std::to_string(q0.rows) + "/" + std::to_string(k0.rows) +
+             ") are not non-zero multiples of head_dim " + std::to_string(head_dim) + ", or ffn is 0");
 
     std::vector<double> eps;
     for (const auto& op : ops) {
