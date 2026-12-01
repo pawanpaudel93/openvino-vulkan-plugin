@@ -21,10 +21,15 @@ It works with OpenVINO GenAI unchanged: `ov::genai::LLMPipeline(model_dir, "VULK
 - Batch 1, greedy or sampled decoding done by the caller (GenAI); no beam search.
 
 Kernels: embedding gather, RMSNorm, int8 matvec, int4 group matvec (both with a fused residual add), fused
-gate/up/SwiGLU (int8, int4 or mixed), fused q/k-norm + RoPE + KV-cache store, decode attention with GQA and an online
-softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and keep to WebGPU's default limits: at most
-256 invocations per workgroup, a few KiB of shared memory, at most 7 storage buffers per kernel, storage bindings
-≤ 128 MiB (the embedding is split into row parts), and no NaN/Inf literals.
+gate/up/SwiGLU (int8, int4 or mixed), fused q/k-norm + RoPE + KV-cache store, and decode attention split over the
+keys (f32 accumulation, f16 KV cache). Attention runs in two passes: many workgroups each take tiles of cached keys
+for the query heads of one KV head (GQA heads share one read of K and V) and write a partial online-softmax result,
+then one workgroup per query head merges the partials. The split count is fixed when the step is recorded (about 256
+workgroups for the model, at most one per 32-key tile of `n_ctx` for head_dim 128); splits with no keys yet exit at
+once. The kernels avoid subgroup operations and keep to WebGPU's default limits: at most 256 invocations per
+workgroup, at most 13,312 bytes of shared memory (the split attention; the device check requires that much), at most 7
+storage buffers per kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), and no NaN/Inf
+literals.
 
 ## Limits (from the code)
 
@@ -65,8 +70,9 @@ softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and kee
 ## How it was verified
 
 1. **Kernel unit tests** (`kernel_test`): every kernel against a double-precision CPU reference on random tensors.
-   This includes the 2D dispatch grid, row-part embedding, the f16 KV store, attention over 1 to 701 positions, and
-   int4 g32/g64/g128 plus mixed int8/int4 gate/up, and head_dim 64, 128 and 256. Prints `KERNELS PASS`.
+   This includes the 2D dispatch grid, row-part embedding, the f16 KV store, split attention over 1 to 4096 positions
+   (tile and split edges, one split, uneven splits, 1 to 8 query heads per KV head, `n_ctx` not a multiple of the
+   tile), int4 g32/g64/g128 plus mixed int8/int4 gate/up, and head_dim 64, 128 and 256. Prints `KERNELS PASS`.
 2. **OpenVINO runtime, CPU vs VULKAN** (`model_test`): four chat-templated prompts give the same token ids on CPU
    (`INFERENCE_PRECISION_HINT=f32`, `DYNAMIC_QUANTIZATION_GROUP_SIZE=0`) and VULKAN, then 64 greedy steps.
 
@@ -102,6 +108,11 @@ softmax (f32 accumulation, f16 KV cache). They avoid subgroup operations and kee
 - **Browser, Apple Silicon Mac**, through unkernel's kwvk (a Vulkan-to-WebGPU layer):
   - Qwen3-0.6B int8: about **6.4 ms/token** decode (mean of 256 steps), 1 submit per token.
   - Qwen3-0.6B int4: about **118 tokens/s** over a whole answer (a single measurement).
+  - Long context, int8, a 2,858-token prompt, `VULKAN_N_CTX=4096`, one run each with v0.1.0's single-pass attention
+    vs the split attention: prompt 20.7 s → 14.3 s (7.25 → 5.00 ms/token, one token per submit), decode at positions
+    2,858-2,861 about 16.2 → 11.1 ms/token, decode at position 3 about 10.0 → 8.7 ms/token; same answer.
+  - Split attention is *slower* on lavapipe (below) at long context (prompt 875 s → 1,165 s, decode at about position
+    2,870 about 354 → 581 ms/token): its barriers are costly on a CPU, so lavapipe timings don't predict GPU speed.
 - **lavapipe / llvmpipe** (Mesa's *software* rasterizer running on the CPU: not GPU speed, and it varies with host
   load), on 8 vCPUs of an x86_64 VM:
   - int8: 179 ms/token in one run; 317 ms/token in a later run on the same VM. int4: 299 ms/token in that later run.
@@ -195,6 +206,8 @@ build-x86/kernel_test                                                  # KERNELS
 # model_test <model dir> <plugin .so> [n_steps=64] [prompt index, -1 = all] [kvf32 = CPU reference with f32 KV cache]
 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64          # MODEL TEST PASS
 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 64 -1 kvf32 # CPU with f32 KV
+# long prompt (~2,800 tokens, attention over long contexts); OV_VULKAN_VERBOSE=1 adds the plugin's timing lines
+OV_VULKAN_VERBOSE=1 build-x86/model_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so 16 long kvf32
 build-x86/lower_test <model dir> $PWD/build-x86/libopenvino_vulkan_plugin.so             # LOWER TEST PASS
 ./stage.sh $W/ov-x86/runtime/lib/intel64 build-x86/libopenvino_vulkan_plugin.so
 build-x86/genai_test <model dir> CPU VULKAN                            # failures: 0
