@@ -80,7 +80,10 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
     // a table too large for one binding (embedding / lm_head: 148 MiB for Qwen3-0.6B) is split into row parts
     auto add_parts = [&](const Linear& l, uint32_t& scale_off) {
         std::vector<Part> parts;
-        const uint32_t max_rows = uint32_t(max_bind / l.cols);
+        const uint32_t max_rows = uint32_t(max_bind / l.cols);  // l.cols > 0: checked when lowering
+        if (max_rows == 0)
+            throw std::runtime_error("VULKAN: " + l.module + ": one row (" + std::to_string(l.cols) +
+                                     " bytes) exceeds one storage binding");
         const uint32_t n_parts = (l.rows + max_rows - 1) / max_rows;
         const uint32_t per = (l.rows + n_parts - 1) / n_parts;
         for (uint32_t b = 0; b < l.rows; b += per) {
