@@ -365,6 +365,9 @@ void InferRequest::infer() {
     const std::vector<int64_t> ids = read_ints(ids_t, "input_ids");
     const int64_t n = int64_t(ids.size());
     OPENVINO_ASSERT(n > 0, "VULKAN: empty input_ids");
+    // checked as int64, before the int32 cast below (4294967301 must not become token 5)
+    for (int64_t id : ids)
+        OPENVINO_ASSERT(id >= 0 && id < cm.m_vocab, "VULKAN: token id ", id, " out of range [0, ", cm.m_vocab, ")");
 
     Session& s = *m_session;
     if (!s.trimmed.empty()) {
