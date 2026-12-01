@@ -44,9 +44,11 @@ bool Config::set(const std::string& key, const ov::Any& value) {
 
 namespace {
 
-// Inputs of at least this many tokens use the batched prefill program (fewer: one decode step per token). Chosen by
-// measurement (README "Measured performance").
-constexpr int64_t kMinBatched = 2;
+// A chunk run costs about the same whether it holds 20 or 256 tokens (in a browser about 0.3 s more than one decode
+// step), so the batched prefill program only takes runs of at least this many tokens; a shorter prompt, or a shorter
+// remainder after the chunks, runs one decode step per token. Measured in a browser: one step per token is faster up to
+// about 90 prompt tokens (README "Measured performance").
+constexpr int64_t kMinBatched = 96;
 
 // GenAI and Core pass generic keys (performance hints, cache dir, ...). They mean nothing here; say so once per key.
 void note_ignored(const std::string& key) {
@@ -425,11 +427,13 @@ void InferRequest::infer() {
     Engine& e = *cm.m_engine;
     const StepTiming before = e.timing;
     const int64_t T = e.chunk();
+    int64_t i = 0;
     if (T > 0 && n >= kMinBatched) {
-        // batched prefill: ceil(n / T) chunk runs, then the final norm + lm_head only for the rows whose logits are
-        // returned (the last one when GenAI slices to the last position; every row otherwise)
+        // batched prefill: chunk runs of up to T tokens while at least kMinBatched tokens remain, each followed by the
+        // final norm + lm_head only for the rows whose logits are returned (the last one when GenAI slices to the last
+        // position; every row otherwise)
         const std::vector<int32_t> ids32(ids.begin(), ids.end());  // range-checked above
-        for (int64_t i = 0; i < n; i += T) {
+        while (n - i >= kMinBatched) {
             const uint32_t cnt = uint32_t(std::min(T, n - i));
             e.prefill(ids32.data() + i, cnt, uint32_t(p0 + i));
             s.kv_len = uint32_t(p0 + i + cnt);
@@ -438,13 +442,14 @@ void InferRequest::infer() {
                     e.prefill_logits(r, dst + (i + r) * V);
             else if (i + cnt == n)
                 e.prefill_logits(cnt - 1, dst);
+            i += cnt;
         }
-    } else {
-        for (int64_t i = 0; i < n; ++i) {
-            const bool want = !last_only || i == n - 1;
-            e.step(int32_t(ids[size_t(i)]), uint32_t(p0 + i), want ? dst + (last_only ? 0 : i) * V : nullptr);
-            s.kv_len = uint32_t(p0 + i + 1);
-        }
+    }
+    // the rest (a short prompt, a short remainder after the chunks, every decode step): one decode step per token
+    for (; i < n; ++i) {
+        const bool want = !last_only || i == n - 1;
+        e.step(int32_t(ids[size_t(i)]), uint32_t(p0 + i), want ? dst + (last_only ? 0 : i) * V : nullptr);
+        s.kv_len = uint32_t(p0 + i + 1);
     }
     if (verbose()) {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -5,8 +5,8 @@ compute kernels. At `compile_model` it lowers the OpenVINO graph to a small set 
 decode step (all layers, every dispatch and barrier) **once** into one command buffer. Each token costs one
 `vkQueueSubmit` and one fence wait, with the token id and position passed in a small host-visible uniform buffer. Host
 work per token stays constant instead of growing with the number of ops, which matters most where the CPU is slow or
-emulated, for example in a browser through a Vulkan-to-WebGPU layer. A prompt is not fed through that step token by
-token: a second program, also recorded once, runs it in chunks of up to 256 tokens (one submit per chunk), so each
+emulated, for example in a browser through a Vulkan-to-WebGPU layer. A longer prompt is not fed through that step token
+by token: a second program, also recorded once, runs it in chunks of up to 256 tokens (one submit per chunk), so each
 weight is read once per 64-token tile of a chunk instead of once per prompt token.
 
 It works with OpenVINO GenAI unchanged: `ov::genai::LLMPipeline(model_dir, "VULKAN")`.
@@ -57,11 +57,12 @@ kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), an
   at `compile_model` before any weight is uploaded.
 - Inputs: `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx` must
   be all zeros. Starting `position_ids` below the cached length rewinds the cache. Starting above it is an error.
-- Prefill: an `infer()` with 2 or more tokens runs them as `ceil(n / 256)` chunks of up to 256 tokens, one submit each
-  (the chunk size is fixed at 256, `kChunk` in `src/engine.cpp`; see "Measured performance"), then the final norm +
-  lm_head as one more submit per row whose logits are returned (only the last row when the logits are sliced to the
-  last position, as GenAI does; every row otherwise, which costs one submit per prompt token). Single-token infers run
-  the decode step.
+- Prefill: an `infer()` runs its tokens in chunks of up to 256 tokens, one submit each, while at least 96 tokens
+  remain; each chunk is followed by the final norm + lm_head as one more submit per row whose logits are returned (only
+  the last row when the logits are sliced to the last position, as GenAI does; every row otherwise, which costs one
+  submit per prompt token). Fewer than 96 tokens (a short prompt, the remainder after the chunks, every decode step)
+  run the decode step once per token, which is faster at that length. Both numbers are fixed (`kChunk` in
+  `src/engine.cpp`, `kMinBatched` in `src/plugin.cpp`) and were chosen by measurement (see "Measured performance").
 - Logits: `[1, 1, vocab]` when the model's logits are sliced to the last position (as GenAI does), else
   `[1, n, vocab]` with every row computed.
 - KV-cache state: `reset()` works. `get_state()` returns a **zero-filled** tensor of the variable's shape and cached
@@ -130,6 +131,10 @@ kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), an
     64 tokens 14.6 s / 5.45 s; 128 tokens 9.5 s / 3.43 s; **256 tokens 8.6-8.9 s / 3.24 s** (v0.1.0: 20.7 s / 5.05 s).
     Small chunks launch too few matmul and attention workgroups to fill the GPU, hence the chunk size of 256. Same
     answers in every run; decode is unchanged (about 10.5 ms/token near position 2,860).
+  - A chunk costs about the same for any token count up to 256, so short prompts are faster one token per submit.
+    Time to first text in the page's chat, one token per submit vs one 256-token chunk: 24 tokens 0.16 vs 0.41 s,
+    21 tokens 0.16 vs 0.36 s, 58 tokens 0.26 vs 0.36 s, 88 tokens 0.36 vs 0.41 s, 281 tokens 0.96 vs 1.08 s (a full
+    chunk plus a 25-token chunk). Hence runs shorter than 96 tokens take the per-token path.
   - Split attention is *slower* on lavapipe (below) at long context (prompt 875 s → 1,165 s, decode at about position
     2,870 about 354 → 581 ms/token): its barriers are costly on a CPU, so lavapipe timings don't predict GPU speed.
 - **lavapipe / llvmpipe** (Mesa's *software* rasterizer running on the CPU: not GPU speed, and it varies with host
