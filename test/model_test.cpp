@@ -1,6 +1,10 @@
 // Model check: the same token ids through the OpenVINO runtime on CPU (f32, no dynamic quantization) as reference
 // and on VULKAN; stateful loop: prefill the templated prompt, then greedy steps.
-//   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all] [kvf32]
+//   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long] [kvf32]
+// "long" runs only the long-prompt check: a fixed public-domain paragraph (the Gettysburg Address) repeated until the
+// chat-templated prompt reaches kLongTokens tokens, then a question about it. It is the playground's slow case
+// (~2,800 prompt tokens), so it exercises attention over long contexts; run it with OV_VULKAN_VERBOSE=1 for the
+// plugin's per-token timing split.
 // "kvf32" also sets KV_CACHE_PRECISION=f32 on CPU: the f32 hint alone keeps the CPU plugin's u8-compressed KV cache,
 // which on its own flips near-ties in the reference (VULKAN keeps an f16 KV cache).
 // Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1, greedy common prefix,
@@ -24,6 +28,24 @@ const std::vector<std::string> kPrompts = {
     "Explain in two sentences why the sky is blue.",
 };
 const std::vector<int64_t> kEos = {151645, 151643};
+
+const char* kLongParagraph =
+    "Four score and seven years ago our fathers brought forth on this continent, a new nation, conceived in "
+    "Liberty, and dedicated to the proposition that all men are created equal. Now we are engaged in a great civil "
+    "war, testing whether that nation, or any nation so conceived and so dedicated, can long endure. We are met on "
+    "a great battle-field of that war. We have come to dedicate a portion of that field, as a final resting place "
+    "for those who here gave their lives that that nation might live. It is altogether fitting and proper that we "
+    "should do this. But, in a larger sense, we can not dedicate -- we can not consecrate -- we can not hallow -- "
+    "this ground. The brave men, living and dead, who struggled here, have consecrated it, far above our poor power "
+    "to add or detract. The world will little note, nor long remember what we say here, but it can never forget "
+    "what they did here. It is for us the living, rather, to be dedicated here to the unfinished work which they "
+    "who fought here have thus far so nobly advanced. It is rather for us to be here dedicated to the great task "
+    "remaining before us -- that from these honored dead we take increased devotion to that cause for which they "
+    "gave the last full measure of devotion -- that we here highly resolve that these dead shall not have died in "
+    "vain -- that this nation, under God, shall have a new birth of freedom -- and that government of the people, "
+    "by the people, for the people, shall not perish from the earth.";
+const char* kLongQuestion = "In one sentence: what does the speech above ask the living to do?";
+const size_t kLongTokens = 2800;
 
 struct Run {
     std::vector<float> first;  // step-1 logits
@@ -106,14 +128,16 @@ std::string fmt(const std::vector<std::pair<int64_t, double>>& t) {
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
-                     "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all] "
-                     "[kvf32]\n  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n",
-                     argv[0]);
+                     "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long] "
+                     "[kvf32]\n  long: only the ~%zu-token long prompt\n"
+                     "  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n",
+                     argv[0], kLongTokens);
         return 2;
     }
     const std::string mdir = argv[1];
     const int n_steps = argc > 3 ? std::atoi(argv[3]) : 64;
-    const int only = argc > 4 ? std::atoi(argv[4]) : -1;
+    const bool long_mode = argc > 4 && std::string(argv[4]) == "long";
+    const int only = argc > 4 && !long_mode ? std::atoi(argv[4]) : -1;
     const bool kv_f32 = argc > 5 && std::string(argv[5]) == "kvf32";
     ov::Core core;
     try {
@@ -138,13 +162,25 @@ int main(int argc, char** argv) {
     int fails = 0;
     double dec_ms = 0;
     size_t dec_n = 0;
-    for (size_t pi = 0; pi < kPrompts.size(); ++pi) {
-        if (only >= 0 && size_t(only) != pi)
-            continue;
-        ov::genai::ChatHistory h({{{"role", "user"}, {"content", kPrompts[pi]}}});
+    auto encode = [&](const std::string& content) {
+        ov::genai::ChatHistory h({{{"role", "user"}, {"content", content}}});
         const std::string text = tok.apply_chat_template(h, true);
         ov::Tensor enc = tok.encode(text, ov::genai::add_special_tokens(false)).input_ids;
-        std::vector<int64_t> ids(enc.data<int64_t>(), enc.data<int64_t>() + enc.get_size());
+        return std::vector<int64_t>(enc.data<int64_t>(), enc.data<int64_t>() + enc.get_size());
+    };
+    std::vector<std::string> prompts = kPrompts;
+    if (long_mode) {
+        // whole paragraphs until the templated prompt reaches kLongTokens: deterministic for a given tokenizer
+        std::string body;
+        do
+            body += std::string(body.empty() ? "" : "\n\n") + kLongParagraph;
+        while (encode(body + "\n\n" + kLongQuestion).size() < kLongTokens);
+        prompts = {body + "\n\n" + kLongQuestion};
+    }
+    for (size_t pi = 0; pi < prompts.size(); ++pi) {
+        if (only >= 0 && size_t(only) != pi)
+            continue;
+        const std::vector<int64_t> ids = encode(prompts[pi]);
 
         Run a = run(cpu, ids, n_steps), b = run(vk, ids, n_steps);
         double maxdiff = 0;
@@ -159,7 +195,7 @@ int main(int argc, char** argv) {
             ++same;
         const bool top1 = ta[0].first == tb[0].first;
         fails += !top1 || !ids_eq;
-        std::printf("PROMPT %zu %-48.48s n_prompt=%zu\n", pi + 1, ("'" + kPrompts[pi] + "'").c_str(), ids.size());
+        std::printf("PROMPT %zu %-48.48s n_prompt=%zu\n", pi + 1, ("'" + (long_mode ? std::string("long: ") + kLongQuestion : prompts[pi]) + "'").c_str(), ids.size());
         std::printf("  CPU    top5 %s\n  VULKAN top5 %s\n", fmt(ta).c_str(), fmt(tb).c_str());
         std::printf("  step1 max|logit diff|=%.4g top1_equal=%d top5_ids_equal=%d\n", maxdiff, top1, ids_eq);
         std::printf("  greedy common prefix %zu / %zu (CPU %zu tokens, VULKAN %zu tokens)%s\n", same,
