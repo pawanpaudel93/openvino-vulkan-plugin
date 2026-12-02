@@ -34,6 +34,11 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");
 
 - Dense **Qwen3-family** decoder graphs as exported by optimum-intel: stateful, `ScaledDotProductAttention` with
   `ReadValue`/`Assign` KV variables, SwiGLU MLP, per-head q/k RMSNorm, NeoX RoPE.
+- Hybrid **Qwen3.5-family** text graphs (`Qwen3_5ForCausalLM`, optimum-intel export): Gated DeltaNet layers
+  (`linear_attn`: causal conv1d + SiLU with a conv state, the gated delta rule with a recurrent state, gated RMSNorm)
+  interleaved with gated full-attention layers (`self_attn`: q split into query and output gate, partial NeoX RoPE,
+  `sigmoid(gate)` on the attention output). Limits: linear-attention key/value head dims 128, value heads a multiple
+  of key heads, conv kernel 2..8. The conv and recurrent states are f32 on the GPU next to the KV cache.
 - Weights, per linear layer:
   - **int8** symmetric per output row (`--weight-format int8 --sym`), and/or
   - **int4** symmetric per group (`--weight-format int4 --sym --group-size N`), with a group size that is a multiple
@@ -47,6 +52,8 @@ Tested models:
 |---|---|
 | `mlboydaisuke/Qwen3-0.6B-int8-sym-ov@83396b8a46063df2284efcda7c1f80a6d6caa5ee` | all linears int8 per row |
 | `pawanpaudel93/Qwen3-0.6B-int4-sym-g64-r08-ov@e2396a35175e330a5972688249e0f02a146970a6` | 139 linears int4 group 64, 58 int8 per row (backup precision), int8 embedding |
+| `Qwen/Qwen3.5-0.8B`, local optimum-intel export (int8 sym) | all linears int8 per row |
+| `Qwen/Qwen3.5-0.8B`, local optimum-intel export (int4 sym, group 64, ratio 0.8) | 142 linears int4 group 64, the rest int8 per row |
 
 ## Requirements
 
@@ -241,16 +248,28 @@ barriers are costly on a CPU.
   batched prefill's chunk activation buffers,
   `4 * T * (2 * hidden + 2 * n_head * head_dim + 2 * n_kv * head_dim + ffn) + 4 * hidden` bytes (11.0 MiB for
   Qwen3-0.6B at T = 256; T halves until each buffer fits one 128 MiB binding). One layer's K or V cache and the weight scales must each fit
-  one binding (the device's `maxStorageBufferRange`, at least 128 MiB and at most 2 GiB), and weights + KV cache + these buffers must fit the device's largest memory heap. Both are checked
+  one binding (the device's `maxStorageBufferRange`, at least 128 MiB and at most 2 GiB), and weights + KV cache + these buffers must fit the device's largest memory heap. Hybrid models allocate KV caches only for their
+  attention layers, plus f32 recurrent states per DeltaNet layer: `4 * (conv_channels * conv_k + nv * 128 * 128)`
+  bytes (19.7 MiB for Qwen3.5-0.8B), all in one binding. Both are checked
   at `compile_model` before any weight is uploaded.
 - **Inputs.** `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx`
   must be all zeros. Starting `position_ids` below the cached length rewinds the cache; starting above it is an error.
+  Hybrid (Qwen3.5) graphs don't read `position_ids` (their RoPE positions are the cached length), so neither does the
+  plugin: every infer continues at the end of the cache, as on CPU.
 - **Logits.** `[1, 1, vocab]` when the model's logits are sliced to the last position (as GenAI does), else
   `[1, n, vocab]` with every row computed (one extra submit per prompt token).
 - **KV-cache state.** `reset()` works. `get_state()` returns a **zero-filled** tensor of the variable's shape and cached
   length, not the cache contents (the cache lives on the GPU in f16). `set_state()` accepts only a shorter tensor of
   that shape, which trims the cache; every variable must be trimmed to the same length before the next `infer()`. This
   is how OpenVINO GenAI trims the cache in chat mode (`utils::trim_kv_cache`). Anything else fails with a clear error.
+- **Recurrent state (hybrid models).** The conv and DeltaNet states are real: `get_state()` returns their contents,
+  `set_state()` accepts any f32 tensor of the declared shape and uploads it at the next `infer()`, and `reset()` zeroes
+  them. A KV trim on a hybrid model must come with `set_state()` on every recurrent state (a snapshot taken at that
+  length), since a recurrent state can't be shortened; otherwise the next `infer()` fails. GenAI 2026.4 doesn't trim
+  hybrid models: between chat turns it resets every state and prefills the whole history again (measured: turns of
+  26, 50 and 75 tokens each start at position 0).
+- **Prefill on hybrid models.** In a batched prefill chunk the conv and the recurrence step through the chunk's tokens
+  inside one dispatch each (the matmuls are batched as for dense models).
 - **Requests.** One infer request per compiled model holds the KV cache. Another request may take it over only by
   starting at position 0.
 - **Not supported:** `import_model` / `export_model` and remote contexts.

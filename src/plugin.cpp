@@ -452,6 +452,14 @@ void InferRequest::infer() {
             same &= l == len;
         OPENVINO_ASSERT(same, "VULKAN: set_state trimmed ", s.trimmed.size(), " of ", s.n_variables,
                         " KV variables, or to different lengths; all must be trimmed to the same length");
+        // hybrid: the recurrent states summarise every cached token and cannot be shortened, so a trim is only
+        // valid when the caller also sets all of them (a snapshot taken at that length)
+        size_t n_rec = 0;
+        for (const auto& [id, sv] : cm.m_state_of)
+            n_rec += sv.kind == StateVar::Kind::Conv || sv.kind == StateVar::Kind::Recurrent;
+        OPENVINO_ASSERT(!cm.m_hybrid || len >= s.kv_len || s.staged.size() == n_rec, "VULKAN: set_state trimmed the KV "
+                        "cache from ", s.kv_len, " to ", len, " tokens but set ", s.staged.size(), " of ", n_rec,
+                        " recurrent states; their contents cannot be trimmed, so set all of them with the trim");
         s.kv_len = std::min(s.kv_len, len);
         s.trimmed.clear();
     }
