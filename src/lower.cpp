@@ -1,20 +1,27 @@
 // Weights are found by constant name, RMSNorm weights by tracing the graph to the projection they feed, and the
-// hyperparameters come from the graph itself (no config.json).
+// hyperparameters come from the graph itself (no config.json). lower_hybrid() handles Qwen3.5's Gated DeltaNet models.
 #include "lower.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
+#include "openvino/core/validation_util.hpp"  // dev API: ov::util::get_constant_from_source
 #include "openvino/op/constant.hpp"
+#include "openvino/op/group_conv.hpp"
+#include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/util/read_value_base.hpp"
 
 namespace ovvk {
 namespace {
@@ -64,6 +71,47 @@ std::vector<float> floats(const Constant* c) {
     return c->cast_vector<float>();
 }
 
+using ModuleOf = std::unordered_map<const Node*, std::string>;
+
+// the module whose quantized weight reaches MatMul `mm` (through its dequantize Convert/Multiply)
+const std::string* matmul_module_of(Node* mm, const ModuleOf& module_of) {
+    std::unordered_set<Node*> seen;
+    std::vector<Node*> todo = producers(mm);
+    while (!todo.empty()) {
+        Node* x = todo.back();
+        todo.pop_back();
+        if (!seen.insert(x).second)
+            continue;
+        if (auto it = module_of.find(x); it != module_of.end())
+            return &it->second;
+        if (is(x, "Convert") || is(x, "Multiply") || is(x, "Reshape") || is(x, "Transpose"))
+            for (Node* p : producers(x))
+                todo.push_back(p);
+    }
+    return nullptr;
+}
+
+// breadth-first: the first MatMul with a known weight reached from `start`
+const std::string* search_module(Node* start, const std::function<std::vector<Node*>(Node*)>& step, int depth,
+                                 const ModuleOf& module_of) {
+    std::vector<Node*> frontier{start};
+    std::unordered_set<Node*> seen{start};
+    for (int d = 0; d < depth; ++d) {
+        std::vector<Node*> next;
+        for (Node* x : frontier)
+            for (Node* y : step(x)) {
+                if (!seen.insert(y).second)
+                    continue;
+                if (is(y, "MatMul"))
+                    if (auto m = matmul_module_of(y, module_of))
+                        return m;
+                next.push_back(y);
+            }
+        frontier = std::move(next);
+    }
+    return nullptr;
+}
+
 // GenAI inserts a Slice/Gather of the last position in front of the lm_head MatMul; then the logits output holds one
 // row per call, not one per input token.
 bool logits_last_only(const ov::Model& model) {
@@ -91,6 +139,975 @@ bool logits_last_only(const ov::Model& model) {
         }
     }
     return false;
+}
+
+// ---------------------------------------------------------------- hybrid (Qwen3.5) lowering
+
+// The constant a constant-only subgraph evaluates to (OpenVINO's own constant folding, so the values are exactly what
+// the graph computes, e.g. an int8 weight times its f16 scale rounded to f16).
+std::vector<float> folded(const ov::Output<Node>& out, const std::string& what) {
+    auto c = ov::util::get_constant_from_source(out);
+    if (!c)
+        fail(what + " is not a constant expression");
+    return c->cast_vector<float>();
+}
+
+// "...layers.<n>...." in a friendly name -> n; -1 if none
+int layer_in_name(const std::string& name) {
+    const std::string key = "layers.";
+    for (size_t at = name.find(key); at != std::string::npos; at = name.find(key, at + 1)) {
+        size_t e = at + key.size();
+        while (e < name.size() && std::isdigit(static_cast<unsigned char>(name[e])))
+            ++e;
+        if (e > at + key.size() && e < name.size() && name[e] == '.')
+            return std::stoi(name.substr(at + key.size(), e - at - key.size()));
+    }
+    return -1;
+}
+
+// The one consumer of `n` (of type `type`) that uses its values; ShapeOf consumers (shape arithmetic) are ignored.
+Node* only_consumer(Node* n, const char* type, const std::string& what) {
+    std::vector<Node*> cs;
+    for (Node* c : consumers(n))
+        if (!is(c, "ShapeOf"))
+            cs.push_back(c);
+    if (cs.size() != 1 || !is(cs[0], type))
+        fail(what + ": expected its output to feed exactly one " + type + " (found " + std::to_string(cs.size()) +
+             " consumers" + (cs.empty() ? "" : ", the first a " + std::string(cs[0]->get_type_name())) + ")");
+    return cs[0];
+}
+
+Node* consumer_of_type(Node* n, const char* type) {
+    for (Node* c : consumers(n))
+        if (is(c, type))
+            return c;
+    return nullptr;
+}
+
+// Upward breadth-first search from `start` (excluded) for `target`, through at most `depth` producers, never
+// passing through nodes in `stop`. Returns the output port of `target` the path came through, or -1.
+int reaches(Node* start, const Node* target, int depth, const std::unordered_set<const Node*>& stop = {}) {
+    std::vector<Node*> frontier{start};
+    std::unordered_set<Node*> seen{start};
+    for (int d = 0; d < depth && !frontier.empty(); ++d) {
+        std::vector<Node*> next;
+        for (Node* x : frontier)
+            for (size_t i = 0; i < x->get_input_size(); ++i) {
+                Node* p = x->get_input_node_ptr(i);
+                if (p == target)
+                    return int(x->input_value(i).get_index());
+                if (stop.count(p) || !seen.insert(p).second)
+                    continue;
+                next.push_back(p);
+            }
+        frontier = std::move(next);
+    }
+    return -1;
+}
+
+// A copy of the given rows of a quantized weight (and their scales).
+Linear take_rows(const Linear& l, const std::vector<uint32_t>& rows, const std::string& module) {
+    const size_t row_bytes = l.group ? l.cols / 2 : l.cols;
+    const size_t row_scales = l.group ? l.cols / l.group : 1;
+    auto data = std::make_shared<std::vector<int8_t>>(rows.size() * row_bytes);
+    Linear r;
+    r.module = module;
+    r.rows = uint32_t(rows.size());
+    r.cols = l.cols;
+    r.group = l.group;
+    r.scale.resize(rows.size() * row_scales);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        std::memcpy(data->data() + i * row_bytes, l.w + size_t(rows[i]) * row_bytes, row_bytes);
+        std::memcpy(r.scale.data() + i * row_scales, l.scale.data() + size_t(rows[i]) * row_scales, row_scales * 4);
+    }
+    r.w = data->data();
+    r.owned = std::move(data);
+    return r;
+}
+
+// Qwen3_5ForCausalLM (text-only export by optimum-intel): layer i is a Gated DeltaNet ("linear_attn") or a gated
+// softmax attention ("self_attn") layer, each followed by a SwiGLU MLP. Module names carry a doubled prefix
+// (self.model.model.layers.N...). Every constant and wiring the fused kernels rely on is checked here; the reference
+// for the math is transformers' modeling_qwen3_5.py (Qwen3_5GatedDeltaNet, Qwen3_5Attention, Qwen3_5RMSNormGated).
+Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<Node>>& ops,
+                     std::map<std::string, size_t>& type_count, const std::map<std::string, Linear>& lin,
+                     const ModuleOf& module_of, Lowered L) {
+    const std::string P = "self.model.model.";
+    L.hybrid = true;
+    HParams& hp = L.hp;
+    auto get = [&](const std::string& m) -> const Linear& {
+        auto it = lin.find(m);
+        if (it == lin.end())
+            fail("missing weight " + m);
+        return it->second;
+    };
+    auto matmul_module = [&](Node* mm) { return matmul_module_of(mm, module_of); };
+    auto search = [&](Node* start, const std::function<std::vector<Node*>(Node*)>& step, int depth) {
+        return search_module(start, step, depth, module_of);
+    };
+    auto layer_of_h = [&](const std::string& module) -> std::pair<int, std::string> {
+        const std::string pre = P + "layers.";
+        if (module.rfind(pre, 0) != 0)
+            return {-1, ""};
+        const size_t dot = module.find('.', pre.size());
+        if (dot == std::string::npos)
+            return {-1, ""};
+        return {std::stoi(module.substr(pre.size(), dot - pre.size())), module.substr(dot + 1)};
+    };
+    const std::string embed_m = P + "embed_tokens";
+    if (!lin.count(embed_m))
+        fail("a linear_attn (Gated DeltaNet) model without the int8 constant '" + embed_m +
+             "._openvino_orig_weight' (expects an optimum-intel Qwen3.5 export with --weight-format int8|int4 --sym)");
+    L.embed = get(embed_m);
+    hp.hidden = L.embed.cols;
+    hp.vocab = L.embed.rows;
+    auto is_lm_head = [](const std::string& m) { return m == "self.lm_head" || m == "self.model.lm_head"; };
+
+    // ---- 1. layer kinds, from the weight names
+    std::map<int, Mixer> kind;
+    for (const auto& [m, l] : lin) {
+        auto [n, p] = layer_of_h(m);
+        if (n < 0)
+            continue;
+        Mixer k;
+        if (p.rfind("linear_attn.", 0) == 0)
+            k = Mixer::DeltaNet;
+        else if (p.rfind("self_attn.", 0) == 0)
+            k = Mixer::GatedAttention;
+        else if (p.rfind("mlp.", 0) == 0)
+            continue;
+        else
+            fail("unexpected weight " + m);
+        if (kind.count(n) && kind[n] != k)
+            fail("layer " + std::to_string(n) + " has both linear_attn and self_attn weights");
+        kind[n] = k;
+    }
+    hp.layers = int64_t(kind.size());
+    if (hp.layers == 0 || kind.rbegin()->first != hp.layers - 1)
+        fail("the layers are not numbered 0.." + std::to_string(hp.layers - 1));
+    size_t n_full = 0, n_lin = 0;
+    for (const auto& [n, k] : kind)
+        (k == Mixer::DeltaNet ? n_lin : n_full) += 1;
+    if (n_full == 0 || n_lin == 0)
+        fail("expected both linear_attn and self_attn layers");
+
+    // ---- 2. norm weights: unnamed f32/f16 constants multiplied into the stream, placed by tracing
+    std::map<std::string, std::vector<float>> norms;  // "<n>.attn" / ".ffn" / ".q" / ".k" / ".gnorm" / "final"
+    for (const auto& op : ops) {
+        auto c = ov::as_type<const Constant>(op.get());
+        if (!c || (c->get_element_type() != ov::element::f32 && c->get_element_type() != ov::element::f16))
+            continue;
+        const auto shape = c->get_shape();
+        if (shape.empty() || shape.back() < 16 || ov::shape_size(shape) != shape.back())
+            continue;
+        std::vector<Node*> muls;
+        for (Node* x : consumers(op.get()))
+            if (is(x, "Multiply"))
+                muls.push_back(x);
+        if (muls.size() != 1 || consumers(op.get()).size() != 1)
+            continue;
+        std::string key;
+        if (int64_t(shape.back()) == hp.hidden) {
+            const std::string* mod = search(muls[0], consumers, 8);
+            if (!mod)
+                continue;
+            if (*mod == embed_m || is_lm_head(*mod)) {
+                key = "final";
+            } else {
+                auto [n, p] = layer_of_h(*mod);
+                if (p == "self_attn.q_proj" || p == "self_attn.k_proj" || p == "self_attn.v_proj" ||
+                    p == "linear_attn.in_proj_qkv" || p == "linear_attn.in_proj_z" || p == "linear_attn.in_proj_a" ||
+                    p == "linear_attn.in_proj_b")
+                    key = std::to_string(n) + ".attn";
+                else if (p == "mlp.gate_proj" || p == "mlp.up_proj")
+                    key = std::to_string(n) + ".ffn";
+                else
+                    continue;
+            }
+        } else {
+            Node* self = op.get();
+            auto up = [self](Node* x) {
+                std::vector<Node*> r;
+                for (Node* p : producers(x))
+                    if (p != self)
+                        r.push_back(p);
+                return r;
+            };
+            if (const std::string* mod = search(muls[0], up, 8)) {
+                auto [n, p] = layer_of_h(*mod);
+                if (p == "self_attn.q_proj")
+                    key = std::to_string(n) + ".q";
+                else if (p == "self_attn.k_proj")
+                    key = std::to_string(n) + ".k";
+                else
+                    continue;
+            } else if (const std::string* down = search(muls[0], consumers, 4)) {
+                // the gated norm: weight * rmsnorm(core) * silu(z), then out_proj
+                auto [n, p] = layer_of_h(*down);
+                if (p != "linear_attn.out_proj")
+                    continue;
+                key = std::to_string(n) + ".gnorm";
+            } else {
+                continue;
+            }
+        }
+        if (norms.count(key))
+            fail("two constants map to the norm " + key);
+        norms[key] = floats(c);
+    }
+
+    // ---- 3. epsilons: RMSNorm (Add of ReduceMean and a scalar), L2 norm (Add of ReduceSum and a scalar)
+    std::vector<double> eps, l2;
+    for (const auto& op : ops) {
+        if (!is(op.get(), "Add") || op->get_input_size() != 2)
+            continue;
+        Node* a = op->get_input_node_ptr(0);
+        Node* b = op->get_input_node_ptr(1);
+        if (is(b, "ReduceMean") || is(b, "ReduceSum"))
+            std::swap(a, b);
+        auto c = ov::as_type<const Constant>(b);
+        if (!c || ov::shape_size(c->get_shape()) != 1)
+            continue;
+        if (is(a, "ReduceMean"))
+            eps.push_back(c->cast_vector<double>()[0]);
+        else if (is(a, "ReduceSum"))
+            l2.push_back(c->cast_vector<double>()[0]);
+    }
+    if (eps.empty() || l2.size() != 2 * n_lin)
+        fail("expected RMSNorm epsilons and two L2-norm epsilons per linear_attn layer, found " +
+             std::to_string(eps.size()) + "/" + std::to_string(l2.size()));
+    for (double e : eps)
+        if (std::fabs(e - eps[0]) > 1e-12)
+            fail("RMSNorm epsilons differ between norms");
+    for (double e : l2)
+        if (std::fabs(e - l2[0]) > 1e-12)
+            fail("L2-norm epsilons differ between layers");
+    hp.rms_eps = eps[0];
+    hp.l2_eps = l2[0];
+
+    // ---- 4. every linear: x * W^T with the weight on input 1
+    std::map<std::string, Node*> mm_of;
+    for (const auto& op : ops) {
+        if (!is(op.get(), "MatMul"))
+            continue;
+        const std::string* m = matmul_module(op.get());
+        if (!m)
+            continue;
+        auto mm = ov::as_type<const ov::op::v0::MatMul>(op.get());
+        Node* w = op->get_input_node_ptr(1);
+        const std::string* wm = module_of.count(w) ? &module_of.at(w) : matmul_module(w);
+        if (!mm || mm->get_transpose_a() || !mm->get_transpose_b() || !wm || *wm != *m)
+            fail(*m + ": MatMul is not x * W^T with the weight as input 1 (transpose_a=false, transpose_b=true)");
+        if (mm_of.count(*m))
+            fail(*m + ": its weight feeds more than one MatMul");
+        mm_of[*m] = op.get();
+    }
+    auto mm = [&](const std::string& m) -> Node* {
+        auto it = mm_of.find(m);
+        if (it == mm_of.end())
+            fail("no MatMul reads " + m);
+        return it->second;
+    };
+
+    // constant-only subgraphs (e.g. a bias or scale constant behind a Convert/Reshape)
+    std::unordered_map<const Node*, bool> memo;
+    std::function<bool(const Node*)> const_like = [&](const Node* n) -> bool {
+        if (auto it = memo.find(n); it != memo.end())
+            return it->second;
+        bool c = ov::as_type<const Constant>(n) != nullptr;
+        if (!c && n->get_input_size() > 0 && !is(n, "Parameter") && !is(n, "ReadValue") && !is(n, "ShapeOf")) {
+            c = true;
+            for (size_t i = 0; c && i < n->get_input_size(); ++i)
+                c = const_like(n->get_input_node_ptr(i));
+        }
+        return memo[n] = c;
+    };
+    auto check_no_const_arith = [&](Node* n, const std::string& what) {
+        for (Node* c : consumers(n)) {
+            if (!(is(c, "Add") || is(c, "Multiply") || is(c, "Subtract") || is(c, "Divide")))
+                continue;
+            for (size_t i = 0; i < c->get_input_size(); ++i)
+                if (c->get_input_node_ptr(i) != n && const_like(c->get_input_node_ptr(i)))
+                    fail(what + " feeds a " + c->get_type_name() + " with a constant (" + c->get_friendly_name() +
+                         "): biases and extra scalings are not supported");
+        }
+    };
+    for (const auto& [m, node] : mm_of)
+        if (m.find("linear_attn.in_proj_a") == std::string::npos)  // its dt_bias is extracted below
+            check_no_const_arith(node, m == embed_m ? "the lm_head (tied to the embedding)" : m);
+
+    // ---- 5. state variables -> layers
+    std::unordered_map<std::string, ov::PartialShape> var_shape;
+    for (const auto& v : model.get_variables())
+        var_shape[v->get_info().variable_id] = v->get_info().data_shape;
+    std::unordered_map<const Node*, size_t> state_of;  // ReadValue -> index in L.states
+    for (const auto& op : ops) {
+        auto rv = ov::as_type<const ov::op::util::ReadValueBase>(op.get());
+        if (!rv)
+            continue;
+        StateVar sv;
+        sv.id = rv->get_variable_id();
+        const ov::PartialShape& ps = var_shape.at(sv.id);
+        // the layer: the first consumer (through the beam_idx Gather) whose name says which layer it is
+        std::vector<Node*> todo{op.get()};
+        Node* use = nullptr;
+        for (int d = 0; d < 3 && !use; ++d) {
+            std::vector<Node*> next;
+            for (Node* x : todo)
+                for (Node* c : consumers(x)) {
+                    if (!use && (is(c, "Concat") || is(c, "Loop")) &&
+                        (layer_in_name(c->get_friendly_name()) >= 0 || is(c, "Loop")))
+                        use = c;
+                    next.push_back(c);
+                }
+            todo = std::move(next);
+        }
+        if (!use)
+            fail("state variable " + sv.id + " does not feed a layer's Concat or Loop");
+        if (ps.rank().is_static() && ps.size() == 3) {
+            sv.kind = StateVar::Kind::Conv;
+            Node* gc = consumer_of_type(use, "GroupConvolution");
+            sv.layer = gc ? layer_in_name(gc->get_friendly_name()) : -1;
+        } else if (ps.rank().is_static() && ps.size() == 4 && is(use, "Loop")) {
+            sv.kind = StateVar::Kind::Recurrent;
+            // the Loop's layer: its beta input comes from that layer's in_proj_b
+            for (const auto& [m, node] : mm_of) {
+                auto [n, p] = layer_of_h(m);
+                if (p == "linear_attn.in_proj_b" && reaches(use, node, 4) >= 0)
+                    sv.layer = n;
+            }
+        } else if (ps.rank().is_static() && ps.size() == 4) {
+            sv.layer = layer_in_name(use->get_friendly_name());
+            // key or value: which projection the new rows concatenated to the cache come from
+            const std::unordered_set<const Node*> stop{use->get_input_node_ptr(0)};
+            const std::string pre = P + "layers." + std::to_string(sv.layer) + ".self_attn.";
+            const bool k = sv.layer >= 0 && mm_of.count(pre + "k_proj") && reaches(use, mm_of[pre + "k_proj"], 20, stop) >= 0;
+            const bool v = sv.layer >= 0 && mm_of.count(pre + "v_proj") && reaches(use, mm_of[pre + "v_proj"], 20, stop) >= 0;
+            if (k == v)
+                fail("state variable " + sv.id + ": cannot tell whether it is a key or a value cache");
+            sv.kind = k ? StateVar::Kind::Key : StateVar::Kind::Value;
+        } else {
+            fail("state variable " + sv.id + " has shape " + ps.to_string());
+        }
+        if (sv.layer < 0 || sv.layer >= hp.layers)
+            fail("state variable " + sv.id + ": its layer was not found");
+        const bool lin_layer = kind[sv.layer] == Mixer::DeltaNet;
+        const bool lin_kind = sv.kind == StateVar::Kind::Conv || sv.kind == StateVar::Kind::Recurrent;
+        if (lin_layer != lin_kind)
+            fail("state variable " + sv.id + " does not match the kind of layer " + std::to_string(sv.layer));
+        state_of[op.get()] = L.states.size();
+        L.states.push_back(sv);
+    }
+    if (L.states.size() != 2 * n_full + 2 * n_lin || L.n_variables != L.states.size())
+        fail(std::to_string(L.n_variables) + " state variables, expected " + std::to_string(2 * n_full + 2 * n_lin) +
+             " (key + value per self_attn layer, conv + recurrent per linear_attn layer)");
+    {
+        std::set<std::pair<int, int>> seen;
+        for (const StateVar& sv : L.states)
+            if (!seen.insert({sv.layer, int(sv.kind)}).second)
+                fail("two state variables of the same kind for layer " + std::to_string(sv.layer));
+    }
+    // the DeltaNet sizes, from the state shapes: conv [B, channels, k], recurrent [B, nv, dk, dv]
+    for (const StateVar& sv : L.states) {
+        const ov::PartialShape& ps = var_shape.at(sv.id);
+        if (sv.kind == StateVar::Kind::Conv) {
+            if (!ps[1].is_static() || !ps[2].is_static())
+                fail("conv state " + sv.id + " has a dynamic shape " + ps.to_string());
+            if (hp.conv_k && hp.conv_k != ps[2].get_length())
+                fail("conv kernel sizes differ between layers");
+            hp.conv_k = ps[2].get_length();
+        } else if (sv.kind == StateVar::Kind::Recurrent) {
+            for (size_t i = 1; i < 4; ++i)
+                if (!ps[i].is_static())
+                    fail("recurrent state " + sv.id + " has a dynamic shape " + ps.to_string());
+            if (hp.lin_nv && (hp.lin_nv != ps[1].get_length() || hp.lin_dk != ps[2].get_length() ||
+                              hp.lin_dv != ps[3].get_length()))
+                fail("recurrent state shapes differ between layers");
+            hp.lin_nv = ps[1].get_length();
+            hp.lin_dk = ps[2].get_length();
+            hp.lin_dv = ps[3].get_length();
+        }
+    }
+
+    // ---- 6. gated attention sizes (from layer `first_full`'s weights)
+    int first_full = -1, first_lin = -1;
+    for (const auto& [n, k] : kind) {
+        if (k == Mixer::GatedAttention && first_full < 0)
+            first_full = n;
+        if (k == Mixer::DeltaNet && first_lin < 0)
+            first_lin = n;
+    }
+    {
+        const std::string n = std::to_string(first_full);
+        if (!norms.count(n + ".q"))
+            fail("no q_norm found for layer " + n);
+        hp.head_dim = int64_t(norms[n + ".q"].size());
+        const Linear& q0 = get(P + "layers." + n + ".self_attn.q_proj");
+        const Linear& k0 = get(P + "layers." + n + ".self_attn.k_proj");
+        if (q0.rows % (2 * hp.head_dim) || k0.rows % hp.head_dim)
+            fail("q_proj/k_proj rows are not multiples of 2 x head_dim / head_dim (gated attention)");
+        hp.n_head = q0.rows / (2 * hp.head_dim);
+        hp.n_kv = k0.rows / hp.head_dim;
+        hp.ffn = get(P + "layers." + n + ".mlp.gate_proj").rows;
+        if (hp.n_head == 0 || hp.n_kv == 0 || hp.ffn == 0)
+            fail("empty attention or MLP sizes");
+        const Linear& qkv0 = get(P + "layers." + std::to_string(first_lin) + ".linear_attn.in_proj_qkv");
+        if (!hp.lin_nv || !hp.lin_dk || (qkv0.rows - hp.lin_nv * hp.lin_dv) % (2 * hp.lin_dk))
+            fail("in_proj_qkv rows do not split into q, k (dk " + std::to_string(hp.lin_dk) + ") and v (" +
+                 std::to_string(hp.lin_nv) + " x " + std::to_string(hp.lin_dv) + ")");
+        hp.lin_nk = (qkv0.rows - hp.lin_nv * hp.lin_dv) / (2 * hp.lin_dk);
+    }
+    const int64_t H = hp.hidden, HD = hp.head_dim, NH = hp.n_head, NKV = hp.n_kv;
+    const int64_t NK = hp.lin_nk, NV = hp.lin_nv, DK = hp.lin_dk, DV = hp.lin_dv;
+    const int64_t C = 2 * NK * DK + NV * DV;
+
+    // ---- 7. rotary embedding: inv_freq (rot_dim/2 values) feeding Sin/Cos through the mrope section copies
+    const Node* inv_freq_node = nullptr;
+    const Node* rope_mm = nullptr;
+    if (type_count["Cos"] != 1 || type_count["Sin"] != 1)
+        fail("expected one Cos and one Sin (shared rotary embedding), found " + std::to_string(type_count["Cos"]) +
+             "/" + std::to_string(type_count["Sin"]));
+    for (const auto& op : ops) {
+        if (!is(op.get(), "Cos"))
+            continue;
+        const Node* cat = op->get_input_node_ptr(0);
+        if (!is(cat, "Concat") || cat->get_input_size() != 2 || cat->input_value(0) != cat->input_value(1))
+            fail("the rotary angles are not cat(freqs, freqs) (only NeoX/rotate_half RoPE is supported)");
+        // the one MatMul upstream of freqs: inv_freq x positions
+        std::vector<Node*> frontier{cat->get_input_node_ptr(0)};
+        std::unordered_set<Node*> seen;
+        std::vector<Node*> mms;
+        for (int d = 0; d < 16 && !frontier.empty(); ++d) {
+            std::vector<Node*> next;
+            for (Node* x : frontier) {
+                if (!seen.insert(x).second)
+                    continue;
+                if (is(x, "MatMul")) {
+                    mms.push_back(x);
+                    continue;
+                }
+                for (Node* p : producers(x))
+                    next.push_back(p);
+            }
+            frontier = std::move(next);
+        }
+        if (mms.size() != 1)
+            fail("the rotary angles do not come from one inv_freq x positions MatMul");
+        rope_mm = mms[0];
+        // inv_freq as the graph computes it (the int8 export even quantizes it: an i8 constant times an f16 scale)
+        for (size_t i = 0; i < 2; ++i) {
+            auto c = ov::util::get_constant_from_source(rope_mm->input_value(i));
+            if (!c || !c->get_element_type().is_real() || ov::shape_size(c->get_shape()) < 2 ||
+                ov::shape_size(c->get_shape()) != *std::max_element(c->get_shape().begin(), c->get_shape().end()))
+                continue;
+            auto v = c->cast_vector<double>();
+            const size_t k = v.size() - 1;
+            bool decreasing = true;
+            for (size_t j = 1; j < v.size(); ++j)
+                decreasing &= v[j] < v[j - 1];
+            if (std::fabs(v[0] - 1.0) < 1e-2 && v[k] > 0 && decreasing) {
+                L.inv_freq = c->cast_vector<float>();
+                inv_freq_node = rope_mm->get_input_node_ptr(i);
+                hp.rot_dim = int64_t(2 * v.size());
+                hp.rope_theta = std::pow(v[k] / v[0], -double(hp.rot_dim) / (2.0 * k));
+            }
+        }
+        if (!inv_freq_node)
+            fail("no rotary inv_freq constant on the rotary MatMul");
+        // positions: the mrope sections (t, h, w) are copies of one position row (text-only), so the interleaved
+        // mrope is plain RoPE: MatMul <- Convert/Unsqueeze <- Slice <- Broadcast(one row [1, 1, n])
+        const Node* t = rope_mm->get_input_node_ptr(rope_mm->get_input_node_ptr(0) == inv_freq_node ? 1 : 0);
+        while (is(t, "Convert") || is(t, "Unsqueeze") || is(t, "Slice"))
+            t = t->get_input_node_ptr(0);
+        const auto& row = is(t, "Broadcast") ? t->get_input_partial_shape(0) : ov::PartialShape{};
+        if (!is(t, "Broadcast") || row.rank().is_dynamic() || row.size() != 3 || row[0] != 1 || row[1] != 1)
+            fail("the rotary positions are not one position row broadcast to every mrope section (vision positions "
+                 "are not supported)");
+    }
+    if (hp.rot_dim > hp.head_dim || hp.rot_dim % 4)
+        fail("rotary dims " + std::to_string(hp.rot_dim) + " do not fit head_dim " + std::to_string(hp.head_dim));
+
+    // ---- 8. per layer: weights, constants and wiring
+    L.layers.resize(size_t(hp.layers));
+    auto shape_is = [&](const Linear& l, int64_t r, int64_t c) {
+        if (int64_t(l.rows) != r || int64_t(l.cols) != c)
+            fail(l.module + " is [" + std::to_string(l.rows) + ", " + std::to_string(l.cols) + "], expected [" +
+                 std::to_string(r) + ", " + std::to_string(c) + "]");
+    };
+    auto norm = [&](const std::string& key, int64_t len, std::vector<float>& dst) {
+        auto it = norms.find(key);
+        if (it == norms.end())
+            fail("norm weight '" + key + "' not found");
+        if (int64_t(it->second.size()) != len)
+            fail("norm '" + key + "' has length " + std::to_string(it->second.size()));
+        dst = it->second;
+    };
+    size_t n_rot = 0;
+    for (int64_t i = 0; i < hp.layers; ++i) {
+        Layer& ly = L.layers[size_t(i)];
+        const std::string n = std::to_string(i), pre = P + "layers." + n + ".";
+        ly.mixer = kind[int(i)];
+        ly.gate = get(pre + "mlp.gate_proj");
+        ly.up = get(pre + "mlp.up_proj");
+        ly.down = get(pre + "mlp.down_proj");
+        shape_is(ly.gate, hp.ffn, H);
+        shape_is(ly.up, hp.ffn, H);
+        shape_is(ly.down, H, hp.ffn);
+        norm(n + ".attn", H, ly.attn_norm);
+        norm(n + ".ffn", H, ly.ffn_norm);
+        if (ly.mixer == Mixer::DeltaNet) {
+            const std::string la = pre + "linear_attn.";
+            ly.qkv = get(la + "in_proj_qkv");
+            ly.z = get(la + "in_proj_z");
+            ly.a = get(la + "in_proj_a");
+            ly.b = get(la + "in_proj_b");
+            ly.out = get(la + "out_proj");
+            shape_is(ly.qkv, C, H);
+            shape_is(ly.z, NV * DV, H);
+            shape_is(ly.a, NV, H);
+            shape_is(ly.b, NV, H);
+            shape_is(ly.out, H, NV * DV);
+            norm(n + ".gnorm", DV, ly.gnorm);
+            // conv: in_proj_qkv -> Transpose -> Concat(conv state, x) -> GroupConvolution -> Slice -> Swish
+            Node* tr = only_consumer(mm(la + "in_proj_qkv"), "Transpose", la + "in_proj_qkv");
+            Node* cat = only_consumer(tr, "Concat", la + "in_proj_qkv");
+            // the window feeds the conv and, sliced to its last conv_k columns, the conv state's Assign
+            Node* gc = consumer_of_type(cat, "GroupConvolution");
+            Node* keep = consumer_of_type(cat, "Slice");
+            if (!gc || !keep || consumers(cat).size() != 2 || consumers(keep).size() != 1 ||
+                !is(consumers(keep)[0], "Assign"))
+                fail(la + ": the conv window (conv state + new columns) does not feed one GroupConvolution and the "
+                          "conv state's Assign");
+            {
+                auto start = ov::util::get_constant_from_source(keep->input_value(1));
+                auto axis = ov::util::get_constant_from_source(keep->input_value(4));
+                if (!start || !axis || start->cast_vector<int64_t>() != std::vector<int64_t>{-hp.conv_k} ||
+                    axis->cast_vector<int64_t>() != std::vector<int64_t>{2})
+                    fail(la + ": the new conv state is not the window's last " + std::to_string(hp.conv_k) +
+                         " columns");
+            }
+            auto g = ov::as_type<const ov::op::v1::GroupConvolution>(gc);
+            if (!g || g->get_strides() != ov::Strides{1} || g->get_dilations() != ov::Strides{1} ||
+                g->get_pads_begin() != ov::CoordinateDiff{0} || g->get_pads_end() != ov::CoordinateDiff{0})
+                fail(la + ": the conv is not a stride-1, unpadded, undilated 1-D convolution");
+            const auto ws = gc->get_input_partial_shape(1);
+            if (ws.is_dynamic() || ws.to_shape() != ov::Shape{size_t(C), 1, 1, size_t(hp.conv_k)})
+                fail(la + ": conv weight " + ws.to_string() + " is not depthwise [" + std::to_string(C) + ", 1, 1, " +
+                     std::to_string(hp.conv_k) + "]");
+            ly.conv_w = folded(gc->input_value(1), la + " conv weight");
+            Node* st = cat->get_input_node_ptr(0);
+            while (is(st, "Gather"))
+                st = st->get_input_node_ptr(0);
+            if (!state_of.count(st) || L.states[state_of[st]].kind != StateVar::Kind::Conv ||
+                L.states[state_of[st]].layer != int(i))
+                fail(la + ": the conv does not prepend this layer's conv state");
+            Node* sl = consumer_of_type(gc, "Slice");
+            Node* sw = sl ? only_consumer(sl, "Swish", la + " conv slice") : nullptr;
+            if (!sw)
+                fail(la + ": the conv output is not sliced and passed through SiLU");
+            check_no_const_arith(gc, la + " conv");
+            Node* tr2 = only_consumer(sw, "Transpose", la + " conv SiLU");
+            Node* split = only_consumer(tr2, "VariadicSplit", la + " conv SiLU");
+            auto lens = ov::util::get_constant_from_source(split->input_value(2));
+            if (!lens || lens->cast_vector<int64_t>() != std::vector<int64_t>{NK * DK, NK * DK, NV * DV})
+                fail(la + ": the conv output is not split into q, k, v of " + std::to_string(NK * DK) + ", " +
+                     std::to_string(NK * DK) + ", " + std::to_string(NV * DV));
+            // gating scalars: g = a_neg * softplus(a + dt_bias), beta = sigmoid(b)
+            Node* add = only_consumer(mm(la + "in_proj_a"), "Add", la + "in_proj_a");
+            Node* sp = only_consumer(add, "SoftPlus", la + " a + dt_bias");
+            Node* mg = only_consumer(sp, "Multiply", la + " softplus");
+            ly.dt_bias = folded(add->input_value(add->get_input_node_ptr(0) == mm(la + "in_proj_a") ? 1 : 0),
+                                la + " dt_bias");
+            ly.a_neg = folded(mg->input_value(mg->get_input_node_ptr(0) == sp ? 1 : 0), la + " -exp(A_log)");
+            if (int64_t(ly.dt_bias.size()) != NV || int64_t(ly.a_neg.size()) != NV)
+                fail(la + ": dt_bias / A have " + std::to_string(ly.dt_bias.size()) + " / " +
+                     std::to_string(ly.a_neg.size()) + " values, expected " + std::to_string(NV));
+            Node* sig = only_consumer(mm(la + "in_proj_b"), "Sigmoid", la + "in_proj_b");
+            // the recurrence: one Loop over the tokens with inputs (trip count, cond, q, k, v, g, beta, state, out)
+            Node* loop_n = only_consumer(only_consumer(sig, "Transpose", la + " beta"), "Loop", la + " beta");
+            auto loop = ov::as_type<const ov::op::v5::Loop>(loop_n);
+            if (!loop || loop->get_input_size() != 9)
+                fail(la + ": the recurrence Loop does not have the expected 9 inputs");
+            std::map<std::string, size_t> body_count;
+            for (const auto& b : loop->get_function()->get_ordered_ops())
+                ++body_count[b->get_type_name()];
+            const std::map<std::string, size_t> expect_body = {
+                {"Add", 1},       {"Constant", body_count["Constant"]}, {"Exp", 1},     {"Multiply", 5},
+                {"Parameter", 8}, {"ReduceSum", 2},  {"Result", 3},  {"ScatterUpdate", 1}, {"Squeeze", 3},
+                {"Subtract", 1},  {"Unsqueeze", 5}};
+            if (body_count != expect_body)
+                fail(la + ": the recurrence Loop body is not the gated delta rule exported by optimum-intel");
+            // inputs 2..6 sliced per token along axis 2, input 7 the state (merged)
+            std::map<size_t, std::pair<size_t, int64_t>> in_desc;  // loop input -> (body parameter, slice axis | -1)
+            for (const auto& d : loop->get_input_descriptions()) {
+                auto s = ov::as_type_ptr<ov::op::util::SubGraphOp::SliceInputDescription>(d);
+                in_desc[d->m_input_index] = {d->m_body_parameter_index, s ? s->m_axis : -1};
+                if (s && (s->m_stride != 1 || s->m_part_size != 1))
+                    fail(la + ": the recurrence Loop does not step one token at a time");
+            }
+            for (size_t k = 2; k <= 6; ++k)
+                if (!in_desc.count(k) || in_desc[k].second != 2)
+                    fail(la + ": recurrence Loop input " + std::to_string(k) + " is not sliced per token");
+            Node* rv = loop_n->get_input_node_ptr(7);
+            while (is(rv, "Gather"))
+                rv = rv->get_input_node_ptr(0);
+            if (!state_of.count(rv) || L.states[state_of[rv]].kind != StateVar::Kind::Recurrent ||
+                L.states[state_of[rv]].layer != int(i))
+                fail(la + ": the recurrence Loop does not start from this layer's recurrent state");
+            // q, k, v come from the split's ports 0, 1, 2; g from the softplus product, beta from the sigmoid
+            for (size_t k = 0; k < 3; ++k)
+                if (reaches(loop_n->get_input_node_ptr(2 + k), split, 12) != int(k))
+                    fail(la + ": recurrence Loop input " + std::to_string(2 + k) + " does not take split output " +
+                         std::to_string(k));
+            auto through_layout = [](Node* x) {
+                while (is(x, "Transpose") || is(x, "Reshape") || is(x, "Convert"))
+                    x = x->get_input_node_ptr(0);
+                return x;
+            };
+            if (through_layout(loop_n->get_input_node_ptr(5)) != mg ||
+                through_layout(loop_n->get_input_node_ptr(6)) != sig)
+                fail(la + ": the recurrence Loop's decay/beta inputs are not -exp(A) * softplus(a + dt_bias) / sigmoid(b)");
+            // the body: g -> Exp (decay), v -> Subtract (the delta), q -> the output
+            auto body = loop->get_function();
+            auto bparam = [&](size_t input) { return body->get_parameters().at(in_desc[input].first).get(); };
+            auto body_reaches = [&](Node* from, const char* type) {
+                std::vector<Node*> todo{from};
+                std::unordered_set<Node*> seen;
+                while (!todo.empty()) {
+                    Node* x = todo.back();
+                    todo.pop_back();
+                    if (!seen.insert(x).second)
+                        continue;
+                    if (is(x, type))
+                        return x;
+                    for (Node* c : consumers(x))
+                        todo.push_back(c);
+                }
+                return static_cast<Node*>(nullptr);
+            };
+            Node* bg = bparam(5);
+            if (consumers(bg).size() != 1 || !is(consumers(bg)[0], "Exp"))
+                fail(la + ": the recurrence does not decay the state by exp(g)");
+            Node* bv = bparam(4);
+            Node* sub = body_reaches(bv, "Subtract");
+            if (!sub || reaches(sub, bv, 2) < 0 || reaches(sub->get_input_node_ptr(0), bv, 2) < 0)
+                fail(la + ": the recurrence's delta is not v - S^T k");
+            Node* bbeta = bparam(6);
+            if (consumers(bbeta).size() != 1 || !is(consumers(bbeta)[0], "Multiply") ||
+                (consumers(bbeta)[0]->get_input_node_ptr(0) != sub && consumers(bbeta)[0]->get_input_node_ptr(1) != sub))
+                fail(la + ": the recurrence's delta is not scaled by beta");
+            Node* bq = bparam(2);
+            if (body_reaches(bq, "Subtract") || !body_reaches(bq, "ScatterUpdate"))
+                fail(la + ": the recurrence's output is not S^T q");
+            if (!body_reaches(bparam(3), "Subtract"))
+                fail(la + ": the recurrence's memory read does not use k");
+            // q, k: L2-normalised (a ReduceSum between the split and the Loop); q also divided by sqrt(dk)
+            for (size_t k = 0; k < 2; ++k) {
+                bool l2n = false, scaled = false;
+                for (Node* x = loop_n->get_input_node_ptr(2 + k); x != split; x = x->get_input_node_ptr(0)) {
+                    if (is(x, "Divide") && k == 0) {
+                        auto dv = folded(x->input_value(1), la + " query scale");
+                        scaled = dv.size() == 1 && std::fabs(dv[0] - std::sqrt(double(DK))) < 1e-4;
+                    }
+                    // x * 1 / sqrt(sum(x * x) + eps): the divisor's chain reads the same x
+                    if (is(x, "Multiply") && x->get_input_size() == 2 && is(x->get_input_node_ptr(1), "Divide") &&
+                        reaches(x->get_input_node_ptr(1), x->get_input_node_ptr(0), 6) >= 0)
+                        l2n = true;
+                    if (x->get_input_size() == 0)
+                        break;
+                }
+                if (!l2n || (k == 0 && !scaled))
+                    fail(la + ": " + (k ? "k" : "q") + " is not L2-normalised" + (k ? "" : " and scaled by 1/sqrt(dk)") +
+                         " before the recurrence");
+            }
+            // the gated norm: out_proj(gnorm * rmsnorm(core) * silu(z)), z = in_proj_z reshaped per head
+            {
+                Node* x = mm(la + "in_proj_z");
+                while (consumers(x).size() == 1 && is(consumers(x)[0], "Reshape"))
+                    x = consumers(x)[0];
+                Node* zsw = consumers(x).size() == 1 && is(consumers(x)[0], "Swish") ? consumers(x)[0] : nullptr;
+                Node* gm = zsw && consumers(zsw).size() == 1 && is(consumers(zsw)[0], "Multiply") ? consumers(zsw)[0]
+                                                                                                    : nullptr;
+                Node* y = gm;
+                while (y && consumers(y).size() == 1 && is(consumers(y)[0], "Reshape"))
+                    y = consumers(y)[0];
+                bool ok = y && consumers(y).size() == 1 && consumers(y)[0] == mm(la + "out_proj");
+                // the other factor: gnorm weight * (core * 1 / sqrt(mean(core^2) + eps)), core from the Loop
+                Node* wn = ok ? gm->get_input_node_ptr(gm->get_input_node_ptr(0) == zsw ? 1 : 0) : nullptr;
+                ok = ok && is(wn, "Multiply") && reaches(wn, loop_n, 12) >= 0;
+                if (ok) {
+                    Node* c0 = wn->get_input_node_ptr(0);
+                    Node* rn = wn->get_input_node_ptr(1);
+                    if (!ov::as_type<const Constant>(c0))
+                        std::swap(c0, rn);
+                    ok = ov::as_type<const Constant>(c0) && floats(ov::as_type<const Constant>(c0)) == ly.gnorm &&
+                         is(rn, "Multiply") && is(rn->get_input_node_ptr(1), "Divide") &&
+                         reaches(rn->get_input_node_ptr(1), rn->get_input_node_ptr(0), 6) >= 0;
+                }
+                if (!ok)
+                    fail(la + ": out_proj does not read gnorm * rmsnorm(core) * silu(z)");
+            }
+        } else {
+            const std::string sa = pre + "self_attn.";
+            const Linear& qf = get(sa + "q_proj");
+            ly.k = get(sa + "k_proj");
+            ly.v = get(sa + "v_proj");
+            ly.o = get(sa + "o_proj");
+            shape_is(qf, 2 * NH * HD, H);
+            shape_is(ly.k, NKV * HD, H);
+            shape_is(ly.v, NKV * HD, H);
+            shape_is(ly.o, H, NH * HD);
+            norm(n + ".q", HD, ly.q_norm);
+            norm(n + ".k", HD, ly.k_norm);
+            // q_proj -> Reshape [.., NH, 2 HD] -> split [HD | HD] per head: port 0 the query, port 1 the gate
+            Node* rs = only_consumer(mm(sa + "q_proj"), "Reshape", sa + "q_proj");
+            const auto rps = rs->get_output_partial_shape(0);
+            if (rps.rank().is_dynamic() || rps.size() != 4 || rps[2] != NH || rps[3] != 2 * HD)
+                fail(sa + "q_proj: not reshaped to [.., " + std::to_string(NH) + ", " + std::to_string(2 * HD) +
+                     "] (query and output gate per head)");
+            Node* split = consumer_of_type(rs, "VariadicSplit");
+            if (!split || split->get_output_size() != 2 || split->get_output_partial_shape(0)[3] != HD ||
+                split->get_output_partial_shape(1)[3] != HD)
+                fail(sa + "q_proj: not split per head into query and gate halves");
+            Node* sg = nullptr;
+            for (const auto& in : split->output(1).get_target_inputs()) {
+                Node* x = in.get_node();
+                while (is(x, "Reshape") && consumers(x).size() == 1)
+                    x = consumers(x)[0];
+                if (is(x, "Sigmoid"))
+                    sg = x;
+            }
+            Node* gm = sg ? only_consumer(sg, "Multiply", sa + " gate") : nullptr;
+            if (!gm || consumers(gm).size() != 1 || consumers(gm)[0] != mm(sa + "o_proj"))
+                fail(sa + ": the attention output is not multiplied by sigmoid(gate) right before o_proj");
+            std::vector<uint32_t> qrows, grows;
+            for (int64_t h = 0; h < NH; ++h)
+                for (int64_t r = 0; r < HD; ++r) {
+                    qrows.push_back(uint32_t(h * 2 * HD + r));
+                    grows.push_back(uint32_t(h * 2 * HD + HD + r));
+                }
+            ly.q = take_rows(qf, qrows, sa + "q_proj (query rows)");
+            ly.q_gate = take_rows(qf, grows, sa + "q_proj (gate rows)");
+        }
+    }
+
+    // ---- 9. RoPE wiring: per gated attention layer, q and k: x = norm(..)[:rot]; x * cos + rotate_half(x) * sin,
+    // concatenated with norm(..)[rot:]
+    for (const auto& op : ops) {
+        if (!is(op.get(), "Sin") && !is(op.get(), "Cos"))
+            continue;
+        std::vector<Node*> todo{op.get()};
+        while (!todo.empty()) {
+            Node* t = todo.back();
+            todo.pop_back();
+            for (Node* c : consumers(t)) {
+                if (is(c, "Unsqueeze") || is(c, "Convert") || is(c, "Reshape") || is(c, "Broadcast")) {
+                    todo.push_back(c);
+                    continue;
+                }
+                if (!is(c, "Multiply"))
+                    fail(std::string(op->get_type_name()) + " of the rotary angles feeds a " + c->get_type_name() +
+                         " (" + c->get_friendly_name() + ")");
+                Node* other = c->get_input_node_ptr(0) == t ? c->get_input_node_ptr(1) : c->get_input_node_ptr(0);
+                if (const_like(other))
+                    fail("the rotary cos/sin are scaled by a constant (" + c->get_friendly_name() + ")");
+                auto slice_of = [&](const Node* sl, int64_t start, int64_t stop, const Node*& src) {
+                    if (!is(sl, "Slice") || sl->get_input_size() < 5)
+                        return false;
+                    auto c1 = ov::as_type<const Constant>(sl->get_input_node_ptr(1));
+                    auto c2 = ov::as_type<const Constant>(sl->get_input_node_ptr(2));
+                    auto c3 = ov::as_type<const Constant>(sl->get_input_node_ptr(3));
+                    auto c4 = ov::as_type<const Constant>(sl->get_input_node_ptr(4));
+                    if (!c1 || !c2 || !c3 || !c4)
+                        return false;
+                    auto b = c1->cast_vector<int64_t>(), e = c2->cast_vector<int64_t>(),
+                         st = c3->cast_vector<int64_t>(), ax = c4->cast_vector<int64_t>();
+                    src = sl->get_input_node_ptr(0);
+                    const auto rank = src->get_output_partial_shape(0).rank();
+                    const bool last = ax.size() == 1 && (ax[0] == -1 || (rank.is_static() && ax[0] == rank.get_length() - 1));
+                    return last && b.size() == 1 && e.size() == 1 && st == std::vector<int64_t>{1} && b[0] == start &&
+                           (e[0] == stop || (stop < 0 && e[0] >= hp.head_dim));
+                };
+                const int64_t R = hp.rot_dim, half = R / 2;
+                const Node* head = nullptr;  // the normed q/k head the rotary slice is taken from
+                if (is(op.get(), "Cos")) {
+                    if (!slice_of(other, 0, R, head))
+                        fail("the rotary cos term does not multiply x[..., :" + std::to_string(R) + "] (" +
+                             c->get_friendly_name() + ")");
+                    continue;
+                }
+                const Node* r = other;
+                const Node *s0 = nullptr, *s1 = nullptr;
+                bool ok = is(r, "Concat") && r->get_input_size() == 2 && is(r->get_input_node_ptr(0), "Multiply");
+                if (ok) {
+                    const Node* neg = r->get_input_node_ptr(0);
+                    const Node* a = neg->get_input_node_ptr(0);
+                    const Node* m1 = neg->get_input_node_ptr(1);
+                    if (const_like(a))
+                        std::swap(a, m1);
+                    const Node* m1s = m1;
+                    while (is(m1s, "Convert"))
+                        m1s = m1s->get_input_node_ptr(0);
+                    auto mc = ov::as_type<const Constant>(m1s);
+                    ok = mc && ov::shape_size(mc->get_shape()) == 1 && mc->cast_vector<double>()[0] == -1.0 &&
+                         slice_of(a, half, -1, s0) && slice_of(r->get_input_node_ptr(1), 0, half, s1) && s0 == s1 &&
+                         slice_of(s0, 0, R, head);
+                }
+                // the rotated part, then the pass-through rest: Concat(x*cos + rotate_half(x)*sin, head[R:])
+                Node* sum = ok ? consumer_of_type(c, "Add") : nullptr;
+                Node* joined = sum ? consumer_of_type(sum, "Concat") : nullptr;
+                const Node* rest = nullptr;
+                ok = joined && joined->get_input_size() == 2 && joined->get_input_node_ptr(0) == sum &&
+                     slice_of(joined->get_input_node_ptr(1), R, -1, rest) && rest == head;
+                if (!ok)
+                    fail("the rotary sin term is not rotate_half(x[..., :rot]) * sin with the rest of the head passed "
+                         "through (" + c->get_friendly_name() + ")");
+                ++n_rot;
+            }
+        }
+    }
+    if (n_rot != 2 * n_full)
+        fail(std::to_string(n_rot) + " rotary (q/k) applications for " + std::to_string(n_full) + " self_attn layers");
+
+    // ---- 10. attention: one SDPA per gated attention layer, a constant scale
+    size_t n_sdpa = 0;
+    for (const auto& op : ops) {
+        if (!is(op.get(), "ScaledDotProductAttention"))
+            continue;
+        ++n_sdpa;
+        float s = 1.0f / std::sqrt(float(HD));
+        if (op->get_input_size() >= 5) {
+            auto c = ov::as_type<const Constant>(op->get_input_node_ptr(4));
+            if (!c || ov::shape_size(c->get_shape()) != 1)
+                fail("the ScaledDotProductAttention scale is not a scalar constant");
+            s = c->cast_vector<float>()[0];
+        }
+        if (L.attn_scale != 0 && std::fabs(L.attn_scale - s) > 1e-9f)
+            fail("attention scales differ between layers");
+        L.attn_scale = s;
+    }
+    if (n_sdpa != n_full)
+        fail(std::to_string(n_sdpa) + " ScaledDotProductAttention ops for " + std::to_string(n_full) +
+             " self_attn layers");
+    // SwiGLU per layer; plus per DeltaNet layer the conv SiLU and the gated norm's silu(z)
+    if (type_count["Swish"] != size_t(hp.layers) + 2 * n_lin)
+        fail(std::to_string(type_count["Swish"]) + " Swish ops, expected " + std::to_string(hp.layers + 2 * n_lin));
+
+    // ---- 11. op types, lm_head, embedding, residual stream
+    {
+        static const std::unordered_set<std::string> kAllowed = {
+            "Add", "Assign", "BitwiseAnd", "Broadcast", "Concat", "Constant", "Convert", "Cos", "Divide", "Gather",
+            "Greater", "GroupConvolution", "LessEqual", "Loop", "MatMul", "Mod", "Multiply", "Pad", "Parameter",
+            "Power", "Range", "ReadValue", "ReduceMean", "ReduceProd", "ReduceSum", "Reshape", "Result",
+            "ScaledDotProductAttention", "ScatterNDUpdate", "Select", "ShapeOf", "Sigmoid", "Sin", "Slice", "SoftPlus",
+            "Split", "Sqrt", "Squeeze", "StridedSlice", "Subtract", "Swish", "Transpose", "Unsqueeze", "VariadicSplit"};
+        for (const auto& [t, cnt] : type_count)
+            if (!kAllowed.count(t))
+                fail("unsupported op type " + t + " (" + std::to_string(cnt) + "x) in the graph");
+    }
+    if (!norms.count("final"))
+        fail("final norm weight not found");
+    L.final_norm = norms["final"];
+    {
+        const Node* n = model.get_results()[0]->get_input_node_ptr(0);
+        while (is(n, "Convert"))
+            n = n->get_input_node_ptr(0);
+        const std::string* m = is(n, "MatMul") ? matmul_module(const_cast<Node*>(n)) : nullptr;
+        if (!m || (*m != embed_m && !is_lm_head(*m)))
+            fail("the logits are not the lm_head MatMul's output over the int8 embedding/lm_head weight");
+        L.tied = *m == embed_m;
+        if (L.embed.group || get(*m).group)
+            fail("the embedding/lm_head weight is int4; only int8 per-row is supported there");
+        L.lm_head = get(*m);
+        if (int64_t(L.lm_head.cols) != H || L.lm_head.rows != L.embed.rows)
+            fail("lm_head is [" + std::to_string(L.lm_head.rows) + ", " + std::to_string(L.lm_head.cols) +
+                 "], the embedding [" + std::to_string(L.embed.rows) + ", " + std::to_string(L.embed.cols) + "]");
+    }
+    const auto& out = model.get_results()[0]->get_output_partial_shape(0);
+    if (!(out.rank().is_static() && out.size() == 3 && out[2].is_static() && out[2].get_length() == L.lm_head.rows))
+        fail("logits shape " + out.to_string() + " is not [batch, seq, " + std::to_string(L.lm_head.rows) + "]");
+    hp.vocab = L.lm_head.rows;
+    L.last_only = logits_last_only(model);
+    const size_t expected = 8 * n_lin + 7 * n_full + 1 + (L.tied ? 0 : 1);
+    if (lin.size() != expected)
+        fail(std::to_string(lin.size()) + " quantized weights, expected " + std::to_string(expected) +
+             " (unexpected extra modules)");
+    Node* gather = nullptr;
+    for (const auto& op : ops) {
+        const std::string* m = is(op.get(), "Gather") ? matmul_module(op.get()) : nullptr;
+        if (m && *m == embed_m)
+            gather = op.get();
+    }
+    if (!gather)
+        fail("no embedding Gather over the int8 embedding weight");
+    check_no_const_arith(gather, "the embedding");
+    {
+        auto skip_convert = [](const Node* n) {
+            while (is(n, "Convert"))
+                n = n->get_input_node_ptr(0);
+            return n;
+        };
+        auto residual_add = [&](Node* m, const std::string& what) -> Node* {
+            Node* add = nullptr;
+            for (Node* c : consumers(m))
+                if (is(c, "Add"))
+                    add = c;
+            if (!add || consumers(m).size() != 1)
+                fail(what + ": its output is not added to the residual stream directly");
+            return add;
+        };
+        auto other_input = [&](Node* add, Node* mine) {
+            Node* a = add->get_input_node_ptr(0);
+            return skip_convert(a == mine ? add->get_input_node_ptr(1) : a);
+        };
+        const Node* x = skip_convert(gather);
+        for (int64_t i = 0; i < hp.layers; ++i) {
+            const std::string pre = P + "layers." + std::to_string(i) + ".";
+            const std::string om = pre + (L.layers[size_t(i)].mixer == Mixer::DeltaNet ? "linear_attn.out_proj"
+                                                                                         : "self_attn.o_proj");
+            Node* a1 = residual_add(mm(om), om);
+            if (other_input(a1, mm(om)) != x)
+                fail("layer " + std::to_string(i) + ": the mixer residual add does not take the previous residual "
+                     "stream directly");
+            Node* a2 = residual_add(mm(pre + "mlp.down_proj"), pre + "mlp.down_proj");
+            if (other_input(a2, mm(pre + "mlp.down_proj")) != a1)
+                fail("layer " + std::to_string(i) + ": the MLP residual add does not take the mixer residual sum");
+            check_no_const_arith(a1, "layer " + std::to_string(i) + "'s mixer residual sum");
+            check_no_const_arith(a2, "layer " + std::to_string(i) + "'s MLP residual sum");
+            x = a2;
+        }
+        if (mm_of.count(embed_m) == 0 && mm_of.count("self.lm_head") == 0 && mm_of.count("self.model.lm_head") == 0)
+            fail("no lm_head MatMul");
+    }
+
+    // ---- 12. kernel constraints (shaders/*.comp)
+    if (HD % 8 || HD > 256 || 256 % (HD / 2))
+        fail("head_dim " + std::to_string(HD) + " unsupported by the attention kernels");
+    if (NH % NKV)
+        fail("n_head is not a multiple of n_kv");
+    if (H % 16 || hp.ffn % 16)
+        fail("hidden/ffn sizes must be multiples of 16");
+    if (DK != 128 || DV != 128)
+        fail("linear_attn head dims " + std::to_string(DK) + "/" + std::to_string(DV) +
+             " unsupported (deltanet.comp handles 128 x 128 states)");
+    if (NV % NK)
+        fail("linear_attn value heads " + std::to_string(NV) + " not a multiple of key heads " + std::to_string(NK));
+    if (hp.conv_k < 2 || hp.conv_k > 8)
+        fail("conv kernel size " + std::to_string(hp.conv_k) + " unsupported (2..8)");
+
+    size_t n_int4 = 0;
+    for (const auto& [m, l] : lin)
+        n_int4 += l.group != 0;
+    std::ostringstream s;
+    s << "hybrid (Gated DeltaNet + gated attention): hidden=" << H << " layers=" << hp.layers << " (" << n_lin
+      << " linear_attn, " << n_full << " self_attn) heads=" << NH << "/" << NKV << " head_dim=" << HD
+      << " rot_dim=" << hp.rot_dim << " linear heads=" << NK << "/" << NV << " dk/dv=" << DK << "/" << DV
+      << " conv_k=" << hp.conv_k << " ffn=" << hp.ffn << " vocab=" << hp.vocab << " rms_eps=" << hp.rms_eps
+      << " rope_theta=" << hp.rope_theta << " attn_scale=" << L.attn_scale
+      << " tied_lm_head=" << (L.tied ? "yes" : "no") << "; matched " << L.n_graph_ops << " graph ops -> "
+      << lin.size() << " linears (" << n_int4 << " int4), " << L.n_variables << " state variables";
+    L.summary = s.str();
+    return L;
 }
 
 }  // namespace
@@ -156,46 +1173,16 @@ Lowered lower(const ov::Model& model) {
         lin[module] = std::move(l);
         module_of[c] = module;
     }
+    for (const auto& [m, l] : lin)
+        if (m.find(".linear_attn.") != std::string::npos)
+            return lower_hybrid(model, ops, type_count, lin, module_of, std::move(L));
     if (!lin.count("self.model.embed_tokens"))
         fail("no 'self.model.embed_tokens._openvino_orig_weight' int8 constant (expects an optimum-intel export with "
              "--weight-format int8 --sym)");
 
-    // the module whose int8 weight reaches MatMul `mm` (through its dequantize Convert/Multiply)
-    auto matmul_module = [&](Node* mm) -> const std::string* {
-        std::unordered_set<Node*> seen;
-        std::vector<Node*> todo = producers(mm);
-        while (!todo.empty()) {
-            Node* x = todo.back();
-            todo.pop_back();
-            if (!seen.insert(x).second)
-                continue;
-            if (auto it = module_of.find(x); it != module_of.end())
-                return &it->second;
-            if (is(x, "Convert") || is(x, "Multiply") || is(x, "Reshape") || is(x, "Transpose"))
-                for (Node* p : producers(x))
-                    todo.push_back(p);
-        }
-        return nullptr;
-    };
-    // breadth-first: the first MatMul with a known weight reached from `start`
-    auto search = [&](Node* start, const std::function<std::vector<Node*>(Node*)>& step,
-                      int depth) -> const std::string* {
-        std::vector<Node*> frontier{start};
-        std::unordered_set<Node*> seen{start};
-        for (int d = 0; d < depth; ++d) {
-            std::vector<Node*> next;
-            for (Node* x : frontier)
-                for (Node* y : step(x)) {
-                    if (!seen.insert(y).second)
-                        continue;
-                    if (is(y, "MatMul"))
-                        if (auto m = matmul_module(y))
-                            return m;
-                    next.push_back(y);
-                }
-            frontier = std::move(next);
-        }
-        return nullptr;
+    auto matmul_module = [&](Node* mm) { return matmul_module_of(mm, module_of); };
+    auto search = [&](Node* start, const std::function<std::vector<Node*>(Node*)>& step, int depth) {
+        return search_module(start, step, depth, module_of);
     };
 
     HParams& hp = L.hp;
@@ -274,6 +1261,7 @@ Lowered lower(const ov::Model& model) {
     if (!head_dim)
         fail("no q_norm/k_norm found (only Qwen3-style attention with per-head q/k RMSNorm is supported so far)");
     hp.head_dim = head_dim;
+    hp.rot_dim = head_dim;
     auto get = [&](const std::string& m) -> const Linear& {
         auto it = lin.find(m);
         if (it == lin.end())

@@ -1,6 +1,6 @@
 // Lowering checks: the unmodified model must be fully supported, and variants that the fused kernels would compute
 // wrongly (a bias, scaled RoPE, extra scalings, a different rotation) must be rejected at compile_model with
-// "cannot lower". The variants are made by editing a supported Qwen3 IR in memory.
+// "cannot lower". The variants are made by editing a supported Qwen3 (dense) or Qwen3.5 (hybrid) IR in memory.
 //   lower_test <model_dir> <path to libopenvino_vulkan_plugin.so>
 #include <cmath>
 #include <cstdio>
@@ -8,6 +8,8 @@
 #include <string>
 
 #include "openvino/op/add.hpp"
+#include "openvino/op/broadcast.hpp"
+#include "openvino/op/shape_of.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/openvino.hpp"
@@ -67,18 +69,26 @@ int main(int argc, char** argv) {
                     supported.size(), m->get_ordered_ops().size());
     }
 
-    const std::string L0 = "__module.model.layers.0.";
-    const std::vector<std::pair<std::string, std::function<void(const std::shared_ptr<ov::Model>&)>>> variants = {
+    // dense Qwen3 (__module.model.layers.N) or hybrid Qwen3.5 (__module.model.model.layers.N; layer 0 Gated DeltaNet,
+    // layer 3 gated attention)
+    bool hybrid = false;
+    for (const auto& op : core.read_model(xml)->get_ordered_ops())
+        hybrid |= op->get_friendly_name() == "__module.model.model.embed_tokens/ov_ext::embedding/Gather";
+    const std::string M = hybrid ? "__module.model.model." : "__module.model.";
+    const std::string LA = M + (hybrid ? "layers.3." : "layers.0.");  // a softmax attention layer
+    const std::string LO = M + (hybrid ? "layers.7." : "layers.3.");  // an attention layer for the o_proj scaling
+    const std::string LR = M + (hybrid ? "layers.7." : "layers.5.");  // its residual sum
+    std::vector<std::pair<std::string, std::function<void(const std::shared_ptr<ov::Model>&)>>> variants = {
         {"q_proj bias (attention_bias=true)",
          [&](const auto& m) {
-             auto mm = by_name(m, L0 + "self_attn.q_proj/ov_ext::linear/MatMul");
+             auto mm = by_name(m, LA + "self_attn.q_proj/ov_ext::linear/MatMul");
              insert_after<ov::op::v1::Add>(mm->output(0), scalar(0.1f));
          }},
         {"RoPE attention factor (cos * 1.2)",
          [&](const auto& m) { insert_after<ov::op::v1::Multiply>(by_type(m, "Cos")->output(0), scalar(1.2f)); }},
         {"RoPE position scaling (positions * 0.25)",
          [&](const auto& m) {
-             // Cos <- Concat <- Transpose <- MatMul(inv_freq, positions): scale the non-constant input
+             // Cos <- Concat <- ... <- MatMul(inv_freq, positions): scale the non-constant input
              auto mm = by_type(m, "Cos")->input_value(0).get_node()->input_value(0).get_node_shared_ptr();
              while (std::string(mm->get_type_name()) != "MatMul")
                  mm = mm->input_value(0).get_node_shared_ptr();
@@ -93,31 +103,66 @@ int main(int argc, char** argv) {
          }},
         {"rotate_half without the negation",
          [&](const auto& m) {
-             auto neg = by_name(m, "__module.model.layers.0.self_attn/aten::neg/Multiply");
+             auto neg = by_name(m, LA + "self_attn/aten::neg/Multiply");
              neg->input(1).replace_source_output(scalar(1.0f));
          }},
         {"embedding scaling (x * sqrt(hidden))",
          [&](const auto& m) {
-             auto g = by_name(m, "__module.model.embed_tokens/ov_ext::embedding/Gather");
+             auto g = by_name(m, M + "embed_tokens/ov_ext::embedding/Gather");
              insert_after<ov::op::v1::Multiply>(g->output(0), scalar(32.0f));
          }},
         {"residual scaling (o_proj * 0.5)",
          [&](const auto& m) {
-             auto mm = by_name(m, "__module.model.layers.3.self_attn.o_proj/ov_ext::linear/MatMul");
+             auto mm = by_name(m, LO + "self_attn.o_proj/ov_ext::linear/MatMul");
              insert_after<ov::op::v1::Multiply>(mm->output(0), scalar(0.5f));
          }},
         {"residual stream scaling (x1 * 0.9)",
          [&](const auto& m) {
-             auto o = by_name(m, "__module.model.layers.5.self_attn.o_proj/ov_ext::linear/MatMul");
+             auto o = by_name(m, LR + "self_attn.o_proj/ov_ext::linear/MatMul");
              auto add = o->output(0).get_target_inputs().begin()->get_node()->shared_from_this();
              insert_after<ov::op::v1::Multiply>(add->output(0), scalar(0.9f));
          }},
         {"logit scaling (logits * 0.5)",
          [&](const auto& m) {
-             auto mm = by_name(m, "__module.lm_head/ov_ext::linear/MatMul");
+             auto mm = by_name(m, (hybrid ? "__module.model.lm_head" : "__module.lm_head") +
+                                      std::string("/ov_ext::linear/MatMul"));
              insert_after<ov::op::v1::Multiply>(mm->output(0), scalar(0.5f));
          }},
     };
+    if (hybrid) {
+        const std::string L0 = M + "layers.0.linear_attn";
+        variants.push_back({"linear_attn conv bias", [&, L0](const auto& m) {
+                                insert_after<ov::op::v1::Add>(
+                                    by_name(m, L0 + "/aten::_convolution/GroupConvolution")->output(0), scalar(0.1f));
+                            }});
+        variants.push_back({"linear_attn decay scaling (g * 0.5)", [&, L0](const auto& m) {
+                                insert_after<ov::op::v1::Multiply>(by_name(m, L0 + "/aten::mul/Multiply_7")->output(0),
+                                                                   scalar(0.5f));
+                            }});
+        variants.push_back({"linear_attn beta scaling (beta * 0.5)", [&, L0](const auto& m) {
+                                insert_after<ov::op::v1::Multiply>(
+                                    by_name(m, L0 + "/aten::sigmoid/Sigmoid")->output(0), scalar(0.5f));
+                            }});
+        variants.push_back({"linear_attn out_proj residual scaling", [&, L0](const auto& m) {
+                                insert_after<ov::op::v1::Multiply>(
+                                    by_name(m, L0 + ".out_proj/ov_ext::linear/MatMul")->output(0), scalar(0.5f));
+                            }});
+        variants.push_back({"linear_attn gated norm without silu(z)", [&, L0](const auto& m) {
+                                auto sw = by_name(m, L0 + ".norm/aten::silu/Swish");
+                                const auto targets = sw->output(0).get_target_inputs();
+                                for (auto in : targets)
+                                    in.replace_source_output(sw->input_value(0));
+                            }});
+        variants.push_back({"gated attention without the output gate", [&, L0](const auto& m) {
+                                auto sg = by_name(m, LA + "self_attn/aten::sigmoid/Sigmoid");
+                                const auto targets = sg->output(0).get_target_inputs();
+                                auto one = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, 1}, {1.0f});
+                                auto b = std::make_shared<ov::op::v3::Broadcast>(
+                                    one, std::make_shared<ov::op::v3::ShapeOf>(sg->input_value(0)));
+                                for (auto in : targets)
+                                    in.replace_source_output(b);
+                            }});
+    }
     for (const auto& [name, edit] : variants) {
         std::string verdict;
         try {

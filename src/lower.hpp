@@ -1,10 +1,15 @@
-// Graph lowering: matches the decoder-LLM structure of an OpenVINO IR (Qwen3 family; weights int8 symmetric per-row
-// and/or int4 symmetric per-group, as exported by optimum-intel --weight-format int8|int4 --sym) and extracts what the
-// fused Vulkan ops need.
-// Anything else fails with a clear message; the plugin supports only this structure for now.
+// Graph lowering: matches the decoder-LLM structure of an OpenVINO IR (weights int8 symmetric per-row and/or int4
+// symmetric per-group, as exported by optimum-intel --weight-format int8|int4 --sym) and extracts what the fused Vulkan
+// ops need. Two structures are recognised:
+//   dense   Qwen3: every layer is softmax attention (q/k RMSNorm, NeoX RoPE) + SwiGLU MLP;
+//   hybrid  Qwen3.5 (Qwen3_5ForCausalLM, text-only export): Gated DeltaNet layers (causal depthwise conv + gated delta
+//           rule recurrence + gated RMSNorm) interleaved with gated softmax attention layers (sigmoid output gate,
+//           partial RoPE), each followed by a SwiGLU MLP.
+// Anything else fails with a clear message; the plugin supports only these structures for now.
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -15,6 +20,12 @@ namespace ovvk {
 struct HParams {
     int64_t hidden = 0, layers = 0, head_dim = 0, n_head = 0, n_kv = 0, ffn = 0, vocab = 0;
     double rms_eps = 0, rope_theta = 0;
+    int64_t rot_dim = 0;  // dims of each head RoPE rotates (the first rot_dim; head_dim unless partial rotary)
+    // hybrid models only: the Gated DeltaNet layers' sizes (0 for dense models)
+    int64_t lin_nk = 0, lin_nv = 0;  // key (q/k) heads and value heads; value head h uses key head h / (nv / nk)
+    int64_t lin_dk = 0, lin_dv = 0;  // key and value head dims; the recurrent state is [nv][dk][dv] per layer
+    int64_t conv_k = 0;              // causal conv kernel size (the conv state holds the last conv_k inputs)
+    double l2_eps = 0;               // epsilon of the q/k L2 normalisation (added to the sum of squares)
 };
 
 // A quantized [rows, cols] weight used as stored (pointer into the model's constant):
@@ -22,15 +33,38 @@ struct HParams {
 struct Linear {
     std::string module;
     const int8_t* w = nullptr;
+    std::shared_ptr<const std::vector<int8_t>> owned;  // set when `w` points into a re-packed copy (not the model)
     std::vector<float> scale;  // f16 in the IR, widened exactly to f32; int4: [rows][cols / group]
     uint32_t rows = 0, cols = 0;
     uint32_t group = 0;
     uint64_t bytes() const { return group ? uint64_t(rows) * cols / 2 : uint64_t(rows) * cols; }
 };
 
+// What a layer mixes tokens with (its MLP is SwiGLU in every case).
+enum class Mixer {
+    Attention,       // dense: q/k/v/o, q/k RMSNorm, RoPE
+    GatedAttention,  // hybrid: Attention whose output is multiplied by sigmoid(q_gate(x)) before o; partial RoPE
+    DeltaNet,        // hybrid: Gated DeltaNet (linear attention with a recurrent state)
+};
+
 struct Layer {
-    Linear q, k, v, o, gate, up, down;
+    Mixer mixer = Mixer::Attention;
+    Linear q, k, v, o, gate, up, down;  // q, k, v, o: (Gated)Attention only
+    Linear q_gate;                      // GatedAttention: q_proj's output-gate rows ([n_head * head_dim, hidden])
+    Linear qkv, z, a, b, out;           // DeltaNet: in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj
     std::vector<float> attn_norm, ffn_norm, q_norm, k_norm;
+    // DeltaNet constants (f32, as the graph computes them from its constants)
+    std::vector<float> conv_w;   // [conv channels][conv_k] depthwise causal conv weight (no bias)
+    std::vector<float> a_neg;    // [nv] -exp(A_log)
+    std::vector<float> dt_bias;  // [nv]
+    std::vector<float> gnorm;    // [dv] weight of the gated RMSNorm on the recurrence output
+};
+
+// A state variable of the IR and what it holds on the GPU.
+struct StateVar {
+    enum class Kind { Key, Value, Conv, Recurrent } kind = Kind::Key;
+    std::string id;  // VariableInfo::variable_id
+    int layer = -1;  // the decoder layer it belongs to
 };
 
 struct Lowered {
@@ -40,9 +74,11 @@ struct Lowered {
     bool tied = true;
     std::vector<float> final_norm;
     std::vector<Layer> layers;
-    std::vector<float> inv_freq;  // head_dim/2 values, as in the graph
+    std::vector<float> inv_freq;  // rot_dim/2 values, as in the graph
     float attn_scale = 0;         // the SDPA scale input (1/sqrt(head_dim) when the op has none)
     bool last_only = false;       // the logits output holds one position per call (GenAI slices before lm_head)
+    bool hybrid = false;          // Gated DeltaNet + gated attention (Qwen3.5); RoPE positions = cached length
+    std::vector<StateVar> states; // hybrid: every state variable, mapped to its layer (empty for dense models)
     size_t n_graph_ops = 0, n_variables = 0;
     std::string summary;          // one-line description for the compile log
 };

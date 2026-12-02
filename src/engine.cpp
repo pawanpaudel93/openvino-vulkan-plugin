@@ -55,6 +55,8 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
 }
 
 void Engine::build(const Lowered& M, uint32_t n_ctx) {
+    if (M.hybrid)
+        throw std::runtime_error("VULKAN: hybrid (Gated DeltaNet) models are lowered but not executed yet");
     using vkrt::Buffer;
     using vkrt::Device;
     using vkrt::Dispatch;
