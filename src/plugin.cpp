@@ -337,14 +337,21 @@ ov::SoPtr<ov::ITensor> VariableState::get_state() const {
         OPENVINO_ASSERT(m_info.data_type == ov::element::f32, "VULKAN: recurrent state ", m_name, " is not f32");
         auto t = ov::make_tensor(m_info.data_type, recurrent_shape());
         float* dst = static_cast<float*>(t->data());
+        const size_t bytes = t->get_byte_size();
+        const bool conv = m_sv->kind == StateVar::Kind::Conv;
         const Session& s = *m_session;
         std::lock_guard<std::mutex> lock(m_cm->m_mu);
-        if (auto it = s.staged.find(m_name); it != s.staged.end())
-            std::memcpy(dst, it->second.data(), t->get_byte_size());
-        else if (s.zero_recurrent || m_cm->m_owner != s.id)
-            std::memset(dst, 0, t->get_byte_size());
-        else
-            m_cm->m_engine->read_state(m_sv->layer, m_sv->kind == StateVar::Kind::Conv, dst);
+        const size_t want = m_cm->m_engine->state_floats(m_sv->layer, conv) * 4;
+        OPENVINO_ASSERT(bytes == want, "VULKAN: recurrent state ", m_name, " declares ", bytes, " bytes, the engine holds ",
+                        want);
+        if (auto it = s.staged.find(m_name); it != s.staged.end()) {
+            OPENVINO_ASSERT(it->second.size() * 4 == bytes, "VULKAN: staged state ", m_name, " has the wrong size");
+            std::memcpy(dst, it->second.data(), bytes);
+        } else if (s.zero_recurrent || m_cm->m_owner != s.id) {
+            std::memset(dst, 0, bytes);
+        } else {
+            m_cm->m_engine->read_state(m_sv->layer, conv, dst, bytes);
+        }
         return t;
     }
     auto t = ov::make_tensor(m_info.data_type, shape(cached_len()));
@@ -362,8 +369,15 @@ void VariableState::set_state(const ov::SoPtr<ov::ITensor>& state) {
         OPENVINO_ASSERT(state->get_element_type() == ov::element::f32 && state->get_shape() == want,
                         "VULKAN: set_state(", m_name, ") expects f32 ", want, ", got ", state->get_element_type(), " ",
                         state->get_shape());
+        const size_t n = ov::shape_size(want);
+        {
+            std::lock_guard<std::mutex> lock(m_cm->m_mu);
+            const size_t floats = m_cm->m_engine->state_floats(m_sv->layer, m_sv->kind == StateVar::Kind::Conv);
+            OPENVINO_ASSERT(n == floats && state->get_byte_size() == floats * 4, "VULKAN: set_state(", m_name,
+                            ") got ", state->get_byte_size(), " bytes, the engine holds ", floats * 4);
+        }
         const float* src = static_cast<const float*>(state->data());
-        m_session->staged[m_name].assign(src, src + ov::shape_size(want));
+        m_session->staged[m_name].assign(src, src + n);
         return;
     }
     const uint32_t len = cached_len();
@@ -491,7 +505,7 @@ void InferRequest::infer() {
         s.zero_recurrent = false;
         for (const auto& [name, data] : s.staged) {
             const StateVar& sv = cm.m_state_of.at(name);
-            cm.m_engine->write_state(sv.layer, sv.kind == StateVar::Kind::Conv, data.data());
+            cm.m_engine->write_state(sv.layer, sv.kind == StateVar::Kind::Conv, data.data(), data.size() * 4);
         }
         s.staged.clear();
     }

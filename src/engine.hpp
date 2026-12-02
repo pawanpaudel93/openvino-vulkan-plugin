@@ -45,8 +45,9 @@ public:
     bool hybrid() const { return m_rec != nullptr; }
     void reset_recurrent();
     size_t state_floats(int layer, bool conv) const;
-    void read_state(int layer, bool conv, float* dst);
-    void write_state(int layer, bool conv, const float* src);
+    // `bytes`: the caller's buffer size; anything but state_floats(layer, conv) * 4 is refused
+    void read_state(int layer, bool conv, float* dst, size_t bytes);
+    void write_state(int layer, bool conv, const float* src, size_t bytes);
 
     uint32_t n_ctx() const { return m_n_ctx; }
     int64_t vocab() const { return m_hp.vocab; }

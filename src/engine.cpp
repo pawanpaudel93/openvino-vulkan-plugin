@@ -696,14 +696,24 @@ size_t Engine::state_floats(int layer, bool conv) const {
     return conv ? m_conv_floats : m_rec_floats;
 }
 
-void Engine::read_state(int layer, bool conv, float* dst) {
-    const auto& at = m_rec_at.at(layer);
-    m_dev->download(*m_rec, conv ? at.first : at.second, dst, state_floats(layer, conv) * 4);
+static void check_state_bytes(int layer, bool conv, size_t have, size_t want) {
+    if (have != want)
+        throw std::runtime_error("VULKAN: layer " + std::to_string(layer) + (conv ? " conv" : " recurrent") +
+                                 " state is " + std::to_string(want) + " bytes, the buffer " + std::to_string(have));
 }
 
-void Engine::write_state(int layer, bool conv, const float* src) {
+void Engine::read_state(int layer, bool conv, float* dst, size_t bytes) {
+    const size_t want = state_floats(layer, conv) * 4;
+    check_state_bytes(layer, conv, bytes, want);
     const auto& at = m_rec_at.at(layer);
-    m_dev->upload(*m_rec, conv ? at.first : at.second, src, state_floats(layer, conv) * 4);
+    m_dev->download(*m_rec, conv ? at.first : at.second, dst, want);
+}
+
+void Engine::write_state(int layer, bool conv, const float* src, size_t bytes) {
+    const size_t want = state_floats(layer, conv) * 4;
+    check_state_bytes(layer, conv, bytes, want);
+    const auto& at = m_rec_at.at(layer);
+    m_dev->upload(*m_rec, conv ? at.first : at.second, src, want);
 }
 
 void Engine::prefill_logits(uint32_t row, float* logits) {

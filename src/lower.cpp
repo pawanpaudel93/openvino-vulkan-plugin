@@ -511,7 +511,8 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
     for (const StateVar& sv : L.states) {
         const ov::PartialShape& ps = var_shape.at(sv.id);
         if (sv.kind == StateVar::Kind::Conv) {
-            if (!ps[1].is_static() || !ps[2].is_static())
+            // the channels are checked against in_proj_qkv's rows with every other state shape (step 14)
+            if (!ps[2].is_static())
                 fail("conv state " + sv.id + " has a dynamic shape " + ps.to_string());
             if (hp.conv_k && hp.conv_k != ps[2].get_length())
                 fail("conv kernel sizes differ between layers");
@@ -1094,6 +1095,36 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         fail("linear_attn value heads " + std::to_string(NV) + " not a multiple of key heads " + std::to_string(NK));
     if (hp.conv_k < 2 || hp.conv_k > 8)
         fail("conv kernel size " + std::to_string(hp.conv_k) + " unsupported (2..8)");
+    // every declared state shape must be exactly what the engine allocates (get_state/set_state copy that many
+    // values): conv [?, 2 nk dk + nv dv, conv_k], recurrent [?, nv, dk, dv], all f32; KV [?, n_kv, ?, head_dim]
+    {
+        std::unordered_map<std::string, ov::element::Type> var_type;
+        for (const auto& v : model.get_variables())
+            var_type[v->get_info().variable_id] = v->get_info().data_type;
+        const int64_t C = 2 * NK * DK + NV * DV;
+        auto dim_is = [](const ov::Dimension& d, int64_t want) { return d.is_static() && d.get_length() == want; };
+        for (const StateVar& sv : L.states) {
+            const ov::PartialShape& ps = var_shape.at(sv.id);
+            const bool rec = sv.kind == StateVar::Kind::Conv || sv.kind == StateVar::Kind::Recurrent;
+            bool ok;
+            std::string want;
+            if (sv.kind == StateVar::Kind::Conv) {
+                ok = ps.size() == 3 && dim_is(ps[1], C) && dim_is(ps[2], hp.conv_k);
+                want = "[?, " + std::to_string(C) + ", " + std::to_string(hp.conv_k) + "]";
+            } else if (sv.kind == StateVar::Kind::Recurrent) {
+                ok = ps.size() == 4 && dim_is(ps[1], NV) && dim_is(ps[2], DK) && dim_is(ps[3], DV);
+                want = "[?, " + std::to_string(NV) + ", " + std::to_string(DK) + ", " + std::to_string(DV) + "]";
+            } else {
+                ok = ps.size() == 4 && dim_is(ps[1], NKV) && ps[2].is_dynamic() && dim_is(ps[3], HD);
+                want = "[?, " + std::to_string(NKV) + ", ?, " + std::to_string(HD) + "]";
+            }
+            ok = ok && (ps[0].is_dynamic() || ps[0].get_length() == 1);
+            if (rec && var_type.at(sv.id) != ov::element::f32)
+                fail("state variable " + sv.id + " is " + var_type.at(sv.id).get_type_name() + ", expected f32");
+            if (!ok)
+                fail("state variable " + sv.id + " has shape " + ps.to_string() + ", expected " + want);
+        }
+    }
 
     size_t n_int4 = 0;
     for (const auto& [m, l] : lin)

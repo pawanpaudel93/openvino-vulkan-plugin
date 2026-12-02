@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <stdexcept>
 #include <string>
 
 #include "openvino/op/add.hpp"
@@ -162,6 +163,24 @@ int main(int argc, char** argv) {
                                 for (auto in : targets)
                                     in.replace_source_output(b);
                             }});
+    }
+    if (hybrid) {
+        // a declared state shape the engine does not allocate (the graph still validates: the dimension is dynamic);
+        // get_state/set_state copy the declared shape, so lowering must refuse it
+        auto redeclare = [](const std::shared_ptr<ov::Model>& m, const std::string& prefix, size_t axis) {
+            for (const auto& v : m->get_variables())
+                if (v->get_info().variable_id.rfind(prefix, 0) == 0) {
+                    ov::PartialShape ps = v->get_info().data_shape;
+                    ps[axis] = ov::Dimension::dynamic();
+                    v->update_data_shape(ps);
+                    return;
+                }
+            throw std::runtime_error("no state variable " + prefix);
+        };
+        variants.push_back({"conv state channels not declared",
+                            [redeclare](const auto& m) { redeclare(m, "cache_params.past.conv.0", 1); }});
+        variants.push_back({"key cache heads not declared",
+                            [redeclare](const auto& m) { redeclare(m, "cache_params.past.key.0", 1); }});
     }
     for (const auto& [name, edit] : variants) {
         std::string verdict;
