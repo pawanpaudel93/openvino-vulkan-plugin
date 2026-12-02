@@ -25,6 +25,7 @@
 #include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/util/read_value_base.hpp"
+#include "transformations/rt_info/decompression.hpp"  // ov::is_decompression
 
 namespace ovvk {
 namespace {
@@ -165,13 +166,32 @@ bool logits_last_only(const ov::Model& model) {
 // compress_to_fp16, and the weight-decompression chains NNCF also puts on small f32 constants that feed a MatMul
 // (rotary inv_freq). Constant-only chains of a few elementwise and layout ops are evaluated here instead.
 //
-// widen_f32: evaluate every real-typed value in f32 instead (a Convert to f16 becomes a Convert to f32, f16 constants are
-// widened first). That is what the CPU plugin computes for a weight-decompression chain (i8 -> f16 times an f16 scale
-// is multiplied in f32, not rounded to f16). Measured on Qwen3.5-0.8B int8: with f16 rounding the rotary inv_freq
-// puts cos at position 4095 off CPU's by up to 0.54, and the conv weights put the first DeltaNet layers' states 2e-4
-// (relative) off CPU's; in f32 they agree to 3e-8 and 3.5e-6.
+// widen_f32: evaluate the chain as the CPU plugin does, which (measured, below) is in f32: every real-typed value is
+// computed in f32 (a Convert to f16 becomes a Convert to f32, f16 constants are widened first). The one exception
+// measured is a Convert marked as decompression that feeds a (Group)Convolution's weights (CPU's KeepConstAndDecompression
+// keeps it): what is above it is computed in the graph's types (f16 for NNCF's i8 -> f16 times an f16 scale) and only
+// then widened. Measured against CPU on the Qwen3.5-0.8B exports:
+//   - rotary inv_freq (marked or not, feeding the rotary MatMul): f16 rounding puts cos at position 4095 off CPU's by up
+//     to 0.54, the f32 product agrees to 3e-8;
+//   - conv weight, unmarked (int8 export): f16 rounding puts the first DeltaNet layers' states 2e-4 (relative) off CPU's,
+//     f32 3.5e-6; marked (the 2-step exports): f32 is 2e-4 off, the f16 product agrees to 1.8e-6.
+bool kept_decompression(const Node* n) {
+    if (!is(n, "Convert") || !ov::is_decompression(std::const_pointer_cast<Node>(n->shared_from_this())))
+        return false;
+    for (const auto& in : n->output(0).get_target_inputs())
+        if (in.get_index() == 1 && (is(in.get_node(), "Convolution") || is(in.get_node(), "GroupConvolution")))
+            return true;
+    return false;
+}
+
 std::shared_ptr<const Constant> const_eval(const ov::Output<Node>& out, int depth = 0, bool widen_f32 = false) {
     Node* n = out.get_node();
+    if (widen_f32 && kept_decompression(n)) {
+        auto c = const_eval(out, depth, false);
+        if (!c || !c->get_element_type().is_real() || c->get_element_type() == ov::element::f32)
+            return c;
+        return std::make_shared<Constant>(ov::element::f32, c->get_shape(), c->cast_vector<float>());
+    }
     if (widen_f32) {
         if (auto c = ov::as_type<const Constant>(n)) {
             if (!c->get_element_type().is_real() || c->get_element_type() == ov::element::f32)
@@ -209,7 +229,7 @@ std::shared_ptr<const Constant> const_eval(const ov::Output<Node>& out, int dept
     return std::make_shared<Constant>(outs.at(out.get_index()));
 }
 
-// A constant expression's values as the CPU plugin computes them: in f32 (const_eval's widen_f32) when the chain is one
+// A constant expression's values as the CPU plugin computes them (const_eval's widen_f32) when the chain is one
 // const_eval evaluates itself, else OpenVINO's own folding.
 std::vector<float> folded(const ov::Output<Node>& out, const std::string& what) {
     auto c = const_eval(out, 0, true);

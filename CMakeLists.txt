@@ -87,7 +87,8 @@ target_compile_definitions(openvino_vulkan_plugin PRIVATE IMPLEMENT_OPENVINO_RUN
 target_include_directories(openvino_vulkan_plugin PRIVATE
     ${OV_DEV_API_DIR}/src/inference/dev_api ${OV_DEV_API_DIR}/src/core/dev_api
     ${OV_DEV_API_DIR}/src/common/util/include ${OV_DEV_API_DIR}/src/common/itt/include
-    ${OV_DEV_API_DIR}/src/common/conditional_compilation/include)
+    ${OV_DEV_API_DIR}/src/common/conditional_compilation/include
+    ${OV_DEV_API_DIR}/src/common/transformations/include)  # ov::is_decompression (exported by libopenvino)
 target_link_libraries(openvino_vulkan_plugin PRIVATE openvino::runtime vkrt)
 # No RUNPATH: libopenvino is already loaded by the process that loads the plugin and libvulkan.so.1 comes from the
 # system's Vulkan loader, so build-machine paths must not end up in the shipped .so.
