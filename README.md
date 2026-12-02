@@ -252,6 +252,11 @@ barriers are costly on a CPU.
   attention layers, plus f32 recurrent states per DeltaNet layer: `4 * (conv_channels * conv_k + nv * 128 * 128)`
   bytes (19.7 MiB for Qwen3.5-0.8B), one buffer per DeltaNet layer. Both are checked
   at `compile_model` before any weight is uploaded.
+- **Host memory at `compile_model`.** Nothing model-sized is copied on the host: weights and scales are streamed to
+  the device from the IR's memory-mapped constants through one 32 MiB staging buffer (scales widened from f16 to f32
+  on the way, split weights such as Qwen3.5's query/gate rows copied run by run), so the anonymous memory
+  `compile_model` adds does not grow with the model (measured: +23 MiB for Qwen3-0.6B, +12 MiB for Qwen3.5-27B up to
+  the size checks).
 - **Inputs.** `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx`
   must be all zeros. Starting `position_ids` below the cached length rewinds the cache; starting above it is an error.
   Hybrid (Qwen3.5) graphs don't read `position_ids` (their RoPE positions are the cached length), so neither does the

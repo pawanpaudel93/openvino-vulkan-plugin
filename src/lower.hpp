@@ -9,6 +9,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,16 +29,31 @@ struct HParams {
     double l2_eps = 0;               // epsilon of the q/k L2 normalisation (added to the sum of squares)
 };
 
-// A quantized [rows, cols] weight used as stored (pointer into the model's constant):
+// A quantized [rows, cols] weight used as stored:
 //   group == 0: int8, one scale per row;  group > 0: int4 packed two per byte, one scale per `group` columns.
+// Nothing is copied on the host: `w` and `scale` point into the model's constants (memory-mapped from the IR's .bin),
+// and the engine streams them to the device (scales widened to f32 on the way). A weight made of some rows of a
+// larger one (q_proj's query and gate halves) lists them as runs of consecutive source rows.
 struct Linear {
     std::string module;
-    const int8_t* w = nullptr;
-    std::shared_ptr<const std::vector<int8_t>> owned;  // set when `w` points into a re-packed copy (not the model)
-    std::vector<float> scale;  // f16 in the IR, widened exactly to f32; int4: [rows][cols / group]
+    const int8_t* w = nullptr;     // source rows of row_bytes() each
+    const void* scale = nullptr;   // source rows of row_scales() values each, of type scale_type
+    ov::element::Type_t scale_type = ov::element::Type_t::f16;  // f16, bf16 or f32
     uint32_t rows = 0, cols = 0;
     uint32_t group = 0;
-    uint64_t bytes() const { return group ? uint64_t(rows) * cols / 2 : uint64_t(rows) * cols; }
+    struct Run {
+        uint32_t src = 0, n = 0;  // source rows src .. src + n - 1
+    };
+    std::vector<Run> runs;  // this weight's rows in order; empty: source rows 0 .. rows - 1
+    uint64_t row_bytes() const { return group ? cols / 2 : cols; }
+    uint32_t row_scales() const { return group ? cols / group : 1; }
+    uint64_t bytes() const { return uint64_t(rows) * row_bytes(); }
+    uint64_t n_scales() const { return uint64_t(rows) * row_scales(); }
+    // Calls fn(src_row, row, n) for each run of source rows behind this weight's rows [begin, begin + count):
+    // source rows src_row .. src_row + n - 1 are this weight's rows row .. row + n - 1.
+    void for_rows(uint32_t begin, uint32_t count, const std::function<void(uint32_t, uint32_t, uint32_t)>& fn) const;
+    // Source scale values [first, first + count) (index = source row * row_scales() + group), widened exactly to f32.
+    void read_scales(uint64_t first, uint64_t count, float* dst) const;
 };
 
 // What a layer mixes tokens with (its MLP is SwiGLU in every case).

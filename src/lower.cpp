@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "f16.hpp"
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/core/validation_util.hpp"  // dev API: ov::util::get_constant_from_source
@@ -253,23 +254,22 @@ int reaches(Node* start, const Node* target, int depth, const std::unordered_set
     return -1;
 }
 
-// A copy of the given rows of a quantized weight (and their scales).
-Linear take_rows(const Linear& l, const std::vector<uint32_t>& rows, const std::string& module) {
-    const size_t row_bytes = l.group ? l.cols / 2 : l.cols;
-    const size_t row_scales = l.group ? l.cols / l.group : 1;
-    auto data = std::make_shared<std::vector<int8_t>>(rows.size() * row_bytes);
-    Linear r;
+// The given rows of a quantized weight, as runs of consecutive source rows (nothing is copied).
+Linear select_rows(const Linear& l, const std::vector<uint32_t>& rows, const std::string& module) {
+    if (!l.runs.empty())
+        fail(module + ": a row selection of a row selection");
+    Linear r = l;
     r.module = module;
     r.rows = uint32_t(rows.size());
-    r.cols = l.cols;
-    r.group = l.group;
-    r.scale.resize(rows.size() * row_scales);
-    for (size_t i = 0; i < rows.size(); ++i) {
-        std::memcpy(data->data() + i * row_bytes, l.w + size_t(rows[i]) * row_bytes, row_bytes);
-        std::memcpy(r.scale.data() + i * row_scales, l.scale.data() + size_t(rows[i]) * row_scales, row_scales * 4);
+    r.runs.clear();
+    for (uint32_t row : rows) {
+        if (row >= l.rows)
+            fail(module + ": row " + std::to_string(row) + " outside the " + std::to_string(l.rows) + " source rows");
+        if (!r.runs.empty() && r.runs.back().src + r.runs.back().n == row)
+            ++r.runs.back().n;
+        else
+            r.runs.push_back({row, 1});
     }
-    r.w = data->data();
-    r.owned = std::move(data);
     return r;
 }
 
@@ -342,6 +342,12 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
     // ---- 2. norm weights: unnamed f32/f16 constants multiplied into the stream, placed by tracing
     std::map<std::string, std::vector<float>> norms;  // "<n>.attn" / ".ffn" / ".q" / ".k" / ".gnorm" / "final"
     for (const auto& op : ops) {
+        // only vector-shaped values (checked before const_value widens an f16 constant to an f32 copy)
+        if (op->get_output_size() != 1 || !(is(op.get(), "Constant") || is(op.get(), "Convert")))
+            continue;
+        const auto& ops0 = op->get_output_partial_shape(0);
+        if (ops0.is_dynamic() || ov::shape_size(ops0.to_shape()) != (ops0.size() ? ops0.to_shape().back() : 1))
+            continue;
         const auto cv = const_value(op.get());  // a Constant, or Convert(Constant f16) in fp16-compressed IRs
         const Constant* c = cv.get();
         if (!c || (c->get_element_type() != ov::element::f32 && c->get_element_type() != ov::element::f16))
@@ -970,8 +976,8 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
                     qrows.push_back(uint32_t(h * 2 * HD + r));
                     grows.push_back(uint32_t(h * 2 * HD + HD + r));
                 }
-            ly.q = take_rows(qf, qrows, sa + "q_proj (query rows)");
-            ly.q_gate = take_rows(qf, grows, sa + "q_proj (gate rows)");
+            ly.q = select_rows(qf, qrows, sa + "q_proj (query rows)");
+            ly.q_gate = select_rows(qf, grows, sa + "q_proj (gate rows)");
         }
     }
 
@@ -1231,6 +1237,48 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
 
 }  // namespace
 
+void Linear::for_rows(uint32_t begin, uint32_t count,
+                      const std::function<void(uint32_t, uint32_t, uint32_t)>& fn) const {
+    if (uint64_t(begin) + count > rows)
+        OPENVINO_THROW("VULKAN: rows ", begin, "+", count, " of ", module, " (", rows, " rows)");
+    if (runs.empty()) {
+        if (count)
+            fn(begin, begin, count);
+        return;
+    }
+    uint32_t row = 0;  // this weight's first row of the run
+    for (const Run& r : runs) {
+        const uint32_t lo = std::max(row, begin), hi = std::min(row + r.n, begin + count);
+        if (lo < hi)
+            fn(r.src + (lo - row), lo, hi - lo);
+        row += r.n;
+    }
+}
+
+void Linear::read_scales(uint64_t first, uint64_t count, float* dst) const {
+    switch (scale_type) {
+    case ov::element::Type_t::f16: {
+        const auto* p = static_cast<const uint16_t*>(scale) + first;
+        for (uint64_t i = 0; i < count; ++i)
+            dst[i] = f16::to_f32(p[i]);
+        break;
+    }
+    case ov::element::Type_t::bf16: {
+        const auto* p = static_cast<const uint16_t*>(scale) + first;
+        for (uint64_t i = 0; i < count; ++i) {
+            const uint32_t bits = uint32_t(p[i]) << 16;
+            std::memcpy(dst + i, &bits, 4);
+        }
+        break;
+    }
+    case ov::element::Type_t::f32:
+        std::memcpy(dst, static_cast<const float*>(scale) + first, count * 4);
+        break;
+    default:
+        OPENVINO_THROW("VULKAN: ", module, ": unsupported scale type");
+    }
+}
+
 Lowered lower(const ov::Model& model) {
     Lowered L;
     const auto ops = model.get_ordered_ops();
@@ -1288,7 +1336,12 @@ Lowered lower(const ov::Model& model) {
         // a zero dimension passes the "multiple of 16/32" checks above but would divide by zero later
         if (l.rows == 0 || l.cols == 0 || (et != ov::element::i8 && l.group == 0))
             fail(module + ": weight " + ws.to_string() + " has an empty dimension");
-        l.scale = floats(s->second);  // f16 -> f32 is exact; int4: [out][groups]
+        // read on upload (f16/bf16 -> f32 is exact); int4: [out][groups]
+        const auto st = s->second->get_element_type();
+        if (st != ov::element::f16 && st != ov::element::bf16 && st != ov::element::f32)
+            fail(module + ": scale is " + st.get_type_name() + ", expected f16, bf16 or f32");
+        l.scale = s->second->get_data_ptr();
+        l.scale_type = st;
         lin[module] = std::move(l);
         module_of[c] = module;
     }
@@ -1313,6 +1366,12 @@ Lowered lower(const ov::Model& model) {
     std::map<std::string, std::vector<float>> norms;  // "<layer>.attn" / ".ffn" / ".q" / ".k" / "final"
     int64_t head_dim = 0;
     for (const auto& op : ops) {
+        // only vector-shaped values (checked before const_value widens an f16 constant to an f32 copy)
+        if (op->get_output_size() != 1 || !(is(op.get(), "Constant") || is(op.get(), "Convert")))
+            continue;
+        const auto& ops0 = op->get_output_partial_shape(0);
+        if (ops0.is_dynamic() || ov::shape_size(ops0.to_shape()) != (ops0.size() ? ops0.to_shape().back() : 1))
+            continue;
         const auto cv = const_value(op.get());  // a Constant, or Convert(Constant f16) in fp16-compressed IRs
         const Constant* c = cv.get();
         if (!c || (c->get_element_type() != ov::element::f32 && c->get_element_type() != ov::element::f16))

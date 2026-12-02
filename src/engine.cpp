@@ -19,10 +19,14 @@ VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) {
     return (v + a - 1) / a * a;
 }
 
-uint32_t append(std::vector<float>& dst, const std::vector<float>& src) {
-    const uint32_t off = uint32_t(dst.size());
-    dst.insert(dst.end(), src.begin(), src.end());
-    return off;
+// Streams `size` host bytes to `dst` at `off` through the staging buffer (no host copy).
+void stream(vkrt::Device& d, const vkrt::Buffer& dst, VkDeviceSize off, const void* src, VkDeviceSize size) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    for (VkDeviceSize done = 0; done < size;) {
+        const VkDeviceSize n = std::min(size - done, d.staging_size());
+        std::memcpy(d.stage(dst, off + done, n), p + done, n);
+        done += n;
+    }
 }
 
 std::string mib(VkDeviceSize b) {
@@ -74,8 +78,11 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
 
     // ---- int8 weights: each tensor (or row part of a large one) is an item packed into <= 128 MiB slab buffers,
     // bound by range; scales and norm weights go into two f32 buffers addressed by offsets in the Params.
+    // Only the layout is planned here: the data is streamed from the model's constants after the size checks, so
+    // host memory does not grow with the model (it runs in a browser tab's guest with a few GiB of RAM).
     struct Item {
-        const int8_t* p;
+        const Linear* l;
+        uint32_t row0, rows;  // the item holds rows row0 .. row0 + rows - 1 of *l
         VkDeviceSize bytes;
         size_t slab = 0;
         VkDeviceSize off = 0;
@@ -90,13 +97,34 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         uint32_t row_begin, rows;
     };
     std::vector<Item> items;
-    std::vector<float> scales, norms;
+    // the f32 scales buffer: each weight's scales at an offset (in floats), widened from the IR's f16 on upload
+    std::vector<std::pair<const Linear*, uint64_t>> scale_at;
+    uint64_t n_scales = 0;
+    auto add_scales = [&](const Linear& l) -> uint32_t {
+        const uint64_t off = n_scales;
+        n_scales += l.n_scales();
+        if (n_scales > UINT32_MAX)
+            throw std::runtime_error("VULKAN: the weight scales exceed 2^32 values");
+        scale_at.push_back({&l, off});
+        return uint32_t(off);
+    };
+    // the f32 norms buffer (norm weights and the DeltaNet constants): small, copied from the lowered model
+    std::vector<std::pair<const std::vector<float>*, uint64_t>> norm_at;
+    uint64_t n_norms = 0;
+    auto append = [&](const std::vector<float>& v) -> uint32_t {
+        const uint64_t off = n_norms;
+        n_norms += v.size();
+        if (n_norms > UINT32_MAX)
+            throw std::runtime_error("VULKAN: the norm weights exceed 2^32 values");
+        norm_at.push_back({&v, off});
+        return uint32_t(off);
+    };
     auto add_lin = [&](const Linear& l) -> Lin {
         const VkDeviceSize bytes = l.bytes();  // int4 stays packed two per byte
         if (bytes > max_bind)
             throw std::runtime_error("VULKAN: " + l.module + " (" + mib(bytes) + ") exceeds one storage binding");
-        items.push_back({l.w, bytes});
-        return {items.size() - 1, append(scales, l.scale), l.rows, l.cols, l.group};
+        items.push_back({&l, 0, l.rows, bytes});
+        return {items.size() - 1, add_scales(l), l.rows, l.cols, l.group};
     };
     // a table too large for one binding (embedding / lm_head: 148 MiB for Qwen3-0.6B) is split into row parts
     auto add_parts = [&](const Linear& l, uint32_t& scale_off) {
@@ -109,10 +137,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         const uint32_t per = (l.rows + n_parts - 1) / n_parts;
         for (uint32_t b = 0; b < l.rows; b += per) {
             const uint32_t n = std::min(per, l.rows - b);
-            items.push_back({l.w + size_t(b) * l.cols, VkDeviceSize(n) * l.cols});
+            items.push_back({&l, b, n, VkDeviceSize(n) * l.cols});
             parts.push_back({items.size() - 1, b, n});
         }
-        scale_off = append(scales, l.scale);
+        scale_off = add_scales(l);
         return parts;
     };
     uint32_t embed_soff = 0, lm_soff = 0;
@@ -142,16 +170,16 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                 r.qg = add_lin(l.q_gate);
         }
         r.gate = add_lin(l.gate), r.up = add_lin(l.up), r.down = add_lin(l.down);
-        r.attn_norm = append(norms, l.attn_norm), r.ffn_norm = append(norms, l.ffn_norm);
+        r.attn_norm = append(l.attn_norm), r.ffn_norm = append(l.ffn_norm);
         if (l.mixer == Mixer::DeltaNet) {
-            r.conv_w = append(norms, l.conv_w), r.a_neg = append(norms, l.a_neg);
-            r.dt_bias = append(norms, l.dt_bias), r.gnorm = append(norms, l.gnorm);
+            r.conv_w = append(l.conv_w), r.a_neg = append(l.a_neg);
+            r.dt_bias = append(l.dt_bias), r.gnorm = append(l.gnorm);
         } else {
-            r.q_norm = append(norms, l.q_norm), r.k_norm = append(norms, l.k_norm);
+            r.q_norm = append(l.q_norm), r.k_norm = append(l.k_norm);
         }
         lrefs.push_back(r);
     }
-    const uint32_t final_norm_off = append(norms, M.final_norm);
+    const uint32_t final_norm_off = append(M.final_norm);
 
     std::vector<VkDeviceSize> slab_size;
     for (Item& it : items) {
@@ -193,8 +221,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     if (kv_bytes > wide_bind)
         throw std::runtime_error("VULKAN: KV cache of one layer (" + mib(kv_bytes) +
                                  ") exceeds one storage binding (" + mib(wide_bind) + "); lower VULKAN_N_CTX");
-    if (VkDeviceSize(scales.size()) * 4 > wide_bind || VkDeviceSize(norms.size()) * 4 > wide_bind)
-        throw std::runtime_error("VULKAN: the weight scales (" + mib(VkDeviceSize(scales.size()) * 4) +
+    if (VkDeviceSize(n_scales) * 4 > wide_bind || VkDeviceSize(n_norms) * 4 > wide_bind)
+        throw std::runtime_error("VULKAN: the weight scales (" + mib(VkDeviceSize(n_scales) * 4) +
                                  ") or norm weights exceed one storage binding (" + mib(wide_bind) + ")");
     const vkrt::AttnPlan ap = vkrt::attn_plan(HD, NH, NKV, n_ctx);
     // Batched prefill (pf_attn.comp needs head_dim % 8 == 0): activations for a chunk of T tokens, each buffer
@@ -206,7 +234,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const VkDeviceSize pf_hybrid = M.hybrid ? VkDeviceSize(NH) * HD + CH + 2 * NV + 2 * NV * DV : 0;  // per token
     const VkDeviceSize pf_bytes =
         T ? VkDeviceSize(T) * 4 * (2 * H + 2 * NH * HD + 2 * NKV * HD + F + pf_hybrid) + VkDeviceSize(H) * 4 : 0;
-    VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(n_attn) + VkDeviceSize(scales.size() + norms.size()) * 4 +
+    VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(n_attn) + VkDeviceSize(n_scales + n_norms) * 4 +
                         VkDeviceSize(n_ctx) * half_rot * 8 + ap.part_floats * 4 + pf_bytes + rec_bytes;
     for (VkDeviceSize b : slab_size)
         need += b;
@@ -222,26 +250,55 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         slabs.push_back(make("weights" + std::to_string(i), slab_size[i]));
         weight_bytes += slab_size[i];
     }
-    for (const Item& it : items)
-        d.upload(*slabs[it.slab], it.off, it.p, it.bytes);
+    // weights: each item's rows streamed from the model's constant (a split weight run by run)
+    for (const Item& it : items) {
+        const Linear& l = *it.l;
+        const uint64_t rb = l.row_bytes();
+        l.for_rows(it.row0, it.rows, [&](uint32_t src, uint32_t row, uint32_t n) {
+            stream(d, *slabs[it.slab], it.off + VkDeviceSize(row - it.row0) * rb, l.w + uint64_t(src) * rb,
+                   VkDeviceSize(n) * rb);
+        });
+    }
     auto W = [&](size_t item) { return Range{slabs[items[item].slab], items[item].off, items[item].bytes}; };
 
-    const Buffer* b_scales = make("scales", scales.size() * 4);
-    d.upload(*b_scales, 0, scales.data(), scales.size() * 4);
-    const Buffer* b_norms = make("norms", norms.size() * 4);
-    d.upload(*b_norms, 0, norms.data(), norms.size() * 4);
+    // scales: widened to f32 straight into the staging buffer, at most a staging buffer at a time
+    const Buffer* b_scales = make("scales", VkDeviceSize(n_scales) * 4);
+    const uint64_t stage_floats = d.staging_size() / 4;
+    for (const auto& [lp, off] : scale_at) {
+        const Linear& l = *lp;
+        const uint64_t rs = l.row_scales();
+        l.for_rows(0, l.rows, [&](uint32_t src, uint32_t row, uint32_t n) {
+            const uint64_t count = uint64_t(n) * rs;
+            for (uint64_t done = 0; done < count;) {
+                const uint64_t k = std::min(count - done, stage_floats);
+                auto* f = reinterpret_cast<float*>(d.stage(*b_scales, (off + uint64_t(row) * rs + done) * 4, k * 4));
+                l.read_scales(uint64_t(src) * rs + done, k, f);
+                done += k;
+            }
+        });
+    }
+    const Buffer* b_norms = make("norms", VkDeviceSize(n_norms) * 4);
+    for (const auto& [v, off] : norm_at)
+        if (!v->empty())
+            stream(d, *b_norms, VkDeviceSize(off) * 4, v->data(), VkDeviceSize(v->size()) * 4);
 
     // RoPE table [n_ctx][rot_dim/2] (cos, sin): the angle is the f32 product the graph computes
-    // (position * inv_freq), its cos/sin evaluated in double, so large positions stay exact.
-    std::vector<float> rope(size_t(n_ctx) * half_rot * 2);
-    for (uint32_t p = 0; p < n_ctx; ++p)
-        for (uint32_t i = 0; i < half_rot; ++i) {
-            const float a = float(p) * M.inv_freq[i];
-            rope[(size_t(p) * half_rot + i) * 2] = float(std::cos(double(a)));
-            rope[(size_t(p) * half_rot + i) * 2 + 1] = float(std::sin(double(a)));
-        }
-    const Buffer* b_rope = make("rope", rope.size() * 4);
-    d.upload(*b_rope, 0, rope.data(), rope.size() * 4);
+    // (position * inv_freq), its cos/sin evaluated in double, so large positions stay exact. Computed into the
+    // staging buffer a block of positions at a time.
+    const VkDeviceSize rope_row = VkDeviceSize(half_rot) * 8;
+    const Buffer* b_rope = make("rope", VkDeviceSize(n_ctx) * rope_row);
+    const uint32_t rope_rows = uint32_t(std::max<VkDeviceSize>(1, d.staging_size() / rope_row));
+    for (uint32_t p0 = 0; p0 < n_ctx && half_rot; p0 += rope_rows) {
+        const uint32_t n = std::min(rope_rows, n_ctx - p0);
+        auto* f = reinterpret_cast<float*>(d.stage(*b_rope, VkDeviceSize(p0) * rope_row, VkDeviceSize(n) * rope_row));
+        for (uint32_t p = p0; p < p0 + n; ++p)
+            for (uint32_t i = 0; i < half_rot; ++i) {
+                const float a = float(p) * M.inv_freq[i];
+                f[(size_t(p - p0) * half_rot + i) * 2] = float(std::cos(double(a)));
+                f[(size_t(p - p0) * half_rot + i) * 2 + 1] = float(std::sin(double(a)));
+            }
+    }
+    d.flush_staged();
 
     // activations (device-local, written by kernels, never read by the host)
     const Buffer* x = make("x", H * 4);

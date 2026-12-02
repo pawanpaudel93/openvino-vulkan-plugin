@@ -111,8 +111,14 @@ public:
     enum class Mem { DeviceLocal, HostUpload, HostReadback };
     Buffer create_buffer(const std::string& name, VkDeviceSize size, Mem mem, VkBufferUsageFlags usage);
     void destroy_buffer(Buffer& b);
-    // Copies host data into a device-local buffer through a staging buffer.
+    // Copies host data into a device-local buffer through the staging buffer.
     void upload(const Buffer& dst, VkDeviceSize off, const void* data, VkDeviceSize size);
+    // Batched upload without a host copy of the data: returns `size` (<= staging_size()) bytes of the staging buffer
+    // (16-byte aligned) for the caller to fill; they are copied to `dst` at `off` by flush_staged(), which also runs
+    // when the staging buffer is full and before every other transfer (upload, fill_zero, download).
+    uint8_t* stage(const Buffer& dst, VkDeviceSize off, VkDeviceSize size);
+    void flush_staged();
+    VkDeviceSize staging_size() const { return m_staging.size; }
     void fill_zero(const Buffer& dst);
     // Reads a buffer back through the staging buffer (tests and debugging).
     void download(const Buffer& src, VkDeviceSize off, void* data, VkDeviceSize size);
@@ -155,6 +161,12 @@ private:
     VkCommandPool m_pool = VK_NULL_HANDLE;
     VkFence m_fence = VK_NULL_HANDLE;
     Buffer m_staging;
+    struct Staged {
+        VkBuffer dst;
+        VkBufferCopy copy;
+    };
+    std::vector<Staged> m_staged;  // copies waiting in the staging buffer (stage())
+    VkDeviceSize m_staged_bytes = 0;
     VkDeviceSize m_allocated = 0;
     std::vector<std::unique_ptr<Kernel>> m_kernels;
 };

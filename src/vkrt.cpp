@@ -240,6 +240,7 @@ void Device::destroy_kernel(Kernel& k) {
 
 // Safe on a partly initialized device (each handle is checked or VK_NULL_HANDLE).
 void Device::release() {
+    m_staged.clear();
     if (m_dev) {
         vkDeviceWaitIdle(m_dev);
         destroy_buffer(m_staging);
@@ -389,23 +390,54 @@ void Device::one_shot(const std::function<void(VkCommandBuffer)>& rec) {
 }
 
 void Device::upload(const Buffer& dst, VkDeviceSize off, const void* data, VkDeviceSize size) {
+    flush_staged();
     const auto* src = static_cast<const uint8_t*>(data);
     for (VkDeviceSize done = 0; done < size;) {
         const VkDeviceSize n = std::min(size - done, m_staging.size);
-        std::memcpy(m_staging.map, src + done, n);
-        one_shot([&](VkCommandBuffer cb) {
-            VkBufferCopy c{0, off + done, n};
-            vkCmdCopyBuffer(cb, m_staging.buf, dst.buf, 1, &c);
-        });
+        std::memcpy(stage(dst, off + done, n), src + done, n);
         done += n;
     }
+    flush_staged();
+}
+
+uint8_t* Device::stage(const Buffer& dst, VkDeviceSize off, VkDeviceSize size) {
+    if (size == 0 || size > m_staging.size)
+        throw std::runtime_error("VULKAN: staged copy of " + std::to_string(size) + " bytes (staging buffer " +
+                                 std::to_string(m_staging.size) + ")");
+    VkDeviceSize at = (m_staged_bytes + 15) / 16 * 16;
+    if (at + size > m_staging.size) {
+        flush_staged();
+        at = 0;
+    }
+    Staged* last = m_staged.empty() ? nullptr : &m_staged.back();
+    if (last && last->dst == dst.buf && last->copy.srcOffset + last->copy.size == at &&
+        last->copy.dstOffset + last->copy.size == off)
+        last->copy.size += size;  // continues the previous copy
+    else
+        m_staged.push_back({dst.buf, VkBufferCopy{at, off, size}});
+    m_staged_bytes = at + size;
+    return static_cast<uint8_t*>(m_staging.map) + at;
+}
+
+void Device::flush_staged() {
+    if (m_staged.empty())
+        return;
+    std::vector<Staged> todo;
+    todo.swap(m_staged);  // cleared even when the submit throws
+    m_staged_bytes = 0;
+    one_shot([&](VkCommandBuffer cb) {
+        for (const Staged& s : todo)
+            vkCmdCopyBuffer(cb, m_staging.buf, s.dst, 1, &s.copy);
+    });
 }
 
 void Device::fill_zero(const Buffer& dst) {
+    flush_staged();
     one_shot([&](VkCommandBuffer cb) { vkCmdFillBuffer(cb, dst.buf, 0, VK_WHOLE_SIZE, 0); });
 }
 
 void Device::download(const Buffer& src, VkDeviceSize off, void* data, VkDeviceSize size) {
+    flush_staged();
     auto* out = static_cast<uint8_t*>(data);
     for (VkDeviceSize done = 0; done < size;) {
         const VkDeviceSize n = std::min(size - done, m_staging.size);
