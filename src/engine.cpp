@@ -55,8 +55,6 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
 }
 
 void Engine::build(const Lowered& M, uint32_t n_ctx) {
-    if (M.hybrid)
-        throw std::runtime_error("VULKAN: hybrid (Gated DeltaNet) models are lowered but not executed yet");
     using vkrt::Buffer;
     using vkrt::Device;
     using vkrt::Dispatch;
@@ -124,14 +122,34 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     if (!M.tied)
         lm_parts = add_parts(M.lm_head, lm_soff);
     struct LayerRefs {
-        Lin q, k, v, o, gate, up, down;
-        uint32_t attn_norm, ffn_norm, q_norm, k_norm;
+        Mixer mixer = Mixer::Attention;
+        Lin q{}, k{}, v{}, o{}, qg{}, gate{}, up{}, down{};  // qg: GatedAttention's output gate
+        Lin qkv{}, z{}, a{}, b{}, out{};                     // DeltaNet
+        uint32_t attn_norm = 0, ffn_norm = 0, q_norm = 0, k_norm = 0;
+        uint32_t conv_w = 0, a_neg = 0, dt_bias = 0, gnorm = 0;  // DeltaNet constants (in the norms buffer)
+        VkDeviceSize conv_state = 0, rec_state = 0;               // DeltaNet: offsets in the recurrent-state buffer
     };
     std::vector<LayerRefs> lrefs;
-    for (const Layer& l : M.layers)
-        lrefs.push_back({add_lin(l.q), add_lin(l.k), add_lin(l.v), add_lin(l.o), add_lin(l.gate), add_lin(l.up),
-                         add_lin(l.down), append(norms, l.attn_norm), append(norms, l.ffn_norm),
-                         append(norms, l.q_norm), append(norms, l.k_norm)});
+    for (const Layer& l : M.layers) {
+        LayerRefs r;
+        r.mixer = l.mixer;
+        if (l.mixer == Mixer::DeltaNet) {
+            r.qkv = add_lin(l.qkv), r.z = add_lin(l.z), r.a = add_lin(l.a), r.b = add_lin(l.b), r.out = add_lin(l.out);
+        } else {
+            r.q = add_lin(l.q), r.k = add_lin(l.k), r.v = add_lin(l.v), r.o = add_lin(l.o);
+            if (l.mixer == Mixer::GatedAttention)
+                r.qg = add_lin(l.q_gate);
+        }
+        r.gate = add_lin(l.gate), r.up = add_lin(l.up), r.down = add_lin(l.down);
+        r.attn_norm = append(norms, l.attn_norm), r.ffn_norm = append(norms, l.ffn_norm);
+        if (l.mixer == Mixer::DeltaNet) {
+            r.conv_w = append(norms, l.conv_w), r.a_neg = append(norms, l.a_neg);
+            r.dt_bias = append(norms, l.dt_bias), r.gnorm = append(norms, l.gnorm);
+        } else {
+            r.q_norm = append(norms, l.q_norm), r.k_norm = append(norms, l.k_norm);
+        }
+        lrefs.push_back(r);
+    }
     const uint32_t final_norm_off = append(norms, M.final_norm);
 
     std::vector<VkDeviceSize> slab_size;
@@ -148,8 +166,27 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     // ---- sizes, checked before anything large is allocated or uploaded
     const uint32_t H = uint32_t(hp.hidden), HD = uint32_t(hp.head_dim), NH = uint32_t(hp.n_head),
                    NKV = uint32_t(hp.n_kv), F = uint32_t(hp.ffn);
-    const uint32_t half = uint32_t(hp.head_dim / 2);
+    const uint32_t half_rot = uint32_t(hp.rot_dim / 2);  // RoPE table columns
     const VkDeviceSize kv_bytes = VkDeviceSize(n_ctx) * NKV * HD * 2;  // per layer, K or V, f16 [n_ctx][n_kv][hd]
+    // hybrid: KV caches only for the attention layers; per DeltaNet layer a conv state [C][K] and a recurrent state
+    // [NV][DK][DV] (f32), all in one buffer
+    const uint32_t NK = uint32_t(hp.lin_nk), NV = uint32_t(hp.lin_nv), DK = uint32_t(hp.lin_dk),
+                   DV = uint32_t(hp.lin_dv), CK = uint32_t(hp.conv_k);
+    const uint32_t CH = 2 * NK * DK + NV * DV;  // conv channels (= in_proj_qkv rows)
+    uint32_t n_attn = 0;
+    VkDeviceSize rec_bytes = 0;
+    for (LayerRefs& r : lrefs) {
+        if (r.mixer != Mixer::DeltaNet) {
+            ++n_attn;
+            continue;
+        }
+        r.conv_state = rec_bytes;
+        rec_bytes = align_up(rec_bytes + VkDeviceSize(CH) * CK * 4, align);
+        r.rec_state = rec_bytes;
+        rec_bytes = align_up(rec_bytes + VkDeviceSize(NV) * DK * DV * 4, align);
+    }
+    if (rec_bytes > wide_bind)
+        throw std::runtime_error("VULKAN: the recurrent states (" + mib(rec_bytes) + ") exceed one storage binding");
     if (kv_bytes > wide_bind)
         throw std::runtime_error("VULKAN: KV cache of one layer (" + mib(kv_bytes) +
                                  ") exceeds one storage binding (" + mib(wide_bind) + "); lower VULKAN_N_CTX");
@@ -160,19 +197,20 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     // Batched prefill (pf_attn.comp needs head_dim % 8 == 0): activations for a chunk of T tokens, each buffer
     // within one storage binding; T shrinks for very wide models.
     uint32_t T = HD % 8 == 0 ? kChunk : 0;
-    const VkDeviceSize widest = 4 * VkDeviceSize(std::max({H, F, NH * HD}));
+    const VkDeviceSize widest = 4 * VkDeviceSize(std::max({H, F, NH * HD, CH, NV * DV}));
     while (T > 0 && VkDeviceSize(T) * widest > max_bind)
         T /= 2;
+    const VkDeviceSize pf_hybrid = M.hybrid ? VkDeviceSize(NH) * HD + CH + 2 * NV + 2 * NV * DV : 0;  // per token
     const VkDeviceSize pf_bytes =
-        T ? VkDeviceSize(T) * 4 * (2 * H + 2 * NH * HD + 2 * NKV * HD + F) + VkDeviceSize(H) * 4 : 0;
-    VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(hp.layers) + VkDeviceSize(scales.size() + norms.size()) * 4 +
-                        VkDeviceSize(n_ctx) * half * 8 + ap.part_floats * 4 + pf_bytes;
+        T ? VkDeviceSize(T) * 4 * (2 * H + 2 * NH * HD + 2 * NKV * HD + F + pf_hybrid) + VkDeviceSize(H) * 4 : 0;
+    VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(n_attn) + VkDeviceSize(scales.size() + norms.size()) * 4 +
+                        VkDeviceSize(n_ctx) * half_rot * 8 + ap.part_floats * 4 + pf_bytes + rec_bytes;
     for (VkDeviceSize b : slab_size)
         need += b;
     const VkDeviceSize have = d.device_memory_bytes();
     if (need > have)
         throw std::runtime_error("VULKAN: the model needs " + mib(need) + " of device memory (KV cache " +
-                                 mib(2 * kv_bytes * VkDeviceSize(hp.layers)) + " at n_ctx " + std::to_string(n_ctx) +
+                                 mib(2 * kv_bytes * VkDeviceSize(n_attn)) + " at n_ctx " + std::to_string(n_ctx) +
                                  "), the device's largest memory heap has " + mib(have) + "; lower VULKAN_N_CTX");
 
     std::vector<const Buffer*> slabs;
@@ -190,14 +228,14 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const Buffer* b_norms = make("norms", norms.size() * 4);
     d.upload(*b_norms, 0, norms.data(), norms.size() * 4);
 
-    // RoPE table [n_ctx][head_dim/2] (cos, sin): the angle is the f32 product the graph computes
+    // RoPE table [n_ctx][rot_dim/2] (cos, sin): the angle is the f32 product the graph computes
     // (position * inv_freq), its cos/sin evaluated in double, so large positions stay exact.
-    std::vector<float> rope(size_t(n_ctx) * half * 2);
+    std::vector<float> rope(size_t(n_ctx) * half_rot * 2);
     for (uint32_t p = 0; p < n_ctx; ++p)
-        for (uint32_t i = 0; i < half; ++i) {
+        for (uint32_t i = 0; i < half_rot; ++i) {
             const float a = float(p) * M.inv_freq[i];
-            rope[(size_t(p) * half + i) * 2] = float(std::cos(double(a)));
-            rope[(size_t(p) * half + i) * 2 + 1] = float(std::sin(double(a)));
+            rope[(size_t(p) * half_rot + i) * 2] = float(std::cos(double(a)));
+            rope[(size_t(p) * half_rot + i) * 2 + 1] = float(std::sin(double(a)));
         }
     const Buffer* b_rope = make("rope", rope.size() * 4);
     d.upload(*b_rope, 0, rope.data(), rope.size() * 4);
@@ -210,10 +248,32 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const Buffer* v = make("v", NKV * HD * 4);
     const Buffer* att = make("att", NH * HD * 4);
     const Buffer* h = make("h", F * 4);
+    // hybrid: the output gate, the DeltaNet projections (qkv -> conv outputs in place, z, a, b) and its output
+    const Buffer *gt = nullptr, *qkv = nullptr, *zb = nullptr, *ab = nullptr, *bb = nullptr, *core = nullptr;
+    if (M.hybrid) {
+        gt = make("gate", NH * HD * 4);
+        qkv = make("qkv", CH * 4);
+        zb = make("z", NV * DV * 4);
+        ab = make("a", NV * 4);
+        bb = make("b", NV * 4);
+        core = make("core", NV * DV * 4);
+        m_rec = make("recurrent", std::max<VkDeviceSize>(rec_bytes, 256));
+        d.fill_zero(*m_rec);
+        for (size_t l = 0; l < lrefs.size(); ++l)
+            if (lrefs[l].mixer == Mixer::DeltaNet)
+                m_rec_at[int(l)] = {lrefs[l].conv_state, lrefs[l].rec_state};
+        m_conv_floats = size_t(CH) * CK;
+        m_rec_floats = size_t(NV) * DK * DV;
+    }
 
-    // KV cache: per layer, f16, [n_ctx][n_kv][head_dim] (sizes checked above)
+    // KV cache: per attention layer, f16, [n_ctx][n_kv][head_dim] (sizes checked above)
     std::vector<const Buffer*> kc, vc;
     for (int64_t l = 0; l < hp.layers; ++l) {
+        if (lrefs[size_t(l)].mixer == Mixer::DeltaNet) {
+            kc.push_back(nullptr);
+            vc.push_back(nullptr);
+            continue;
+        }
         kc.push_back(make("k_cache" + std::to_string(l), kv_bytes));
         vc.push_back(make("v_cache" + std::to_string(l), kv_bytes));
         d.fill_zero(*kc.back());
@@ -236,12 +296,45 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const Buffer* part = make("attn_part", ap.part_floats * 4);
     bool any_int4 = false;
     for (const Layer& l : M.layers)
-        for (const Linear* x : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
+        for (const Linear* x : {&l.q, &l.k, &l.v, &l.o, &l.q_gate, &l.gate, &l.up, &l.down, &l.qkv, &l.z, &l.a, &l.b,
+                                &l.out})
             any_int4 |= x->group != 0;
     m_int4 = any_int4;
     // int4 kernels are created only for models that have int4 weights (int8 models build exactly what they did)
     const vkrt::Kernel* k_mv4 = any_int4 ? &d.kernel("matvec_q4") : nullptr;
     const vkrt::Kernel* k_gu_mix = any_int4 ? &d.kernel("gateup_mix") : nullptr;
+    const vkrt::Kernel* k_conv = M.hybrid ? &d.kernel("conv") : nullptr;
+    const vkrt::Kernel* k_dn = M.hybrid ? &d.kernel("deltanet") : nullptr;
+    const vkrt::Kernel* k_gm = M.hybrid ? &d.kernel("gate_mul") : nullptr;
+    // hybrid kernels' dispatches, shared by the decode (prefill = 0: one token) and the chunk (1: st.n tokens) programs
+    auto conv_dispatch = [&](const Buffer* io, const LayerRefs& r, uint32_t prefill) {
+        Dispatch z;
+        z.kernel = k_conv;
+        z.params.u[0] = CH, z.params.u[1] = CK, z.params.u[2] = r.conv_w, z.params.u[3] = prefill;
+        z.storage = {{io}, {b_norms}, {m_rec, r.conv_state, VkDeviceSize(CH) * CK * 4}};
+        z.groups = (CH + 255) / 256;
+        return z;
+    };
+    auto deltanet_dispatch = [&](const Buffer* in, const Buffer* a, const Buffer* b, const Buffer* zz,
+                                 const Buffer* out, const LayerRefs& r, uint32_t prefill) {
+        Dispatch z;
+        z.kernel = k_dn;
+        z.params.u[0] = NK, z.params.u[1] = NV, z.params.u[2] = r.a_neg, z.params.u[3] = r.dt_bias;
+        z.params.u[4] = r.gnorm, z.params.u[5] = prefill;
+        z.params.f[0] = float(hp.rms_eps), z.params.f[1] = float(hp.l2_eps);
+        z.params.f[2] = float(std::sqrt(double(DK)));
+        z.storage = {{in}, {a}, {b}, {zz}, {b_norms}, {m_rec, r.rec_state, VkDeviceSize(NV) * DK * DV * 4}, {out}};
+        z.groups = NV;
+        return z;
+    };
+    auto gate_dispatch = [&](const Buffer* y, const Buffer* g, uint32_t rows, uint32_t prefill) {
+        Dispatch z;
+        z.kernel = k_gm;
+        z.params.u[0] = NH * HD, z.params.u[1] = prefill;
+        z.storage = {{y}, {g}};
+        z.groups = (rows * NH * HD + 255) / 256;
+        return z;
+    };
     const float eps = float(hp.rms_eps);
     std::vector<Dispatch> ds;
     auto rmsnorm = [&](const Buffer* in, uint32_t w_off, const Buffer* out) {
@@ -282,30 +375,45 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     for (size_t l = 0; l < lrefs.size(); ++l) {
         const LayerRefs& r = lrefs[l];
         rmsnorm(x, r.attn_norm, xn);
-        linear(xn, r.q, q, 0, false);  // q, k, v only read xn: no barriers between them
-        linear(xn, r.k, k, 0, false);
-        linear(xn, r.v, v, 0, true);
-        Dispatch z;
-        z.kernel = &k_rope;
-        z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = NKV, z.params.u[3] = r.q_norm, z.params.u[4] = r.k_norm;
-        z.params.f[0] = eps;
-        z.storage = {{q}, {k}, {v}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
-        z.groups = NH + NKV;
-        ds.push_back(z);
-        Dispatch a;
-        a.kernel = &k_attn;
-        a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.u[3] = ap.splits;
-        a.params.u[4] = ap.heads_per_group, a.params.f[0] = M.attn_scale;
-        a.storage = {{q}, {kc[l]}, {vc[l]}, {part}};
-        a.groups = ap.split_workgroups;
-        ds.push_back(a);
-        Dispatch mg;
-        mg.kernel = &k_merge;
-        mg.params = a.params;
-        mg.storage = {{part}, {att}};
-        mg.groups = NH;
-        ds.push_back(mg);
-        linear(att, r.o, x, 1, true);  // x += o_proj(att): the residual add is fused
+        if (r.mixer == Mixer::DeltaNet) {
+            linear(xn, r.qkv, qkv, 0, false);  // the four projections only read xn
+            linear(xn, r.z, zb, 0, false);
+            linear(xn, r.a, ab, 0, false);
+            linear(xn, r.b, bb, 0, true);
+            ds.push_back(conv_dispatch(qkv, r, 0));
+            ds.push_back(deltanet_dispatch(qkv, ab, bb, zb, core, r, 0));
+            linear(core, r.out, x, 1, true);  // x += out_proj(core)
+        } else {
+            linear(xn, r.q, q, 0, false);  // q, k, v (and the gate) only read xn: no barriers between them
+            if (r.mixer == Mixer::GatedAttention)
+                linear(xn, r.qg, gt, 0, false);
+            linear(xn, r.k, k, 0, false);
+            linear(xn, r.v, v, 0, true);
+            Dispatch z;
+            z.kernel = &k_rope;
+            z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = NKV, z.params.u[3] = r.q_norm;
+            z.params.u[4] = r.k_norm, z.params.u[5] = hp.rot_dim == hp.head_dim ? 0 : uint32_t(hp.rot_dim);
+            z.params.f[0] = eps;
+            z.storage = {{q}, {k}, {v}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
+            z.groups = NH + NKV;
+            ds.push_back(z);
+            Dispatch a;
+            a.kernel = &k_attn;
+            a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.u[3] = ap.splits;
+            a.params.u[4] = ap.heads_per_group, a.params.f[0] = M.attn_scale;
+            a.storage = {{q}, {kc[l]}, {vc[l]}, {part}};
+            a.groups = ap.split_workgroups;
+            ds.push_back(a);
+            Dispatch mg;
+            mg.kernel = &k_merge;
+            mg.params = a.params;
+            mg.storage = {{part}, {att}};
+            mg.groups = NH;
+            ds.push_back(mg);
+            if (r.mixer == Mixer::GatedAttention)
+                ds.push_back(gate_dispatch(att, gt, 1, 0));  // att *= sigmoid(gate)
+            linear(att, r.o, x, 1, true);  // x += o_proj(att): the residual add is fused
+        }
         rmsnorm(x, r.ffn_norm, xn);
         Dispatch g;
         g.kernel = &k_gu;
@@ -369,6 +477,15 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         const Buffer* patt = make("pf_att", VkDeviceSize(T) * NH * HD * 4);
         const Buffer* ph = make("pf_h", VkDeviceSize(T) * F * 4);
         const Buffer* pxl = make("pf_xlast", VkDeviceSize(H) * 4);  // the final norm of the row whose logits are read
+        const Buffer *pg = nullptr, *pqkv = nullptr, *pz = nullptr, *pa = nullptr, *pb = nullptr, *pcore = nullptr;
+        if (M.hybrid) {
+            pg = make("pf_gate", VkDeviceSize(T) * NH * HD * 4);
+            pqkv = make("pf_qkv", VkDeviceSize(T) * CH * 4);
+            pz = make("pf_z", VkDeviceSize(T) * NV * DV * 4);
+            pa = make("pf_a", VkDeviceSize(T) * NV * 4);
+            pb = make("pf_b", VkDeviceSize(T) * NV * 4);
+            pcore = make("pf_core", VkDeviceSize(T) * NV * DV * 4);
+        }
         m_ids = d.create_buffer("pf_ids", VkDeviceSize(T) * 4, Device::Mem::HostUpload, storage);
         const uint32_t tok_tiles = (T + 63) / 64;  // pf_mm tiles: 64 rows x 64 tokens
         std::vector<Dispatch> pf;
@@ -405,23 +522,39 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         for (size_t l = 0; l < lrefs.size(); ++l) {
             const LayerRefs& r = lrefs[l];
             norm(px, r.attn_norm, pxn);
-            mm(pxn, r.q, pq, 0, false);  // q, k, v only read xn
-            mm(pxn, r.k, pk, 0, false);
-            mm(pxn, r.v, pv, 0, true);
-            Dispatch z;
-            z.kernel = &p_rope;
-            z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = NKV, z.params.u[3] = r.q_norm;
-            z.params.u[4] = r.k_norm, z.params.f[0] = eps;
-            z.storage = {{pq}, {pk}, {pv}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
-            z.groups = T * (NH + NKV);
-            pf.push_back(z);
-            Dispatch a;
-            a.kernel = &p_attn;
-            a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.f[0] = M.attn_scale;
-            a.storage = {{pq}, {kc[l]}, {vc[l]}, {patt}};
-            a.groups = NH * ((T + bq - 1) / bq);
-            pf.push_back(a);
-            mm(patt, r.o, px, 1, true);  // x += o_proj(att)
+            if (r.mixer == Mixer::DeltaNet) {
+                mm(pxn, r.qkv, pqkv, 0, false);  // the four projections only read xn
+                mm(pxn, r.z, pz, 0, false);
+                mm(pxn, r.a, pa, 0, false);
+                mm(pxn, r.b, pb, 0, true);
+                // the conv and the recurrence step through the chunk's tokens one after another
+                pf.push_back(conv_dispatch(pqkv, r, 1));
+                pf.push_back(deltanet_dispatch(pqkv, pa, pb, pz, pcore, r, 1));
+                mm(pcore, r.out, px, 1, true);  // x += out_proj(core)
+            } else {
+                mm(pxn, r.q, pq, 0, false);  // q, k, v (and the gate) only read xn
+                if (r.mixer == Mixer::GatedAttention)
+                    mm(pxn, r.qg, pg, 0, false);
+                mm(pxn, r.k, pk, 0, false);
+                mm(pxn, r.v, pv, 0, true);
+                Dispatch z;
+                z.kernel = &p_rope;
+                z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = NKV, z.params.u[3] = r.q_norm;
+                z.params.u[4] = r.k_norm, z.params.u[5] = hp.rot_dim == hp.head_dim ? 0 : uint32_t(hp.rot_dim);
+                z.params.f[0] = eps;
+                z.storage = {{pq}, {pk}, {pv}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
+                z.groups = T * (NH + NKV);
+                pf.push_back(z);
+                Dispatch a;
+                a.kernel = &p_attn;
+                a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.f[0] = M.attn_scale;
+                a.storage = {{pq}, {kc[l]}, {vc[l]}, {patt}};
+                a.groups = NH * ((T + bq - 1) / bq);
+                pf.push_back(a);
+                if (r.mixer == Mixer::GatedAttention)
+                    pf.push_back(gate_dispatch(patt, pg, T, 1));  // att *= sigmoid(gate)
+                mm(patt, r.o, px, 1, true);  // x += o_proj(att)
+            }
             norm(px, r.ffn_norm, pxn);
             mm(pxn, r.gate, ph, 0, true);
             mm(pxn, r.up, ph, 2, true);   // h = swish(gate) * up
@@ -448,12 +581,13 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     VkDeviceSize other = 0;
     for (const Buffer& b : m_buffers)
         other += b.size;
-    other -= weight_bytes + 2 * kv_bytes * hp.layers;
+    other -= weight_bytes + 2 * kv_bytes * n_attn + rec_bytes;
     const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
     std::ostringstream s;
     s << "on " << d.description() << "; n_ctx=" << n_ctx << "; weights " << mib(weight_bytes) << " in "
       << slabs.size() << " buffers (embedding/lm_head in " << embed_parts.size() << " parts), KV cache f16 "
-      << mib(2 * kv_bytes * hp.layers) << ", other " << mib(other) << ", logits " << mib(m_logits.size)
+      << mib(2 * kv_bytes * n_attn) << (M.hybrid ? ", recurrent states f32 " + mib(rec_bytes) : std::string())
+      << ", other " << mib(other) << ", logits " << mib(m_logits.size)
       << "; decode step = 1 command buffer, " << m_full->n_dispatches() << " dispatches, " << m_full->n_barriers()
       << " barriers (prefill variant " << m_prefill->n_dispatches() << "; below position " << kSplitFrom
       << " single-pass attention: " << m_full1->n_dispatches() << " dispatches); ";
@@ -486,6 +620,8 @@ void Engine::release() {
         m_dev->destroy_buffer(m_step);
         m_dev->destroy_buffer(m_logits);
     }
+    m_rec = nullptr;
+    m_rec_at.clear();
     m_dev.reset();
 }
 
@@ -547,6 +683,27 @@ void Engine::prefill(const int32_t* tokens, uint32_t count, uint32_t p0) {
     run(*m_pf_chunk, vkrt::Step{0, p0, count, 0}, nullptr);
     timing.tokens += count;
     ++timing.chunks;
+}
+
+void Engine::reset_recurrent() {
+    if (m_rec)
+        m_dev->fill_zero(*m_rec);
+}
+
+size_t Engine::state_floats(int layer, bool conv) const {
+    if (!m_rec_at.count(layer))
+        throw std::runtime_error("VULKAN: layer " + std::to_string(layer) + " has no recurrent state");
+    return conv ? m_conv_floats : m_rec_floats;
+}
+
+void Engine::read_state(int layer, bool conv, float* dst) {
+    const auto& at = m_rec_at.at(layer);
+    m_dev->download(*m_rec, conv ? at.first : at.second, dst, state_floats(layer, conv) * 4);
+}
+
+void Engine::write_state(int layer, bool conv, const float* src) {
+    const auto& at = m_rec_at.at(layer);
+    m_dev->upload(*m_rec, conv ? at.first : at.second, src, state_floats(layer, conv) * 4);
 }
 
 void Engine::prefill_logits(uint32_t row, float* logits) {

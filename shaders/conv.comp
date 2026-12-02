@@ -1,0 +1,39 @@
+#version 450
+// Gated DeltaNet causal depthwise conv + SiLU over a run of tokens (decode: 1 token; prefill: st.n), in place:
+//   per channel c, the window holds the last K inputs (the conv state, then each new column in turn):
+//   x[t][c] <- silu(sum_k w[c][k] * window_t[k]),   window_t = (..., x[t-1][c], x[t][c])
+// and the conv state becomes the last K inputs. As the graph: Concat(state, x) -> GroupConvolution (kernel K, no
+// padding, no bias) -> the last n outputs -> Swish; new state = the window's last K columns.
+// One invocation per channel; the window lives in registers (K <= 8).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) buffer X { float x[]; };              // [n][C]: the in_proj_qkv outputs -> conv outputs
+layout(std430, binding = 3) readonly buffer N { float cn[]; };    // constants; the conv weight [C][K] at W_OFF
+layout(std430, binding = 4) buffer CS { float cs[]; };            // conv state [C][K]
+#define C       p.u0.x
+#define K       p.u0.y
+#define W_OFF   p.u0.z
+#define PREFILL p.u0.w   // 1: st.n tokens (prefill chunk); 0: one token (decode)
+void main() {
+    uint c = wg_index() * 256u + gl_LocalInvocationID.x;
+    if (c >= C)
+        return;
+    float win[8], w[8];
+    for (uint k = 0u; k < K; ++k) {
+        win[k] = cs[c * K + k];
+        w[k] = cn[W_OFF + c * K + k];
+    }
+    uint n = PREFILL == 1u ? st.n : 1u;
+    for (uint t = 0u; t < n; ++t) {
+        for (uint k = 0u; k + 1u < K; ++k)
+            win[k] = win[k + 1u];
+        win[K - 1u] = x[t * C + c];
+        float acc = 0.0;
+        for (uint k = 0u; k < K; ++k)
+            acc += w[k] * win[k];
+        // silu(a) = a * sigmoid(a); the clamp keeps exp() finite
+        x[t * C + c] = acc / (1.0 + exp(clamp(-acc, -80.0, 80.0)));
+    }
+    for (uint k = 0u; k < K; ++k)
+        cs[c * K + k] = win[k];
+}

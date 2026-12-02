@@ -1,6 +1,6 @@
 #version 450
 // Per head, fused: RMSNorm over head_dim with the q_norm/k_norm weight, RoPE (NeoX / rotate_half layout:
-// element i pairs with i + head_dim/2), then
+// element i pairs with i + rot/2 for i < rot/2, rot = ROT or head_dim; elements from rot on pass through), then
 //   q heads (workgroups 0..NH-1): written back in place,
 //   kv heads (workgroups NH..NH+NKV-1): K (normed, roped) and V stored as f16 pairs into this layer's KV cache at
 //   slot st.pos.
@@ -12,7 +12,7 @@ layout(std430, binding = 2) buffer Q { float q[]; };
 layout(std430, binding = 3) readonly buffer K { float k[]; };
 layout(std430, binding = 4) readonly buffer V { float v[]; };
 layout(std430, binding = 5) readonly buffer N { float nw[]; };
-layout(std430, binding = 6) readonly buffer R { vec2 rope[]; };    // [n_ctx][HD/2] (cos, sin)
+layout(std430, binding = 6) readonly buffer R { vec2 rope[]; };    // [n_ctx][rot/2] (cos, sin)
 layout(std430, binding = 7) writeonly buffer KC { uint kc[]; };   // [n_ctx][NKV][HD/2] packed f16 pairs
 layout(std430, binding = 8) writeonly buffer VC { uint vc[]; };
 #define HD     p.u0.x
@@ -20,6 +20,7 @@ layout(std430, binding = 8) writeonly buffer VC { uint vc[]; };
 #define NKV    p.u0.z
 #define QN_OFF p.u0.w
 #define KN_OFF p.u1.x
+#define ROT    p.u1.y   // dims rotated (the first ROT of each head; 0 = all), the rest pass through
 #define EPS    p.f0.x
 shared float sv[256];
 shared float so[256];
@@ -44,11 +45,14 @@ void main() {
     if (t < HD)
         sv[t] = val * r * nw[(is_q ? QN_OFF : KN_OFF) + t];
     barrier();
-    if (t < half_hd) {
-        vec2 cs = rope[st.pos * half_hd + t];
-        float a = sv[t], b = sv[t + half_hd];
+    uint rot = ROT == 0u ? HD : ROT, half_rot = rot / 2u;
+    if (t < half_rot) {
+        vec2 cs = rope[st.pos * half_rot + t];
+        float a = sv[t], b = sv[t + half_rot];
         so[t] = a * cs.x - b * cs.y;
-        so[t + half_hd] = b * cs.x + a * cs.y;
+        so[t + half_rot] = b * cs.x + a * cs.y;
+    } else if (t >= rot && t < HD) {
+        so[t] = sv[t];
     }
     barrier();
     if (is_q) {

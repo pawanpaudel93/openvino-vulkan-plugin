@@ -218,6 +218,9 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
     const Lowered lw = lower(*model);
     m_vocab = lw.hp.vocab;
     m_last_only = lw.last_only;
+    m_hybrid = lw.hybrid;
+    for (const StateVar& sv : lw.states)
+        m_state_of[sv.id] = sv;
     m_engine = std::make_unique<Engine>(lw, m_cfg.n_ctx);
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -270,13 +273,28 @@ std::shared_ptr<ov::ISyncInferRequest> CompiledModel::create_sync_infer_request(
 
 // ---------------------------------------------------------------- VariableState
 
-VariableState::VariableState(const ov::op::util::VariableInfo& info, std::shared_ptr<Session> session)
-    : ov::IVariableState(info.variable_id), m_info(info), m_session(std::move(session)) {}
+VariableState::VariableState(const ov::op::util::VariableInfo& info, std::shared_ptr<Session> session,
+                             const CompiledModel* cm, const StateVar* sv)
+    : ov::IVariableState(info.variable_id), m_info(info), m_session(std::move(session)), m_cm(cm), m_sv(sv) {}
 
-// The 2 x layers KV variables of the IR are one Vulkan KV cache, so resetting any of them resets all.
+// The KV variables of the IR are one Vulkan KV cache (and, in hybrid models, the recurrent states one buffer next to
+// it), so resetting any of them resets all.
 void VariableState::reset() {
     m_session->kv_len = 0;
     m_session->trimmed.clear();
+    m_session->zero_recurrent = true;
+    m_session->staged.clear();
+    ++m_session->n_reset;
+}
+
+ov::Shape VariableState::recurrent_shape() const {
+    const ov::PartialShape& ps = m_info.data_shape;
+    ov::Shape s(ps.size());
+    for (size_t i = 0; i < ps.size(); ++i) {
+        OPENVINO_ASSERT(i == 0 || ps[i].is_static(), "VULKAN: recurrent state ", m_name, " has shape ", ps);
+        s[i] = i == 0 ? 1 : size_t(ps[i].get_length());
+    }
+    return s;
 }
 
 // The variable's shape [batch, n_kv, seq, head_dim] as the model declares it, with batch 1 and the sequence axis (the
@@ -313,6 +331,22 @@ uint32_t VariableState::cached_len() const {
 // returns a zero-filled tensor of the right shape and current length. That is what GenAI's KV trim
 // (utils::trim_kv_cache) needs: it reads the shape, copies a shorter prefix and hands it back to set_state.
 ov::SoPtr<ov::ITensor> VariableState::get_state() const {
+    ++m_session->n_get;
+    if (m_sv) {
+        // a recurrent state: its real contents (the staged copy, zeros after a reset, or the engine's)
+        OPENVINO_ASSERT(m_info.data_type == ov::element::f32, "VULKAN: recurrent state ", m_name, " is not f32");
+        auto t = ov::make_tensor(m_info.data_type, recurrent_shape());
+        float* dst = static_cast<float*>(t->data());
+        const Session& s = *m_session;
+        std::lock_guard<std::mutex> lock(m_cm->m_mu);
+        if (auto it = s.staged.find(m_name); it != s.staged.end())
+            std::memcpy(dst, it->second.data(), t->get_byte_size());
+        else if (s.zero_recurrent || m_cm->m_owner != s.id)
+            std::memset(dst, 0, t->get_byte_size());
+        else
+            m_cm->m_engine->read_state(m_sv->layer, m_sv->kind == StateVar::Kind::Conv, dst);
+        return t;
+    }
     auto t = ov::make_tensor(m_info.data_type, shape(cached_len()));
     std::memset(t->data(), 0, t->get_byte_size());
     return t;
@@ -321,6 +355,17 @@ ov::SoPtr<ov::ITensor> VariableState::get_state() const {
 // Only shortening is supported (a trim): the tensor must have this variable's shape with a sequence length no
 // longer than the cached one. Its contents are not uploaded; the cached positions beyond the new length are dropped.
 void VariableState::set_state(const ov::SoPtr<ov::ITensor>& state) {
+    ++m_session->n_set;
+    if (m_sv) {
+        // a recurrent state: any contents of its exact shape, uploaded at the next infer
+        const ov::Shape want = recurrent_shape();
+        OPENVINO_ASSERT(state->get_element_type() == ov::element::f32 && state->get_shape() == want,
+                        "VULKAN: set_state(", m_name, ") expects f32 ", want, ", got ", state->get_element_type(), " ",
+                        state->get_shape());
+        const float* src = static_cast<const float*>(state->data());
+        m_session->staged[m_name].assign(src, src + ov::shape_size(want));
+        return;
+    }
     const uint32_t len = cached_len();
     const size_t seq = seq_axis();
     const ov::Shape have = shape(len), got = state->get_shape();
@@ -353,9 +398,16 @@ InferRequest::InferRequest(const std::shared_ptr<const CompiledModel>& model)
         allocate_tensor(port, [port](ov::SoPtr<ov::ITensor>& t) {
             t = ov::make_tensor(port.get_element_type(), ov::Shape{0, 0, 0});
         });
-    for (const auto& v : model->m_variables)
-        m_states.emplace_back(std::make_shared<VariableState>(v, m_session));
-    m_session->n_variables = model->m_variables.size();
+    for (const auto& v : model->m_variables) {
+        auto it = model->m_state_of.find(v.variable_id);
+        const bool rec = it != model->m_state_of.end() && (it->second.kind == StateVar::Kind::Conv ||
+                                                           it->second.kind == StateVar::Kind::Recurrent);
+        if (rec)
+            m_states.emplace_back(std::make_shared<VariableState>(v, m_session, model.get(), &it->second));
+        else
+            m_states.emplace_back(std::make_shared<VariableState>(v, m_session));
+        m_session->n_variables += !rec;
+    }
 }
 
 std::vector<ov::SoPtr<ov::IVariableState>> InferRequest::query_state() const {
@@ -390,7 +442,16 @@ void InferRequest::infer() {
         s.trimmed.clear();
     }
     int64_t p0 = s.kv_len;
-    if (cm.m_pos >= 0) {
+    if (cm.m_hybrid) {
+        // the graph takes RoPE positions from the cached length (position_ids is not read), so the CPU plugin and
+        // VULKAN both continue at the end of the cache whatever position_ids says
+        if (verbose() && cm.m_pos >= 0) {
+            const auto pos = read_ints(get_tensor(in[cm.m_pos]), "position_ids");
+            if (!pos.empty() && pos[0] != p0)
+                log("note: position_ids start at " + std::to_string(pos[0]) + ", the cache holds " +
+                    std::to_string(p0) + " positions; the model continues at " + std::to_string(p0));
+        }
+    } else if (cm.m_pos >= 0) {
         const auto pos = read_ints(get_tensor(in[cm.m_pos]), "position_ids");
         OPENVINO_ASSERT(int64_t(pos.size()) == n, "VULKAN: position_ids has ", pos.size(), " values for ", n,
                         " tokens");
@@ -422,6 +483,17 @@ void InferRequest::infer() {
         OPENVINO_ASSERT(p0 == 0, "VULKAN: the KV cache is held by another infer request of this compiled model; "
                                  "reset this request's state (one request per compiled model can keep context)");
         cm.m_owner = s.id;
+        s.zero_recurrent = true;  // the recurrent states hold the other request's tokens
+    }
+    if (cm.m_hybrid) {
+        if (s.zero_recurrent)
+            cm.m_engine->reset_recurrent();
+        s.zero_recurrent = false;
+        for (const auto& [name, data] : s.staged) {
+            const StateVar& sv = cm.m_state_of.at(name);
+            cm.m_engine->write_state(sv.layer, sv.kind == StateVar::Kind::Conv, data.data());
+        }
+        s.staged.clear();
     }
     // A position before the end of the cache means the caller rewound (GenAI trims history this way): the stale slots
     // are simply overwritten, since attention for position p reads slots 0..p only.
@@ -455,6 +527,10 @@ void InferRequest::infer() {
         }
     }
     if (verbose()) {
+        if (s.n_reset || s.n_get || s.n_set)
+            log("state calls before this infer: reset x" + std::to_string(s.n_reset) + ", get_state x" +
+                std::to_string(s.n_get) + ", set_state x" + std::to_string(s.n_set));
+        s.n_reset = s.n_get = s.n_set = 0;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const StepTiming& t = e.timing;
         const double k = double(t.tokens - before.tokens);

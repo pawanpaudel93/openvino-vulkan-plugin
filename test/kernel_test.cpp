@@ -189,14 +189,18 @@ void test_embed(Ctx& c, uint32_t rows, uint32_t cols, uint32_t token) {
 }
 
 // RMSNorm per head + NeoX RoPE + K/V store into the f16 cache at slot pos
-void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos) {
-    const uint32_t half = hd / 2;
+// rot < hd: partial rotary (the first rot dims rotate with pairs (i, i + rot/2), the rest pass through)
+void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos, uint32_t rot = 0) {
+    const bool partial = rot != 0;
+    if (!rot)
+        rot = hd;
+    const uint32_t half = rot / 2;
     auto q = randf(nh * hd, -2, 2), k = randf(nkv * hd, -2, 2), v = randf(nkv * hd, -2, 2);
     auto nw = randf(2 * hd + 3, 0.5f, 1.5f);  // q norm at 3, k norm at 3+hd
     std::vector<float> rope(size_t(n_ctx) * half * 2);
     for (uint32_t p = 0; p < n_ctx; ++p)
         for (uint32_t i = 0; i < half; ++i) {
-            const float inv = float(std::pow(1e6, -2.0 * i / hd));
+            const float inv = float(std::pow(1e6, -2.0 * i / rot));
             const float a = float(p) * inv;
             rope[(size_t(p) * half + i) * 2] = float(std::cos(double(a)));
             rope[(size_t(p) * half + i) * 2 + 1] = float(std::sin(double(a)));
@@ -209,6 +213,7 @@ void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx,
     Dispatch d;
     d.kernel = &c.dev.kernel("qkrope");
     d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.u[3] = 3, d.params.u[4] = 3 + hd;
+    d.params.u[5] = partial ? rot : 0;
     d.params.f[0] = eps;
     d.storage = {{bq}, {bk}, {bv}, {bn}, {br}, {kc}, {vc}};
     d.groups = nh + nkv;
@@ -230,6 +235,8 @@ void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx,
             const double cs = rope[(size_t(pos) * half + i) * 2], sn = rope[(size_t(pos) * half + i) * 2 + 1];
             out.push_back(s[i + half] * cs + s[i] * sn);
         }
+        for (uint32_t i = rot; i < hd; ++i)
+            out.push_back(s[i]);
     };
     std::vector<double> wq, wk, wv;
     for (uint32_t h = 0; h < nh; ++h)
@@ -238,15 +245,16 @@ void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx,
         norm_rope(&k[h * hd], &nw[3 + hd], wk);
     for (float x : v)
         wv.push_back(x);
-    report(("qk_norm+rope hd" + std::to_string(hd) + " (q)").c_str(), c.get<float>(bq, nh * hd), wq, 1e-5);
+    const std::string tag = "hd" + std::to_string(hd) + (partial ? " rot" + std::to_string(rot) : "");
+    report(("qk_norm+rope " + tag + " (q)").c_str(), c.get<float>(bq, nh * hd), wq, 1e-5);
     // K/V are stored as f16: compare the cache slot (decoded) against the f32 reference with f16 tolerance
     auto kslot = c.get<uint16_t>(kc, nkv * hd, size_t(pos) * nkv * hd);
     auto vslot = c.get<uint16_t>(vc, nkv * hd, size_t(pos) * nkv * hd);
     std::vector<float> kf(nkv * hd), vf(nkv * hd);
     for (size_t i = 0; i < kf.size(); ++i)
         kf[i] = f16::to_f32(kslot[i]), vf[i] = f16::to_f32(vslot[i]);
-    report(("qk_norm+rope hd" + std::to_string(hd) + " (K -> cache)").c_str(), kf, wk, 1e-3);
-    report(("V -> cache hd" + std::to_string(hd)).c_str(), vf, wv, 1e-3);
+    report(("qk_norm+rope " + tag + " (K -> cache)").c_str(), kf, wk, 1e-3);
+    report(("V -> cache " + tag).c_str(), vf, wv, 1e-3);
     // other slots untouched
     auto other = c.get<uint16_t>(kc, nkv * hd, 0);
     for (auto x : other)
@@ -528,7 +536,7 @@ void test_pf_embed(Ctx& c, uint32_t rows, uint32_t cols, uint32_t T, const std::
     check_untouched("pf_embed", all, x0, cnt, T, cols);
 }
 
-std::vector<float> rope_table(uint32_t hd, uint32_t n_ctx) {
+std::vector<float> rope_table(uint32_t hd, uint32_t n_ctx) {  // hd: the rotated dims
     const uint32_t half = hd / 2;
     std::vector<float> rope(size_t(n_ctx) * half * 2);
     for (uint32_t p = 0; p < n_ctx; ++p)
@@ -542,11 +550,14 @@ std::vector<float> rope_table(uint32_t hd, uint32_t n_ctx) {
 
 // per-token q/k norm + RoPE at positions p0 .. p0+cnt-1, K/V into the cache at those slots
 void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t p0, uint32_t T,
-                    uint32_t cnt) {
-    const uint32_t half = hd / 2, qw = nh * hd, kw = nkv * hd;
+                    uint32_t cnt, uint32_t rot = 0) {
+    const bool partial = rot != 0;
+    if (!rot)
+        rot = hd;
+    const uint32_t half = rot / 2, qw = nh * hd, kw = nkv * hd;
     auto q = randf(size_t(T) * qw, -2, 2), k = randf(size_t(T) * kw, -2, 2), v = randf(size_t(T) * kw, -2, 2);
     auto nw = randf(2 * hd + 3, 0.5f, 1.5f);
-    auto rope = rope_table(hd, n_ctx);
+    auto rope = rope_table(rot, n_ctx);
     const float eps = 1e-6f;
     const Buffer *bq = c.buf("q", q), *bk = c.buf("k", k), *bv = c.buf("v", v), *bn = c.buf("n", nw),
                  *br = c.buf("rope", rope);
@@ -555,6 +566,7 @@ void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_c
     Dispatch d;
     d.kernel = &c.dev.kernel("pf_qkrope");
     d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.u[3] = 3, d.params.u[4] = 3 + hd;
+    d.params.u[5] = partial ? rot : 0;
     d.params.f[0] = eps;
     d.storage = {{bq}, {bk}, {bv}, {bn}, {br}, {kc}, {vc}};
     d.groups = T * (nh + nkv);
@@ -570,7 +582,7 @@ void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_c
         for (uint32_t i = 0; i < hd; ++i) {
             const uint32_t j = i % half;
             const double cs = rope[(size_t(pos) * half + j) * 2], sn = rope[(size_t(pos) * half + j) * 2 + 1];
-            out.push_back(i < half ? s[i] * cs - s[i + half] * sn : s[i] * cs + s[i - half] * sn);
+            out.push_back(i >= rot ? s[i] : i < half ? s[i] * cs - s[i + half] * sn : s[i] * cs + s[i - half] * sn);
         }
     };
     std::vector<double> wq, wk, wv;
@@ -582,7 +594,8 @@ void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_c
         for (uint32_t i = 0; i < kw; ++i)
             wv.push_back(v[size_t(t) * kw + i]);
     }
-    const std::string tag = "hd" + std::to_string(hd) + " p0 " + std::to_string(p0) + " n" + std::to_string(cnt);
+    const std::string tag = "hd" + std::to_string(hd) + (partial ? " rot" + std::to_string(rot) : "") + " p0 " +
+                            std::to_string(p0) + " n" + std::to_string(cnt);
     auto qall = c.get<float>(bq, size_t(T) * qw);
     report(("pf_qkrope (q) " + tag).c_str(), std::vector<float>(qall.begin(), qall.begin() + size_t(cnt) * qw), wq,
            1e-5);
@@ -648,6 +661,134 @@ void test_pf_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx
                              std::to_string(T) + " n" + std::to_string(cnt);
     report(name.c_str(), std::vector<float>(all.begin(), all.begin() + size_t(cnt) * qw), want, 1e-5);
     check_untouched(name.c_str(), all, o0, cnt, T, qw);
+}
+
+// Gated DeltaNet conv: per channel, the window of the last k inputs (conv state, then each token), silu of its dot
+// with the weight, in place; the state becomes the last k inputs. `prefill`: st.n tokens, else one.
+void test_conv(Ctx& c, uint32_t ch, uint32_t k, uint32_t T, uint32_t cnt, bool prefill) {
+    auto x = randf(size_t(T) * ch, -2, 2);
+    auto cn = randf(5 + size_t(ch) * k, -0.6f, 0.6f);  // the weight at offset 5
+    auto st0 = randf(size_t(ch) * k, -2, 2);
+    const Buffer *bx = c.buf("x", x), *bn = c.buf("cn", cn), *bs = c.buf("cs", st0);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("conv");
+    d.params.u[0] = ch, d.params.u[1] = k, d.params.u[2] = 5, d.params.u[3] = prefill ? 1 : 0;
+    d.storage = {{bx}, {bn}, {bs}};
+    d.groups = (ch + 255) / 256;
+    c.run({d}, 0, 0, prefill ? cnt : 0);
+    const uint32_t n = prefill ? cnt : 1;
+    std::vector<double> want, want_state;
+    std::vector<std::vector<double>> win(ch);
+    for (uint32_t cc = 0; cc < ch; ++cc)
+        for (uint32_t j = 0; j < k; ++j)
+            win[cc].push_back(st0[size_t(cc) * k + j]);
+    for (uint32_t t = 0; t < n; ++t)
+        for (uint32_t cc = 0; cc < ch; ++cc) {
+            win[cc].erase(win[cc].begin());
+            win[cc].push_back(x[size_t(t) * ch + cc]);
+            double a = 0;
+            for (uint32_t j = 0; j < k; ++j)
+                a += double(cn[5 + size_t(cc) * k + j]) * win[cc][j];
+            want.push_back(a / (1 + std::exp(-a)));
+        }
+    for (uint32_t cc = 0; cc < ch; ++cc)
+        for (uint32_t j = 0; j < k; ++j)
+            want_state.push_back(win[cc][j]);
+    const std::string tag = "conv+silu C" + std::to_string(ch) + " k" + std::to_string(k) + " n" + std::to_string(n);
+    auto all = c.get<float>(bx, size_t(T) * ch);
+    report(tag.c_str(), std::vector<float>(all.begin(), all.begin() + size_t(n) * ch), want, 1e-5);
+    report((tag + " (state)").c_str(), c.get<float>(bs, size_t(ch) * k), want_state, 1e-6);
+    check_untouched(tag.c_str(), all, x, n, T, ch);
+}
+
+// Gated DeltaNet recurrence + gated RMSNorm (deltanet.comp) for n tokens against a double reference of the graph's
+// per-token Loop (transformers' torch_recurrent_gated_delta_rule) and Qwen3_5RMSNormGated.
+void test_deltanet(Ctx& c, uint32_t nk, uint32_t nv, uint32_t T, uint32_t cnt, bool prefill) {
+    const uint32_t D = 128, ch = 2 * nk * D + nv * D;
+    const double eps = 1e-6, l2eps = 1e-6;
+    auto qkv = randf(size_t(T) * ch, -1, 1);
+    auto av = randf(size_t(T) * nv, -3, 3), bv = randf(size_t(T) * nv, -3, 3);
+    auto zv = randf(size_t(T) * nv * D, -2, 2);
+    // constants: a_neg [nv] at 3, dt_bias [nv] at 3 + nv, gnorm [128] at 3 + 2 nv
+    auto cn = randf(3 + 2 * nv + D, 0.5f, 1.5f);
+    for (uint32_t h = 0; h < nv; ++h)
+        cn[3 + h] = -std::exp(randf(1, -2, 2)[0]), cn[3 + nv + h] = randf(1, -1, 1)[0];
+    auto s0 = randf(size_t(nv) * D * D, -0.3f, 0.3f);
+    auto o0 = randf(size_t(T) * nv * D);
+    const Buffer *bq = c.buf("qkv", qkv), *ba = c.buf("a", av), *bb = c.buf("b", bv), *bz = c.buf("z", zv),
+                 *bn = c.buf("cn", cn), *bs = c.buf("S", s0), *bo = c.buf("o", o0);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("deltanet");
+    d.params.u[0] = nk, d.params.u[1] = nv, d.params.u[2] = 3, d.params.u[3] = 3 + nv, d.params.u[4] = 3 + 2 * nv;
+    d.params.u[5] = prefill ? 1 : 0;
+    d.params.f[0] = float(eps), d.params.f[1] = float(l2eps), d.params.f[2] = float(std::sqrt(128.0));
+    d.storage = {{bq}, {ba}, {bb}, {bz}, {bn}, {bs}, {bo}};
+    d.groups = nv;
+    c.run({d}, 0, 0, prefill ? cnt : 0);
+    const uint32_t n = prefill ? cnt : 1;
+    std::vector<double> S(s0.begin(), s0.end()), want(size_t(n) * nv * D);
+    for (uint32_t t = 0; t < n; ++t)
+        for (uint32_t h = 0; h < nv; ++h) {
+            const uint32_t hk = h / (nv / nk);
+            const float* row = &qkv[size_t(t) * ch];
+            std::vector<double> q(D), k(D), o(D, 0.0);
+            double sq = 0, sk = 0;
+            for (uint32_t i = 0; i < D; ++i)
+                sq += double(row[hk * D + i]) * row[hk * D + i], sk += double(row[nk * D + hk * D + i]) * row[nk * D + hk * D + i];
+            for (uint32_t i = 0; i < D; ++i) {
+                q[i] = row[hk * D + i] / std::sqrt(sq + l2eps) / std::sqrt(128.0);
+                k[i] = row[nk * D + hk * D + i] / std::sqrt(sk + l2eps);
+            }
+            const double x = double(av[size_t(t) * nv + h]) + cn[3 + nv + h];
+            const double g = cn[3 + h] * std::log1p(std::exp(x));
+            const double beta = 1 / (1 + std::exp(-double(bv[size_t(t) * nv + h])));
+            double* Sh = &S[size_t(h) * D * D];
+            for (size_t i = 0; i < size_t(D) * D; ++i)
+                Sh[i] *= std::exp(g);
+            for (uint32_t j = 0; j < D; ++j) {
+                double kv = 0;
+                for (uint32_t i = 0; i < D; ++i)
+                    kv += Sh[i * D + j] * k[i];
+                const double delta = (row[2 * nk * D + h * D + j] - kv) * beta;
+                for (uint32_t i = 0; i < D; ++i) {
+                    Sh[i * D + j] += k[i] * delta;
+                    o[j] += Sh[i * D + j] * q[i];
+                }
+            }
+            double ss = 0;
+            for (double y : o)
+                ss += y * y;
+            const double r = 1 / std::sqrt(ss / D + eps);
+            for (uint32_t j = 0; j < D; ++j) {
+                const double z = zv[size_t(t) * nv * D + h * D + j];
+                want[(size_t(t) * nv + h) * D + j] = cn[3 + 2 * nv + j] * o[j] * r * z / (1 + std::exp(-z));
+            }
+        }
+    const std::string tag = "deltanet nk" + std::to_string(nk) + " nv" + std::to_string(nv) + " n" + std::to_string(n);
+    auto all = c.get<float>(bo, size_t(T) * nv * D);
+    report(tag.c_str(), std::vector<float>(all.begin(), all.begin() + size_t(n) * nv * D), want, 2e-5);
+    report((tag + " (state)").c_str(), c.get<float>(bs, size_t(nv) * D * D), S, 2e-5);
+    check_untouched(tag.c_str(), all, o0, n, T, nv * D);
+}
+
+// the gated attention's output gate: y *= sigmoid(g) over n tokens of `len` values
+void test_gate_mul(Ctx& c, uint32_t len, uint32_t T, uint32_t cnt, bool prefill) {
+    auto y = randf(size_t(T) * len, -2, 2), g = randf(size_t(T) * len, -6, 6);
+    const Buffer *by = c.buf("y", y), *bg = c.buf("g", g);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("gate_mul");
+    d.params.u[0] = len, d.params.u[1] = prefill ? 1 : 0;
+    d.storage = {{by}, {bg}};
+    d.groups = (T * len + 255) / 256;
+    c.run({d}, 0, 0, prefill ? cnt : 0);
+    const uint32_t n = prefill ? cnt : 1;
+    std::vector<double> want;
+    for (size_t i = 0; i < size_t(n) * len; ++i)
+        want.push_back(y[i] / (1 + std::exp(-double(g[i]))));
+    const std::string tag = "gate_mul len" + std::to_string(len) + " n" + std::to_string(n);
+    auto all = c.get<float>(by, size_t(T) * len);
+    report(tag.c_str(), std::vector<float>(all.begin(), all.begin() + size_t(n) * len), want, 1e-6);
+    check_untouched(tag.c_str(), all, y, n, T, len);
 }
 
 }  // namespace
@@ -730,6 +871,19 @@ int main() {
         test_pf_attn(c, 64, 8, 4, 1024, 0, 64, 45);
         test_pf_attn(c, 256, 8, 2, 1024, 77, 64, 13);
         test_pf_attn(c, 256, 8, 2, 1024, 0, 64, 64);
+        // hybrid (Qwen3.5) kernels: partial rotary (64 of 256 dims), the DeltaNet conv and recurrence, the output gate
+        test_qkrope(c, 256, 8, 2, 64, 33, 64);
+        test_qkrope(c, 256, 8, 2, 4096, 4095, 64);
+        test_pf_qkrope(c, 256, 8, 2, 256, 33, 64, 50, 64);
+        test_conv(c, 6144, 4, 1, 1, false);
+        test_conv(c, 1000, 4, 64, 37, true);
+        test_conv(c, 300, 2, 8, 8, true);
+        test_deltanet(c, 16, 16, 1, 1, false);
+        test_deltanet(c, 16, 16, 64, 23, true);
+        test_deltanet(c, 4, 8, 16, 5, true);    // 2 value heads per key head (repeat_interleave)
+        test_deltanet(c, 2, 6, 1, 1, false);    // 3 value heads per key head
+        test_gate_mul(c, 2048, 1, 1, false);
+        test_gate_mul(c, 2048, 64, 37, true);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

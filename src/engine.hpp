@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +40,14 @@ public:
     // true when any layer has int4 weights: their batched matmul is slower per token than int8's
     bool int4_weights() const { return m_int4; }
 
+    // Hybrid models: the conv and recurrent states of the DeltaNet layers (f32, in the IR's layout: conv
+    // [channels][conv_k], recurrent [nv][dk][dv]). reset_recurrent() zeroes all of them; read/write_state copy one.
+    bool hybrid() const { return m_rec != nullptr; }
+    void reset_recurrent();
+    size_t state_floats(int layer, bool conv) const;
+    void read_state(int layer, bool conv, float* dst);
+    void write_state(int layer, bool conv, const float* src);
+
     uint32_t n_ctx() const { return m_n_ctx; }
     int64_t vocab() const { return m_hp.vocab; }
     const std::string& summary() const { return m_summary; }
@@ -63,6 +72,9 @@ private:
     vkrt::Buffer m_ids;
     std::unique_ptr<vkrt::Program> m_pf_chunk, m_pf_logits;
     std::string m_summary;
+    const vkrt::Buffer* m_rec = nullptr;                                  // hybrid: all recurrent states
+    std::map<int, std::pair<VkDeviceSize, VkDeviceSize>> m_rec_at;       // layer -> (conv, recurrent) offsets
+    size_t m_conv_floats = 0, m_rec_floats = 0;
 };
 
 }  // namespace ovvk

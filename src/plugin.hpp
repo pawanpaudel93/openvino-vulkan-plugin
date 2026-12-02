@@ -61,10 +61,17 @@ private:
 struct Session {
     uint64_t id = 0;
     uint32_t kv_len = 0;
-    size_t n_variables = 0;
+    size_t n_variables = 0;  // KV variables (a trim must cover all of them)
     // KV trims requested through set_state, per variable name, applied at the next infer(). GenAI trims every
     // variable in turn (get_state, then set_state with a shorter copy), so each must see the untrimmed length.
     std::map<std::string, uint32_t> trimmed;
+    // Hybrid models: the recurrent (conv and DeltaNet) states live in the engine like the KV cache. They are zeroed
+    // before this request's next infer when `zero_recurrent` is set (a new request, reset(), taking the engine over
+    // from another request); states handed to set_state are kept in `staged` and uploaded then too.
+    bool zero_recurrent = true;
+    std::map<std::string, std::vector<float>> staged;
+    // state calls since the last infer (logged with OV_VULKAN_VERBOSE=1: what GenAI does between turns)
+    size_t n_reset = 0, n_get = 0, n_set = 0;
 };
 
 class CompiledModel : public ov::ICompiledModel {
@@ -79,6 +86,8 @@ public:
     Config m_cfg;
     std::string m_name;
     bool m_last_only = false;
+    bool m_hybrid = false;                       // RoPE positions come from the cached length, not position_ids
+    std::map<std::string, StateVar> m_state_of;  // hybrid: variable id -> what it holds
     int64_t m_vocab = 0;
     int m_ids = -1, m_pos = -1, m_beam = -1, m_mask = -1;  // input indices; -1 = the model has no such input
     std::vector<ov::op::util::VariableInfo> m_variables;
@@ -93,7 +102,9 @@ protected:
 
 class VariableState : public ov::IVariableState {
 public:
-    VariableState(const ov::op::util::VariableInfo& info, std::shared_ptr<Session> session);
+    // `cm` and `sv` are set for the recurrent (conv / DeltaNet) states of hybrid models, null for KV caches
+    VariableState(const ov::op::util::VariableInfo& info, std::shared_ptr<Session> session,
+                  const CompiledModel* cm = nullptr, const StateVar* sv = nullptr);
     void reset() override;
     void set_state(const ov::SoPtr<ov::ITensor>& state) override;
     ov::SoPtr<ov::ITensor> get_state() const override;
@@ -103,8 +114,12 @@ private:
     ov::Shape shape(uint32_t seq_len) const;  // this variable's KV shape at a given cached length
     uint32_t cached_len() const;              // the length get_state reports (after any pending trim)
 
+    ov::Shape recurrent_shape() const;        // a recurrent state's shape (batch 1)
+
     ov::op::util::VariableInfo m_info;
     std::shared_ptr<Session> m_session;
+    const CompiledModel* m_cm = nullptr;
+    const StateVar* m_sv = nullptr;
 };
 
 class InferRequest : public ov::ISyncInferRequest {

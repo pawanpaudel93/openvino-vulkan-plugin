@@ -49,7 +49,8 @@ void slice_last_position(const std::shared_ptr<ov::Model>& model) {
     model->validate_nodes_and_infer_types();
 }
 
-const std::vector<int64_t> kEos = {151645, 151643};
+// Qwen3's <|im_end|> and <|endoftext|>; main() adds the tokenizer's EOS and <|im_end|> (other vocabularies: Qwen3.5)
+std::vector<int64_t> kEos = {151645, 151643};
 
 const char* kLongParagraph =
     "Four score and seven years ago our fathers brought forth on this continent, a new nation, conceived in "
@@ -169,6 +170,12 @@ int main(int argc, char** argv) {
         std::printf("note: VULKAN already registered by plugins.xml; using that entry, not %s\n", argv[2]);
     }
     ov::genai::Tokenizer tok(mdir);
+    {
+        kEos.push_back(tok.get_eos_token_id());
+        ov::Tensor im_end = tok.encode("<|im_end|>", ov::genai::add_special_tokens(false)).input_ids;
+        if (im_end.get_size() == 1)
+            kEos.push_back(im_end.data<int64_t>()[0]);
+    }
     ov::AnyMap cpu_cfg{{"INFERENCE_PRECISION_HINT", "f32"}, {"DYNAMIC_QUANTIZATION_GROUP_SIZE", "0"}};
     if (kv_f32)
         cpu_cfg["KV_CACHE_PRECISION"] = "f32";

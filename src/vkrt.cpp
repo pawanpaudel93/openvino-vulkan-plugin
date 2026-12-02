@@ -53,6 +53,15 @@ const uint32_t kSpvPfQkrope[] = {
 const uint32_t kSpvPfAttn[] = {
 #include "pf_attn.spv.inc"
 };
+const uint32_t kSpvConv[] = {
+#include "conv.spv.inc"
+};
+const uint32_t kSpvDeltanet[] = {
+#include "deltanet.spv.inc"
+};
+const uint32_t kSpvGateMul[] = {
+#include "gate_mul.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -70,6 +79,9 @@ const Embedded kEmbedded[] = {
     {"pf_embed", kSpvPfEmbed, sizeof kSpvPfEmbed, 4},    {"pf_rmsnorm", kSpvPfRmsnorm, sizeof kSpvPfRmsnorm, 3},
     {"pf_mm", kSpvPfMm, sizeof kSpvPfMm, 4},             {"pf_qkrope", kSpvPfQkrope, sizeof kSpvPfQkrope, 7},
     {"pf_attn", kSpvPfAttn, sizeof kSpvPfAttn, 4},
+    // hybrid (Gated DeltaNet) models
+    {"conv", kSpvConv, sizeof kSpvConv, 3},              {"deltanet", kSpvDeltanet, sizeof kSpvDeltanet, 7},
+    {"gate_mul", kSpvGateMul, sizeof kSpvGateMul, 2},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

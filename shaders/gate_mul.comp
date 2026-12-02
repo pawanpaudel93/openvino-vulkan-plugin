@@ -1,0 +1,15 @@
+#version 450
+// The gated attention's output gate: y[i] *= sigmoid(g[i]) for the attention output of one token (decode) or of the
+// chunk's st.n tokens (prefill), LEN values per token.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer G { float g[]; };
+#define LEN     p.u0.x
+#define PREFILL p.u0.y   // 1: st.n tokens; 0: one token
+void main() {
+    uint i = wg_index() * 256u + gl_LocalInvocationID.x;
+    if (i >= LEN * (PREFILL == 1u ? st.n : 1u))
+        return;
+    y[i] = y[i] * (1.0 / (1.0 + exp(clamp(-g[i], -80.0, 80.0))));
+}

@@ -1,0 +1,103 @@
+#version 450
+// Gated DeltaNet recurrence + gated RMSNorm over a run of tokens (decode: 1 token; prefill: st.n, one after another),
+// as the graph's per-token Loop computes it (transformers' torch_recurrent_gated_delta_rule):
+//   q, k = l2norm(q), l2norm(k) per head (x / sqrt(sum x^2 + L2_EPS)); q /= sqrt(dk)
+//   g = a_neg[h] * softplus(a + dt_bias[h]);  beta = sigmoid(b)
+//   S = S * exp(g);  kv = S^T k;  delta = (v - kv) * beta;  S = S + k delta^T;  o = S^T q
+//   out = gnorm * rmsnorm(o) * silu(z)
+// One workgroup per value head h (key head h / (NV / NK)); its state S [dk = 128][dv = 128] (f32) stays in registers
+// for the whole run: invocation t owns column j = t % 128, rows (t / 128) * 64 .. + 63. Read once, written once.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer QKV { float qkv[]; };  // [n][C]: q [NK][128], k [NK][128], v [NV][128]
+layout(std430, binding = 3) readonly buffer A { float av[]; };     // [n][NV] in_proj_a outputs
+layout(std430, binding = 4) readonly buffer B { float bv[]; };     // [n][NV] in_proj_b outputs
+layout(std430, binding = 5) readonly buffer Z { float zv[]; };     // [n][NV * 128] in_proj_z outputs
+layout(std430, binding = 6) readonly buffer N { float cn[]; };     // constants: a_neg, dt_bias [NV], gnorm [128]
+layout(std430, binding = 7) buffer S { float sm[]; };              // recurrent state [NV][128][128]
+layout(std430, binding = 8) writeonly buffer O { float o[]; };     // [n][NV * 128]
+#define NK      p.u0.x
+#define NV      p.u0.y
+#define A_OFF   p.u0.z
+#define DT_OFF  p.u0.w
+#define G_OFF   p.u1.x
+#define PREFILL p.u1.y   // 1: st.n tokens (prefill chunk); 0: one token (decode)
+#define EPS     p.f0.x   // the gated RMSNorm's epsilon
+#define L2_EPS  p.f0.y
+#define QDIV    p.f0.z   // sqrt(dk), the graph's query divisor
+const uint D = 128u;
+shared float qs[128];
+shared float ks[128];
+shared float red[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint h = wg_index();
+    if (h >= NV)
+        return;
+    uint j = t % D, hi = t / D, r0 = hi * 64u;
+    uint hk = h / (NV / NK);
+    uint C = 2u * NK * D + NV * D;
+    uint sb = h * D * D;
+    float s[64];
+    for (uint i = 0u; i < 64u; ++i)
+        s[i] = sm[sb + (r0 + i) * D + j];
+    float a_neg = cn[A_OFF + h], dt = cn[DT_OFF + h], gw = cn[G_OFF + j];
+    uint n = PREFILL == 1u ? st.n : 1u;
+    for (uint tok = 0u; tok < n; ++tok) {
+        uint rb = tok * C;
+        // l2norm: invocations 0..127 the query, 128..255 the key
+        float xv = hi == 0u ? qkv[rb + hk * D + j] : qkv[rb + NK * D + hk * D + j];
+        red[t] = xv * xv;
+        barrier();
+        for (uint w = 64u; w > 0u; w >>= 1u) {
+            if (j < w)
+                red[t] += red[t + w];
+            barrier();
+        }
+        float xn = xv * (1.0 / sqrt(red[hi * D] + L2_EPS));
+        if (hi == 0u)
+            qs[j] = xn / QDIV;
+        else
+            ks[j] = xn;
+        // gating scalars (every invocation computes the same values); softplus as log(exp(x) + 1), x past 20 as is
+        float x = av[tok * NV + h] + dt;
+        float sp = x > 20.0 ? x : log(exp(x) + 1.0);
+        float decay = exp(a_neg * sp);
+        float beta = 1.0 / (1.0 + exp(clamp(-bv[tok * NV + h], -80.0, 80.0)));
+        barrier();  // qs, ks written; red free
+        float acc = 0.0;
+        for (uint i = 0u; i < 64u; ++i) {
+            s[i] *= decay;
+            acc += s[i] * ks[r0 + i];
+        }
+        red[t] = acc;
+        barrier();
+        float delta = (qkv[rb + 2u * NK * D + h * D + j] - (red[j] + red[D + j])) * beta;
+        float ov = 0.0;
+        for (uint i = 0u; i < 64u; ++i) {
+            s[i] += ks[r0 + i] * delta;
+            ov += s[i] * qs[r0 + i];
+        }
+        barrier();  // red read by both halves
+        red[t] = ov;
+        barrier();
+        float oj = red[j] + red[D + j];
+        barrier();
+        // gated RMSNorm over the head's 128 outputs
+        red[t] = hi == 0u ? oj * oj : 0.0;
+        barrier();
+        for (uint w = 128u; w > 0u; w >>= 1u) {
+            if (t < w)
+                red[t] += red[t + w];
+            barrier();
+        }
+        if (hi == 0u) {
+            float y = gw * (oj * (1.0 / sqrt(red[0] / float(D) + EPS)));
+            float z = zv[tok * NV * D + h * D + j];
+            o[tok * NV * D + h * D + j] = y * (z / (1.0 + exp(clamp(-z, -80.0, 80.0))));
+        }
+        barrier();  // red, qs, ks are rewritten by the next token
+    }
+    for (uint i = 0u; i < 64u; ++i)
+        sm[sb + (r0 + i) * D + j] = s[i];
+}
