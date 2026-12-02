@@ -71,6 +71,19 @@ std::vector<float> floats(const Constant* c) {
     return c->cast_vector<float>();
 }
 
+// A constant's values as the graph uses them: a real-typed Constant, or a Convert of one to a real type. IRs saved with
+// ov::save_model's default compress_to_fp16=true (and NNCF runs on them) store every f32 constant as f16 followed by a
+// Convert to f32; f16 -> f32 is exact, so the values are those the graph computes. Integer constants (quantized
+// weights, shapes) are returned only when they are not behind a Convert. Null otherwise.
+std::shared_ptr<const Constant> const_value(const Node* n) {
+    if (auto c = ov::as_type<const Constant>(n))
+        return std::static_pointer_cast<const Constant>(c->shared_from_this());
+    if (is(n, "Convert") && n->get_output_element_type(0).is_real())
+        if (auto c = ov::as_type<const Constant>(n->get_input_node_ptr(0)); c && c->get_element_type().is_real())
+            return std::make_shared<Constant>(ov::element::f32, c->get_shape(), c->cast_vector<float>());
+    return nullptr;
+}
+
 using ModuleOf = std::unordered_map<const Node*, std::string>;
 
 // the module whose quantized weight reaches MatMul `mm` (through its dequantize Convert/Multiply)
@@ -145,8 +158,43 @@ bool logits_last_only(const ov::Model& model) {
 
 // The constant a constant-only subgraph evaluates to (OpenVINO's own constant folding, so the values are exactly what
 // the graph computes, e.g. an int8 weight times its f16 scale rounded to f16).
+//
+// OpenVINO's folding skips Converts marked as decompression: the f16 -> f32 Convert of every constant in an IR saved with
+// compress_to_fp16, and the weight-decompression chains NNCF also puts on small f32 constants that feed a MatMul
+// (rotary inv_freq). Constant-only chains of a few elementwise and layout ops are evaluated here instead.
+std::shared_ptr<const Constant> const_eval(const ov::Output<Node>& out, int depth = 0) {
+    if (auto c = ov::util::get_constant_from_source(out))
+        return c;
+    Node* n = out.get_node();
+    static const char* const kFoldable[] = {"Convert", "Multiply", "Subtract", "Add",       "Divide",  "Power",
+                                            "Sqrt",    "Exp",      "Negative", "Reshape",  "Unsqueeze", "Squeeze",
+                                            "Transpose"};
+    bool foldable = false;
+    for (const char* t : kFoldable)
+        foldable |= is(n, t);
+    if (depth > 8 || n->get_input_size() == 0 || !foldable)
+        return nullptr;
+    std::vector<std::shared_ptr<const Constant>> keep;
+    ov::TensorVector ins, outs;
+    for (size_t i = 0; i < n->get_input_size(); ++i) {
+        auto c = const_eval(n->input_value(i), depth + 1);
+        if (!c)
+            return nullptr;
+        keep.push_back(c);
+        ins.emplace_back(c->get_element_type(), c->get_shape(), const_cast<void*>(c->get_data_ptr()));
+    }
+    for (size_t k = 0; k < n->get_output_size(); ++k) {
+        if (n->get_output_partial_shape(k).is_dynamic())
+            return nullptr;
+        outs.emplace_back(n->get_output_element_type(k), n->get_output_shape(k));
+    }
+    if (!n->evaluate(outs, ins))
+        return nullptr;
+    return std::make_shared<Constant>(outs.at(out.get_index()));
+}
+
 std::vector<float> folded(const ov::Output<Node>& out, const std::string& what) {
-    auto c = ov::util::get_constant_from_source(out);
+    auto c = const_eval(out);
     if (!c)
         fail(what + " is not a constant expression");
     return c->cast_vector<float>();
@@ -294,7 +342,8 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
     // ---- 2. norm weights: unnamed f32/f16 constants multiplied into the stream, placed by tracing
     std::map<std::string, std::vector<float>> norms;  // "<n>.attn" / ".ffn" / ".q" / ".k" / ".gnorm" / "final"
     for (const auto& op : ops) {
-        auto c = ov::as_type<const Constant>(op.get());
+        const auto cv = const_value(op.get());  // a Constant, or Convert(Constant f16) in fp16-compressed IRs
+        const Constant* c = cv.get();
         if (!c || (c->get_element_type() != ov::element::f32 && c->get_element_type() != ov::element::f16))
             continue;
         const auto shape = c->get_shape();
@@ -365,7 +414,7 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         Node* b = op->get_input_node_ptr(1);
         if (is(b, "ReduceMean") || is(b, "ReduceSum"))
             std::swap(a, b);
-        auto c = ov::as_type<const Constant>(b);
+        auto c = const_value(b);
         if (!c || ov::shape_size(c->get_shape()) != 1)
             continue;
         if (is(a, "ReduceMean"))
@@ -597,15 +646,17 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         rope_mm = mms[0];
         // inv_freq as the graph computes it (the int8 export even quantizes it: an i8 constant times an f16 scale)
         for (size_t i = 0; i < 2; ++i) {
-            auto c = ov::util::get_constant_from_source(rope_mm->input_value(i));
+            auto c = const_eval(rope_mm->input_value(i));
             if (!c || !c->get_element_type().is_real() || ov::shape_size(c->get_shape()) < 2 ||
                 ov::shape_size(c->get_shape()) != *std::max_element(c->get_shape().begin(), c->get_shape().end()))
                 continue;
             auto v = c->cast_vector<double>();
             const size_t k = v.size() - 1;
-            bool decreasing = true;
+            // non-increasing: when NNCF quantizes inv_freq (it feeds a MatMul) to int8 with an f16 scale, the
+            // smallest frequencies round to equal values; the graph computes with those, so the tables use them too
+            bool decreasing = v[k] < v[0];
             for (size_t j = 1; j < v.size(); ++j)
-                decreasing &= v[j] < v[j - 1];
+                decreasing &= v[j] <= v[j - 1];
             if (std::fabs(v[0] - 1.0) < 1e-2 && v[k] > 0 && decreasing) {
                 L.inv_freq = c->cast_vector<float>();
                 inv_freq_node = rope_mm->get_input_node_ptr(i);
@@ -680,8 +731,8 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
                 fail(la + ": the conv window (conv state + new columns) does not feed one GroupConvolution and the "
                           "conv state's Assign");
             {
-                auto start = ov::util::get_constant_from_source(keep->input_value(1));
-                auto axis = ov::util::get_constant_from_source(keep->input_value(4));
+                auto start = const_eval(keep->input_value(1));
+                auto axis = const_eval(keep->input_value(4));
                 if (!start || !axis || start->cast_vector<int64_t>() != std::vector<int64_t>{-hp.conv_k} ||
                     axis->cast_vector<int64_t>() != std::vector<int64_t>{2})
                     fail(la + ": the new conv state is not the window's last " + std::to_string(hp.conv_k) +
@@ -709,7 +760,7 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
             check_no_const_arith(gc, la + " conv");
             Node* tr2 = only_consumer(sw, "Transpose", la + " conv SiLU");
             Node* split = only_consumer(tr2, "VariadicSplit", la + " conv SiLU");
-            auto lens = ov::util::get_constant_from_source(split->input_value(2));
+            auto lens = const_eval(split->input_value(2));
             if (!lens || lens->cast_vector<int64_t>() != std::vector<int64_t>{NK * DK, NK * DK, NV * DV})
                 fail(la + ": the conv output is not split into q, k, v of " + std::to_string(NK * DK) + ", " +
                      std::to_string(NK * DK) + ", " + std::to_string(NV * DV));
@@ -839,9 +890,10 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
                 if (ok) {
                     Node* c0 = wn->get_input_node_ptr(0);
                     Node* rn = wn->get_input_node_ptr(1);
-                    if (!ov::as_type<const Constant>(c0))
+                    if (!const_value(c0))
                         std::swap(c0, rn);
-                    ok = ov::as_type<const Constant>(c0) && floats(ov::as_type<const Constant>(c0)) == ly.gnorm &&
+                    auto gw = const_value(c0);
+                    ok = gw && floats(gw.get()) == ly.gnorm &&
                          is(rn, "Multiply") && is(rn->get_input_node_ptr(1), "Divide") &&
                          reaches(rn->get_input_node_ptr(1), rn->get_input_node_ptr(0), 6) >= 0;
                 }
@@ -978,7 +1030,7 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         ++n_sdpa;
         float s = 1.0f / std::sqrt(float(HD));
         if (op->get_input_size() >= 5) {
-            auto c = ov::as_type<const Constant>(op->get_input_node_ptr(4));
+            auto c = const_value(op->get_input_node_ptr(4));
             if (!c || ov::shape_size(c->get_shape()) != 1)
                 fail("the ScaledDotProductAttention scale is not a scalar constant");
             s = c->cast_vector<float>()[0];
@@ -1225,7 +1277,8 @@ Lowered lower(const ov::Model& model) {
     std::map<std::string, std::vector<float>> norms;  // "<layer>.attn" / ".ffn" / ".q" / ".k" / "final"
     int64_t head_dim = 0;
     for (const auto& op : ops) {
-        auto c = ov::as_type<const Constant>(op.get());
+        const auto cv = const_value(op.get());  // a Constant, or Convert(Constant f16) in fp16-compressed IRs
+        const Constant* c = cv.get();
         if (!c || (c->get_element_type() != ov::element::f32 && c->get_element_type() != ov::element::f16))
             continue;
         const auto shape = c->get_shape();
@@ -1318,7 +1371,7 @@ Lowered lower(const ov::Model& model) {
         Node* b = op->get_input_node_ptr(1);
         if (is(b, "ReduceMean"))
             std::swap(a, b);
-        auto c = ov::as_type<const Constant>(b);
+        auto c = const_value(b);
         if (is(a, "ReduceMean") && c && ov::shape_size(c->get_shape()) == 1)
             eps.push_back(c->cast_vector<double>()[0]);
     }
@@ -1367,7 +1420,7 @@ Lowered lower(const ov::Model& model) {
         ++n_sdpa;
         float s = 1.0f / std::sqrt(float(head_dim));
         if (op->get_input_size() >= 5) {
-            auto c = ov::as_type<const Constant>(op->get_input_node_ptr(4));
+            auto c = const_value(op->get_input_node_ptr(4));
             if (!c || ov::shape_size(c->get_shape()) != 1)
                 fail("the ScaledDotProductAttention scale is not a scalar constant");
             s = c->cast_vector<float>()[0];
