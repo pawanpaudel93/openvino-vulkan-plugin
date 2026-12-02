@@ -37,6 +37,11 @@ std::string mib(VkDeviceSize b) {
 // (README "Measured performance").
 constexpr uint32_t kChunk = 256;
 
+// Decode steps at positions below this use the single-pass attention (one workgroup per query head); from here on the
+// split attention. The split's extra dispatch and barrier per layer cost more than they save while the cache is short
+// (measured in a browser, README "Measured performance").
+constexpr uint32_t kSplitFrom = 256;
+
 }  // namespace
 
 Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
@@ -221,6 +226,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const vkrt::Kernel& k_mv = d.kernel("matvec");
     const vkrt::Kernel& k_gu = d.kernel("gateup");
     const vkrt::Kernel& k_rope = d.kernel("qkrope");
+    const vkrt::Kernel& k_attn1 = d.kernel("attn");
     const vkrt::Kernel& k_attn = d.kernel("attn_split");
     const vkrt::Kernel& k_merge = d.kernel("attn_merge");
     // attention partials, reused by every layer (the merge reads them before the next layer's split writes them)
@@ -320,6 +326,29 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     m_full = std::make_unique<vkrt::Program>(d, m_step, ds, &m_logits);
     std::vector<Dispatch> pre(ds.begin(), ds.begin() + n_prefill);
     m_prefill = std::make_unique<vkrt::Program>(d, m_step, pre, nullptr);
+    // the same two programs for short caches: each layer's attn_split + attn_merge pair becomes one attn dispatch
+    // reading the same q and K/V cache and writing the merge's output
+    std::vector<Dispatch> ds1;
+    size_t n_prefill1 = 0;
+    for (size_t i = 0; i < ds.size(); ++i) {
+        if (i == n_prefill)
+            n_prefill1 = ds1.size();
+        if (ds[i].kernel == &k_attn) {
+            Dispatch a = ds[i];
+            a.kernel = &k_attn1;
+            a.params.u[3] = a.params.u[4] = 0;
+            a.storage = {ds[i].storage[0], ds[i].storage[1], ds[i].storage[2], ds[i + 1].storage[1]};
+            a.groups = NH;
+            a.barrier_after = true;
+            ds1.push_back(a);
+            ++i;  // the merge
+        } else {
+            ds1.push_back(ds[i]);
+        }
+    }
+    m_full1 = std::make_unique<vkrt::Program>(d, m_step, ds1, &m_logits);
+    std::vector<Dispatch> pre1(ds1.begin(), ds1.begin() + n_prefill1);
+    m_prefill1 = std::make_unique<vkrt::Program>(d, m_step, pre1, nullptr);
 
     // ---- batched prefill: the same layers for a chunk of up to T prompt tokens, recorded once. Its own activation
     // buffers ([T][...]); only the weights and the KV cache are shared with the decode programs.
@@ -423,7 +452,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
       << slabs.size() << " buffers (embedding/lm_head in " << embed_parts.size() << " parts), KV cache f16 "
       << mib(2 * kv_bytes * hp.layers) << ", other " << mib(other) << ", logits " << mib(m_logits.size)
       << "; decode step = 1 command buffer, " << m_full->n_dispatches() << " dispatches, " << m_full->n_barriers()
-      << " barriers (prefill variant " << m_prefill->n_dispatches() << "); ";
+      << " barriers (prefill variant " << m_prefill->n_dispatches() << "; below position " << kSplitFrom
+      << " single-pass attention: " << m_full1->n_dispatches() << " dispatches); ";
     if (m_chunk)
         s << "batched prefill: " << m_chunk << " tokens per run, " << m_pf_chunk->n_dispatches() << " dispatches, "
           << m_pf_chunk->n_barriers() << " barriers; ";
@@ -441,6 +471,8 @@ Engine::~Engine() {
 void Engine::release() {
     m_full.reset();
     m_prefill.reset();
+    m_full1.reset();
+    m_prefill1.reset();
     m_pf_chunk.reset();
     m_pf_logits.reset();
     if (m_dev) {
@@ -461,7 +493,9 @@ void Engine::step(int32_t token, uint32_t pos, float* logits) {
     if (pos >= m_n_ctx)
         throw std::runtime_error("VULKAN: position " + std::to_string(pos) + " >= n_ctx " + std::to_string(m_n_ctx) +
                                  " (set property VULKAN_N_CTX)");
-    run(logits ? *m_full : *m_prefill, vkrt::Step{uint32_t(token), pos, 0, 0}, logits);
+    const bool split = pos >= kSplitFrom;
+    run(logits ? *(split ? m_full : m_full1) : *(split ? m_prefill : m_prefill1), vkrt::Step{uint32_t(token), pos, 0, 0},
+        logits);
     ++timing.tokens;
 }
 

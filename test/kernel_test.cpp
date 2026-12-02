@@ -258,8 +258,10 @@ void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx,
 }
 
 // Split attention (attn_split + attn_merge) as the engine records it, at one position. `splits` > 0 overrides the
-// plan's split count (to check the merge with 1 split and uneven tile-to-split assignments).
-void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos, uint32_t splits = 0) {
+// plan's split count (to check the merge with 1 split and uneven tile-to-split assignments). `single`: the
+// single-pass attn kernel the engine uses below kSplitFrom instead.
+void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos, uint32_t splits = 0,
+               bool single = false) {
     auto q = randf(nh * hd, -1, 1);
     std::vector<uint16_t> kc(size_t(n_ctx) * nkv * hd), vc(kc.size());
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -286,7 +288,16 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
     m.params = d.params;
     m.storage = {{bp}, {bo}};
     m.groups = nh;
-    c.run({d, m}, 0, pos);
+    if (single) {
+        Dispatch a;
+        a.kernel = &c.dev.kernel("attn");
+        a.params.u[0] = hd, a.params.u[1] = nh, a.params.u[2] = nkv, a.params.f[0] = scale;
+        a.storage = {{bq}, {bk}, {bv}, {bo}};
+        a.groups = nh;
+        c.run({a}, 0, pos);
+    } else {
+        c.run({d, m}, 0, pos);
+    }
     std::vector<double> want;
     const uint32_t L = pos + 1;
     for (uint32_t h = 0; h < nh; ++h) {
@@ -311,7 +322,8 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
         }
     }
     const std::string name = "attention hd" + std::to_string(hd) + " " + std::to_string(nh) + "/" +
-                             std::to_string(nkv) + " kv_len " + std::to_string(L) + " ns " + std::to_string(ap.splits);
+                             std::to_string(nkv) + " kv_len " + std::to_string(L) +
+                             (single ? std::string(" single-pass") : " ns " + std::to_string(ap.splits));
     report(name.c_str(), c.get<float>(bo, nh * hd), want, 1e-5);
 }
 
@@ -665,11 +677,16 @@ int main() {
         test_attn(c, 128, 40, 8, 1024, 900);      // 5 query heads per KV head: head groups of 4 and 1
         test_attn(c, 128, 8, 8, 1024, 900);       // no GQA
         test_attn(c, 128, 16, 8, 1000, 999);      // n_ctx not a multiple of the tile
+        // the single-pass kernel (decode below kSplitFrom), across its 256-key chunk edge and beyond
+        for (uint32_t pos : {0u, 1u, 200u, 255u, 256u, 700u})
+            test_attn(c, 128, 16, 8, 4096, pos, 0, true);
         // the other head sizes the kernels support (256 % (head_dim / 2) == 0)
         test_qkrope(c, 64, 8, 4, 64, 21);
         test_qkrope(c, 256, 8, 2, 64, 33);
         test_attn(c, 64, 8, 4, 1024, 300);
         test_attn(c, 256, 8, 2, 1024, 300);
+        test_attn(c, 64, 8, 4, 1024, 255, 0, true);
+        test_attn(c, 256, 8, 2, 1024, 255, 0, true);
         for (uint32_t pos : {0u, 255u, 256u, 257u, 2857u, 4095u}) {
             test_attn(c, 64, 8, 4, 4096, pos);
             test_attn(c, 256, 8, 2, 4096, pos);

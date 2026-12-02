@@ -23,6 +23,9 @@ const uint32_t kSpvGateup[] = {
 const uint32_t kSpvQkrope[] = {
 #include "qkrope.spv.inc"
 };
+const uint32_t kSpvAttn[] = {
+#include "attn.spv.inc"
+};
 const uint32_t kSpvAttnSplit[] = {
 #include "attn_split.spv.inc"
 };
@@ -61,8 +64,8 @@ struct Embedded {
 const Embedded kEmbedded[] = {
     {"embed", kSpvEmbed, sizeof kSpvEmbed, 3},       {"rmsnorm", kSpvRmsnorm, sizeof kSpvRmsnorm, 3},
     {"matvec", kSpvMatvec, sizeof kSpvMatvec, 4},    {"gateup", kSpvGateup, sizeof kSpvGateup, 5},
-    {"qkrope", kSpvQkrope, sizeof kSpvQkrope, 7},    {"attn_split", kSpvAttnSplit, sizeof kSpvAttnSplit, 4},
-    {"attn_merge", kSpvAttnMerge, sizeof kSpvAttnMerge, 2},
+    {"qkrope", kSpvQkrope, sizeof kSpvQkrope, 7},    {"attn", kSpvAttn, sizeof kSpvAttn, 4},
+    {"attn_split", kSpvAttnSplit, sizeof kSpvAttnSplit, 4}, {"attn_merge", kSpvAttnMerge, sizeof kSpvAttnMerge, 2},
     {"matvec_q4", kSpvMatvecQ4, sizeof kSpvMatvecQ4, 4}, {"gateup_mix", kSpvGateupMix, sizeof kSpvGateupMix, 5},
     {"pf_embed", kSpvPfEmbed, sizeof kSpvPfEmbed, 4},    {"pf_rmsnorm", kSpvPfRmsnorm, sizeof kSpvPfRmsnorm, 3},
     {"pf_mm", kSpvPfMm, sizeof kSpvPfMm, 4},             {"pf_qkrope", kSpvPfQkrope, sizeof kSpvPfQkrope, 7},

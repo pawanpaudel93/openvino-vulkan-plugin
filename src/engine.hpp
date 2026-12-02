@@ -55,7 +55,8 @@ private:
     std::unique_ptr<vkrt::Device> m_dev;
     std::deque<vkrt::Buffer> m_buffers;  // all but step/logits; a deque so Range pointers stay valid
     vkrt::Buffer m_step, m_logits;
-    std::unique_ptr<vkrt::Program> m_full, m_prefill;
+    std::unique_ptr<vkrt::Program> m_full, m_prefill;    // split attention (positions >= kSplitFrom)
+    std::unique_ptr<vkrt::Program> m_full1, m_prefill1;  // single-pass attention (positions below)
     // batched prefill: the chunk's token ids (host-visible), the chunk program and the one-row logits program
     uint32_t m_chunk = 0;
     bool m_int4 = false;
