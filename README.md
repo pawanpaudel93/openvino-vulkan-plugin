@@ -23,8 +23,9 @@ It works with OpenVINO GenAI unchanged: `ov::genai::LLMPipeline(model_dir, "VULK
 - Batch 1, greedy or sampled decoding done by the caller (GenAI); no beam search.
 
 Kernels: embedding gather, RMSNorm, int8 matvec, int4 group matvec (both with a fused residual add), fused
-gate/up/SwiGLU (int8, int4 or mixed), fused q/k-norm + RoPE + KV-cache store, and decode attention split over the
-keys (f32 accumulation, f16 KV cache). Attention runs in two passes: many workgroups each take tiles of cached keys
+gate/up/SwiGLU (int8, int4 or mixed), fused q/k-norm + RoPE + KV-cache store, and decode attention (f32 accumulation, f16
+KV cache) in two forms. Below position 256 (`kSplitFrom` in `src/engine.cpp`) one workgroup per query head walks
+every cached key in a single pass. From position 256 on the attention is split over the keys, in two passes: many workgroups each take tiles of cached keys
 for the query heads of one KV head (GQA heads share one read of K and V) and write a partial online-softmax result,
 then one workgroup per query head merges the partials. The split count is fixed when the step is recorded (about 256
 workgroups for the model, at most one per 32-key tile of `n_ctx` for head_dim 128); splits with no keys yet exit at
@@ -57,12 +58,13 @@ kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), an
   at `compile_model` before any weight is uploaded.
 - Inputs: `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx` must
   be all zeros. Starting `position_ids` below the cached length rewinds the cache. Starting above it is an error.
-- Prefill: an `infer()` runs its tokens in chunks of up to 256 tokens, one submit each, while at least 96 tokens
-  remain; each chunk is followed by the final norm + lm_head as one more submit per row whose logits are returned (only
+- Prefill: an `infer()` runs its tokens in chunks of up to 256 tokens, one submit each, while at least 240 tokens
+  remain (with int4 weights, only from position 1,024 on); each chunk is followed by the final norm + lm_head as one more submit per row whose logits are returned (only
   the last row when the logits are sliced to the last position, as GenAI does; every row otherwise, which costs one
-  submit per prompt token). Fewer than 96 tokens (a short prompt, the remainder after the chunks, every decode step)
-  run the decode step once per token, which is faster at that length. Both numbers are fixed (`kChunk` in
-  `src/engine.cpp`, `kMinBatched` in `src/plugin.cpp`) and were chosen by measurement (see "Measured performance").
+  submit per prompt token). Everything else (a short prompt, the remainder after the chunks, int4 positions below
+  1,024, every decode step) runs the decode step once per token, which is faster there. The numbers are fixed
+  (`kChunk` and `kSplitFrom` in `src/engine.cpp`, `kMinBatched` and `kMinBatchedPosInt4` in `src/plugin.cpp`) and
+  were chosen by measurement (see "Measured performance").
 - Logits: `[1, 1, vocab]` when the model's logits are sliced to the last position (as GenAI does), else
   `[1, n, vocab]` with every row computed.
 - KV-cache state: `reset()` works. `get_state()` returns a **zero-filled** tensor of the variable's shape and cached
@@ -83,7 +85,8 @@ kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), an
 ## How it was verified
 
 1. **Kernel unit tests** (`kernel_test`): every kernel against a double-precision CPU reference on random tensors.
-   This includes the 2D dispatch grid, row-part embedding, the f16 KV store, split attention over 1 to 4096 positions
+   This includes the 2D dispatch grid, row-part embedding, the f16 KV store, single-pass attention over 1 to 701
+   positions, split attention over 1 to 4096 positions
    (tile and split edges, one split, uneven splits, 1 to 8 query heads per KV head, `n_ctx` not a multiple of the
    tile), int4 g32/g64/g128 plus mixed int8/int4 gate/up, and head_dim 64, 128 and 256. The prefill kernels are
    checked the same way with full, partial and single-token chunks, chunks starting at 0, mid-cache and near position
@@ -131,10 +134,18 @@ kernel, storage bindings ≤ 128 MiB (the embedding is split into row parts), an
     64 tokens 14.6 s / 5.45 s; 128 tokens 9.5 s / 3.43 s; **256 tokens 8.6-8.9 s / 3.24 s** (v0.1.0: 20.7 s / 5.05 s).
     Small chunks launch too few matmul and attention workgroups to fill the GPU, hence the chunk size of 256. Same
     answers in every run; decode is unchanged (about 10.5 ms/token near position 2,860).
-  - A chunk costs about the same for any token count up to 256, so short prompts are faster one token per submit.
-    Time to first text in the page's chat, one token per submit vs one 256-token chunk: 24 tokens 0.16 vs 0.41 s,
-    21 tokens 0.16 vs 0.36 s, 58 tokens 0.26 vs 0.36 s, 88 tokens 0.36 vs 0.41 s, 281 tokens 0.96 vs 1.08 s (a full
-    chunk plus a 25-token chunk). Hence runs shorter than 96 tokens take the per-token path.
+  - A chunk's matmuls cost about as much per 64-token tile as 64 decode steps (about 3.0 ms/token int8, 2.5 int4 at
+    short context), so a chunk only wins when it is nearly full (from about 225 tokens, int8) or deep in the cache,
+    where a decode step's attention costs more. int4 decode steps are cheaper while int4 chunks are not, so int4
+    chunks start at position 1,024. The split attention's second dispatch and barrier per layer cost more than they
+    save while the cache is short, so decode steps below position 256 use the single-pass attention.
+  - Sweep against v0.1.0 (3 runs per build, medians, Qwen3-0.6B, `VULKAN_N_CTX=4096`; prefill ms from
+    `OV_VULKAN_VERBOSE`): every cell within v0.1.0 + max(5%, 30 ms), same answers. int8 prompts of 21-200 tokens
+    0.95-1.10x v0.1.0's time (per-token path, as v0.1.0; the largest gap is +7 ms), 255 tokens 756 → 697 ms, 600
+    2,168 → 1,717 ms, 1,118 4,901 → 3,353 ms, 2,000 11,685 → 6,203 ms, 2,858 20,685 → 9,299 ms. int4 24-281 tokens
+    0.83-0.99x, 1,118 4,632 → 4,025 ms, 2,000 11,205 → 7,046 ms, 2,858 20,010 → 10,042 ms. Decode of a 128-token
+    answer after a 600-token prompt: int8 10.4 → 8.6 ms/token, int4 9.3 → 8.4; after a 31-token prompt unchanged
+    (7.5-7.8).
   - Split attention is *slower* on lavapipe (below) at long context (prompt 875 s → 1,165 s, decode at about position
     2,870 about 354 → 581 ms/token): its barriers are costly on a CPU, so lavapipe timings don't predict GPU speed.
 - **lavapipe / llvmpipe** (Mesa's *software* rasterizer running on the CPU: not GPU speed, and it varies with host
