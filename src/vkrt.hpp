@@ -16,9 +16,13 @@
 
 namespace vkrt {
 
-// The largest range bound to one storage binding. WebGPU's default maxStorageBufferBindingSize (what kwvk exposes in
-// the browser) is 128 MiB, so weights are packed into buffers no larger than this even where the driver allows more.
+// Weights are packed into slab buffers of at most this size (WebGPU's default maxStorageBufferBindingSize), even
+// where the device allows more, and the batched prefill's activation buffers stay within it too.
 constexpr VkDeviceSize kMaxBinding = 128ull << 20;
+// The cap on Device::max_binding(): a buffer that can't be split (the weight scales, the norm weights, one layer's K
+// or V cache) may be bound whole up to this size where the device allows it. kwvk requests the adapter's own limits,
+// so a browser GPU can allow far more than 128 MiB (4 GiB on an Apple M4 Max in Chromium).
+constexpr VkDeviceSize kMaxWideBinding = 1ull << 30;
 // The most storage buffers one kernel binds (qkrope.comp: 7); devices must allow this many per stage.
 constexpr uint32_t kMaxStorageBindings = 7;
 // The most workgroup shared memory one kernel uses (attn_split.comp: 2304 + 512 + 256 + 256 words); devices must
@@ -121,6 +125,9 @@ public:
     const VkPhysicalDeviceProperties& props() const { return m_props; }
     std::string description() const;
     VkDeviceSize storage_align() const;
+    // the largest range one storage binding may have: maxStorageBufferRange, at least kMaxBinding and at most
+    // kMaxWideBinding
+    VkDeviceSize max_binding() const;
     VkDeviceSize uniform_align() const;
     VkDeviceSize allocated_bytes() const { return m_allocated; }
     // the size of the largest device-local memory heap (the largest heap when none is device-local)

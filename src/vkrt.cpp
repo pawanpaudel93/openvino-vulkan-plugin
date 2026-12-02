@@ -264,6 +264,11 @@ VkDeviceSize Device::storage_align() const {
     return std::max<VkDeviceSize>(256, m_props.limits.minStorageBufferOffsetAlignment);
 }
 
+VkDeviceSize Device::max_binding() const {
+    return std::min<VkDeviceSize>(kMaxWideBinding,
+                                  std::max<VkDeviceSize>(kMaxBinding, m_props.limits.maxStorageBufferRange));
+}
+
 VkDeviceSize Device::uniform_align() const {
     return std::max<VkDeviceSize>(256, m_props.limits.minUniformBufferOffsetAlignment);
 }
@@ -518,7 +523,7 @@ void Program::init(const Buffer& step, const std::vector<Dispatch>& ds, const Bu
             if (!r.buf || !r.buf->buf)
                 throw std::runtime_error("VULKAN: dispatch of " + ds[i].kernel->name + " has an unset binding");
             const VkDeviceSize size = r.size ? r.size : r.buf->size - r.off;
-            if (r.off % dev.storage_align() || size > kMaxBinding)
+            if (r.off % dev.storage_align() || size > dev.max_binding())
                 throw std::runtime_error("VULKAN: bad binding range for " + r.buf->name);
             bi[2 + j] = {r.buf->buf, r.off, size};
         }

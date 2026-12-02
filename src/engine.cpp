@@ -65,6 +65,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     Device& d = *m_dev;
     const VkDeviceSize align = d.storage_align();
     const VkDeviceSize max_bind = std::min<VkDeviceSize>(vkrt::kMaxBinding, d.props().limits.maxStorageBufferRange);
+    const VkDeviceSize wide_bind = std::min<VkDeviceSize>(d.max_binding(), d.props().limits.maxStorageBufferRange);
     const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     auto make = [&](const std::string& name, VkDeviceSize size) -> const Buffer* {
         m_buffers.push_back(d.create_buffer(name, size, Device::Mem::DeviceLocal, storage));
@@ -147,12 +148,12 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                    NKV = uint32_t(hp.n_kv), F = uint32_t(hp.ffn);
     const uint32_t half = uint32_t(hp.head_dim / 2);
     const VkDeviceSize kv_bytes = VkDeviceSize(n_ctx) * NKV * HD * 2;  // per layer, K or V, f16 [n_ctx][n_kv][hd]
-    if (kv_bytes > max_bind)
+    if (kv_bytes > wide_bind)
         throw std::runtime_error("VULKAN: KV cache of one layer (" + mib(kv_bytes) +
-                                 ") exceeds one storage binding (" + mib(max_bind) + "); lower VULKAN_N_CTX");
-    if (VkDeviceSize(scales.size()) * 4 > max_bind || VkDeviceSize(norms.size()) * 4 > max_bind)
+                                 ") exceeds one storage binding (" + mib(wide_bind) + "); lower VULKAN_N_CTX");
+    if (VkDeviceSize(scales.size()) * 4 > wide_bind || VkDeviceSize(norms.size()) * 4 > wide_bind)
         throw std::runtime_error("VULKAN: the weight scales (" + mib(VkDeviceSize(scales.size()) * 4) +
-                                 ") or norm weights exceed one storage binding (" + mib(max_bind) + ")");
+                                 ") or norm weights exceed one storage binding (" + mib(wide_bind) + ")");
     const vkrt::AttnPlan ap = vkrt::attn_plan(HD, NH, NKV, n_ctx);
     // Batched prefill (pf_attn.comp needs head_dim % 8 == 0): activations for a chunk of T tokens, each buffer
     // within one storage binding; T shrinks for very wide models.
