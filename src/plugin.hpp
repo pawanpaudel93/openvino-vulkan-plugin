@@ -86,7 +86,8 @@ public:
     Config m_cfg;
     std::string m_name;
     bool m_last_only = false;
-    bool m_hybrid = false;                       // RoPE positions come from the cached length, not position_ids
+    bool m_hybrid = false;                       // Gated DeltaNet model: the recurrent states cannot be rewound
+    bool m_pos_from_ids = false;                 // hybrid: the graph's RoPE reads position_ids (else the cached length)
     std::map<std::string, StateVar> m_state_of;  // hybrid: variable id -> what it holds
     int64_t m_vocab = 0;
     int m_ids = -1, m_pos = -1, m_beam = -1, m_mask = -1;  // input indices; -1 = the model has no such input

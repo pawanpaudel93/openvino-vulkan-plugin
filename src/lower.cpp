@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -20,6 +21,7 @@
 #include "openvino/core/validation_util.hpp"  // dev API: ov::util::get_constant_from_source
 #include "openvino/op/constant.hpp"
 #include "openvino/op/group_conv.hpp"
+#include "openvino/op/util/gather_base.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/util/read_value_base.hpp"
@@ -157,16 +159,28 @@ bool logits_last_only(const ov::Model& model) {
 
 // ---------------------------------------------------------------- hybrid (Qwen3.5) lowering
 
-// The constant a constant-only subgraph evaluates to (OpenVINO's own constant folding, so the values are exactly what
-// the graph computes, e.g. an int8 weight times its f16 scale rounded to f16).
+// The constant a constant-only subgraph evaluates to (OpenVINO's own constant folding, in the graph's element types).
 //
 // OpenVINO's folding skips Converts marked as decompression: the f16 -> f32 Convert of every constant in an IR saved with
 // compress_to_fp16, and the weight-decompression chains NNCF also puts on small f32 constants that feed a MatMul
 // (rotary inv_freq). Constant-only chains of a few elementwise and layout ops are evaluated here instead.
-std::shared_ptr<const Constant> const_eval(const ov::Output<Node>& out, int depth = 0) {
-    if (auto c = ov::util::get_constant_from_source(out))
-        return c;
+//
+// widen_f32: evaluate every real-typed value in f32 instead (a Convert to f16 becomes a Convert to f32, f16 constants are
+// widened first). That is what the CPU plugin computes for a weight-decompression chain (i8 -> f16 times an f16 scale
+// is multiplied in f32, not rounded to f16). Measured on Qwen3.5-0.8B int8: with f16 rounding the rotary inv_freq
+// puts cos at position 4095 off CPU's by up to 0.54, and the conv weights put the first DeltaNet layers' states 2e-4
+// (relative) off CPU's; in f32 they agree to 3e-8 and 3.5e-6.
+std::shared_ptr<const Constant> const_eval(const ov::Output<Node>& out, int depth = 0, bool widen_f32 = false) {
     Node* n = out.get_node();
+    if (widen_f32) {
+        if (auto c = ov::as_type<const Constant>(n)) {
+            if (!c->get_element_type().is_real() || c->get_element_type() == ov::element::f32)
+                return std::static_pointer_cast<const Constant>(c->shared_from_this());
+            return std::make_shared<Constant>(ov::element::f32, c->get_shape(), c->cast_vector<float>());
+        }
+    } else if (auto c = ov::util::get_constant_from_source(out)) {
+        return c;
+    }
     static const char* const kFoldable[] = {"Convert", "Multiply", "Subtract", "Add",       "Divide",  "Power",
                                             "Sqrt",    "Exp",      "Negative", "Reshape",  "Unsqueeze", "Squeeze",
                                             "Transpose"};
@@ -178,7 +192,7 @@ std::shared_ptr<const Constant> const_eval(const ov::Output<Node>& out, int dept
     std::vector<std::shared_ptr<const Constant>> keep;
     ov::TensorVector ins, outs;
     for (size_t i = 0; i < n->get_input_size(); ++i) {
-        auto c = const_eval(n->input_value(i), depth + 1);
+        auto c = const_eval(n->input_value(i), depth + 1, widen_f32);
         if (!c)
             return nullptr;
         keep.push_back(c);
@@ -187,15 +201,20 @@ std::shared_ptr<const Constant> const_eval(const ov::Output<Node>& out, int dept
     for (size_t k = 0; k < n->get_output_size(); ++k) {
         if (n->get_output_partial_shape(k).is_dynamic())
             return nullptr;
-        outs.emplace_back(n->get_output_element_type(k), n->get_output_shape(k));
+        const auto et = n->get_output_element_type(k);
+        outs.emplace_back(widen_f32 && et.is_real() ? ov::element::f32 : et, n->get_output_shape(k));
     }
     if (!n->evaluate(outs, ins))
         return nullptr;
     return std::make_shared<Constant>(outs.at(out.get_index()));
 }
 
+// A constant expression's values as the CPU plugin computes them: in f32 (const_eval's widen_f32) when the chain is one
+// const_eval evaluates itself, else OpenVINO's own folding.
 std::vector<float> folded(const ov::Output<Node>& out, const std::string& what) {
-    auto c = const_eval(out);
+    auto c = const_eval(out, 0, true);
+    if (!c)
+        c = const_eval(out);
     if (!c)
         fail(what + " is not a constant expression");
     return c->cast_vector<float>();
@@ -617,6 +636,14 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
     const int64_t H = hp.hidden, HD = hp.head_dim, NH = hp.n_head, NKV = hp.n_kv;
     const int64_t NK = hp.lin_nk, NV = hp.lin_nv, DK = hp.lin_dk, DV = hp.lin_dv;
     const int64_t C = 2 * NK * DK + NV * DV;
+    // the DeltaNet kernel limits, checked before step 8 relies on them (the head repeat divides by NV / NK)
+    if (DK != 128 || DV != 128)
+        fail("linear_attn head dims " + std::to_string(DK) + "/" + std::to_string(DV) +
+             " unsupported (deltanet.comp handles 128 x 128 states)");
+    if (NK <= 0 || NV % NK)
+        fail("linear_attn value heads " + std::to_string(NV) + " not a multiple of key heads " + std::to_string(NK));
+    if (hp.conv_k < 2 || hp.conv_k > 8)
+        fail("conv kernel size " + std::to_string(hp.conv_k) + " unsupported (2..8)");
 
     // ---- 7. rotary embedding: inv_freq (rot_dim/2 values) feeding Sin/Cos through the mrope section copies
     const Node* inv_freq_node = nullptr;
@@ -653,7 +680,7 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         rope_mm = mms[0];
         // inv_freq as the graph computes it (the int8 export even quantizes it: an i8 constant times an f16 scale)
         for (size_t i = 0; i < 2; ++i) {
-            auto c = const_eval(rope_mm->input_value(i));
+            auto c = const_eval(rope_mm->input_value(i), 0, true);  // in f32, as the CPU plugin computes it
             if (!c || !c->get_element_type().is_real() || ov::shape_size(c->get_shape()) < 2 ||
                 ov::shape_size(c->get_shape()) != *std::max_element(c->get_shape().begin(), c->get_shape().end()))
                 continue;
@@ -682,6 +709,62 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         if (!is(t, "Broadcast") || row.rank().is_dynamic() || row.size() != 3 || row[0] != 1 || row[1] != 1)
             fail("the rotary positions are not one position row broadcast to every mrope section (vision positions "
                  "are not supported)");
+        // the row: either the cached length + arange(new tokens), computed in the graph (optimum-intel's text-only
+        // export; positions then continue the cache whatever position_ids says), or the position_ids input through
+        // shape/type-only ops (the plugin then requires position_ids to continue the cache). Anything else is refused.
+        auto skip_layout = [](const Node* x) {
+            while (is(x, "Reshape") || is(x, "Convert") || is(x, "Unsqueeze") || is(x, "Squeeze"))
+                x = x->get_input_node_ptr(0);
+            return x;
+        };
+        auto is_param = [](const Node* x, const char* name) {
+            if (!is(x, "Parameter"))
+                return false;
+            const auto& names = x->output(0).get_names();
+            return x->get_friendly_name() == name || names.count(name) > 0;
+        };
+        const Node* src = skip_layout(t->get_input_node_ptr(0));
+        const Node* pos_src = src;
+        while (is(pos_src, "Transpose"))
+            pos_src = skip_layout(pos_src->get_input_node_ptr(0));
+        // dim `d` of a tensor: Gather(ShapeOf(x), d, axis 0)
+        auto dim_of = [&](const Node* g, int64_t d) -> const Node* {
+            if (!is(g, "Gather"))
+                return nullptr;
+            auto idx = const_eval(g->input_value(1));
+            auto ax = const_eval(g->input_value(2));
+            const Node* so = g->get_input_node_ptr(0);
+            if (!idx || !ax || idx->cast_vector<int64_t>() != std::vector<int64_t>{d} ||
+                ax->cast_vector<int64_t>() != std::vector<int64_t>{0} || !is(so, "ShapeOf"))
+                return nullptr;
+            return so->get_input_node_ptr(0);
+        };
+        bool cached = false;
+        if (is(src, "Add") && src->get_input_size() == 2) {
+            for (size_t i = 0; i < 2 && !cached; ++i) {
+                const Node* r = skip_layout(src->get_input_node_ptr(i));
+                const Node* len = skip_layout(src->get_input_node_ptr(1 - i));
+                if (!is(r, "Range") || r->get_input_size() != 3)
+                    continue;
+                auto start = const_eval(r->input_value(0));
+                auto step = const_eval(r->input_value(2));
+                const Node* ids = dim_of(skip_layout(r->get_input_node_ptr(1)), 1);
+                const Node* kv = dim_of(len, 2);
+                while (kv && is(kv, "Gather"))  // the beam_idx reorder
+                    kv = kv->get_input_node_ptr(0);
+                cached = start && step && start->cast_vector<int64_t>() == std::vector<int64_t>{0} &&
+                         step->cast_vector<int64_t>() == std::vector<int64_t>{1} && ids &&
+                         is_param(skip_layout(ids), "input_ids") && kv && state_of.count(kv) &&
+                         (L.states[state_of.at(kv)].kind == StateVar::Kind::Key ||
+                          L.states[state_of.at(kv)].kind == StateVar::Kind::Value);
+            }
+        }
+        if (!cached) {
+            if (!is_param(pos_src, "position_ids"))
+                fail("the rotary positions are neither the cached length + arange(new tokens) nor the position_ids "
+                     "input (found " + std::string(src->get_type_name()) + " " + src->get_friendly_name() + ")");
+            L.positions_from_ids = true;
+        }
     }
     if (hp.rot_dim > hp.head_dim || hp.rot_dim % 4)
         fail("rotary dims " + std::to_string(hp.rot_dim) + " do not fit head_dim " + std::to_string(hp.head_dim));
@@ -739,8 +822,13 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
                           "conv state's Assign");
             {
                 auto start = const_eval(keep->input_value(1));
-                auto axis = const_eval(keep->input_value(4));
-                if (!start || !axis || start->cast_vector<int64_t>() != std::vector<int64_t>{-hp.conv_k} ||
+                auto stop = const_eval(keep->input_value(2));
+                auto step = const_eval(keep->input_value(3));
+                auto axis = keep->get_input_size() > 4 ? const_eval(keep->input_value(4)) : nullptr;
+                if (!start || !stop || !step || !axis ||
+                    start->cast_vector<int64_t>() != std::vector<int64_t>{-hp.conv_k} ||
+                    stop->cast_vector<int64_t>() != std::vector<int64_t>{std::numeric_limits<int64_t>::max()} ||
+                    step->cast_vector<int64_t>() != std::vector<int64_t>{1} ||
                     axis->cast_vector<int64_t>() != std::vector<int64_t>{2})
                     fail(la + ": the new conv state is not the window's last " + std::to_string(hp.conv_k) +
                          " columns");
@@ -764,6 +852,37 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
             Node* sw = sl ? only_consumer(sl, "Swish", la + " conv slice") : nullptr;
             if (!sw)
                 fail(la + ": the conv output is not sliced and passed through SiLU");
+            {
+                // the conv over (conv_k state columns + n new) gives n + 1 columns; the graph keeps the last n:
+                // start = -(dim 2 of the new columns), i.e. -1 * Gather(ShapeOf(transposed in_proj_qkv), 2)
+                auto stop = const_eval(sl->input_value(2));
+                auto step = const_eval(sl->input_value(3));
+                auto axis = sl->get_input_size() > 4 ? const_eval(sl->input_value(4)) : nullptr;
+                bool ok = stop && step && axis && consumers(gc).size() == 1 &&
+                          stop->cast_vector<int64_t>() == std::vector<int64_t>{std::numeric_limits<int64_t>::max()} &&
+                          step->cast_vector<int64_t>() == std::vector<int64_t>{1} &&
+                          axis->cast_vector<int64_t>() == std::vector<int64_t>{2};
+                Node* neg = sl->get_input_node_ptr(1);
+                ok = ok && is(neg, "Multiply") && neg->get_input_size() == 2;
+                if (ok) {
+                    Node* len = neg->get_input_node_ptr(0);
+                    Node* m1 = neg->get_input_node_ptr(1);
+                    if (const_eval(neg->input_value(0)))
+                        std::swap(len, m1);
+                    auto mc = const_eval(m1->output(0));
+                    ok = mc && mc->cast_vector<double>() == std::vector<double>{-1.0} && is(len, "Gather");
+                    if (ok) {
+                        auto idx = const_eval(len->input_value(1));
+                        auto ax = const_eval(len->input_value(2));
+                        Node* so = len->get_input_node_ptr(0);
+                        ok = idx && ax && idx->cast_vector<int64_t>() == std::vector<int64_t>{2} &&
+                             ax->cast_vector<int64_t>() == std::vector<int64_t>{0} && is(so, "ShapeOf") &&
+                             so->get_input_node_ptr(0) == tr;
+                    }
+                }
+                if (!ok)
+                    fail(la + ": the conv output slice does not keep the last n columns (n = the new tokens)");
+            }
             check_no_const_arith(gc, la + " conv");
             Node* tr2 = only_consumer(sw, "Transpose", la + " conv SiLU");
             Node* split = only_consumer(tr2, "VariadicSplit", la + " conv SiLU");
@@ -796,6 +915,21 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
                 {"Subtract", 1},  {"Unsqueeze", 5}};
             if (body_count != expect_body)
                 fail(la + ": the recurrence Loop body is not the gated delta rule exported by optimum-intel");
+            // both reductions (the memory read S^T k and the output S^T q) sum over dk: axis -2 (or 2) of the
+            // [B, H, dk, dv] product, keep_dims or not
+            for (const auto& b : loop->get_function()->get_ordered_ops()) {
+                if (!is(b.get(), "ReduceSum"))
+                    continue;
+                const auto& ps = b->get_input_partial_shape(0);
+                auto ax = const_eval(b->input_value(1));
+                const bool ok = ps.rank().is_static() && ps.size() == 4 && ps[2].is_static() && ps[2].get_length() == DK &&
+                                ps[3].is_static() && ps[3].get_length() == DV && ax &&
+                                (ax->cast_vector<int64_t>() == std::vector<int64_t>{-2} ||
+                                 ax->cast_vector<int64_t>() == std::vector<int64_t>{2});
+                if (!ok)
+                    fail(la + ": a recurrence ReduceSum (" + b->get_friendly_name() +
+                         ") does not sum over dk (axis -2 of [B, H, dk, dv])");
+            }
             // inputs 2..6 sliced per token along axis 2, input 7 the state (merged)
             std::map<size_t, std::pair<size_t, int64_t>> in_desc;  // loop input -> (body parameter, slice axis | -1)
             for (const auto& d : loop->get_input_descriptions()) {
@@ -871,7 +1005,9 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
                         auto idx = const_eval(x->input_value(1));
                         auto axis = const_eval(x->input_value(2));
                         const auto& ps = x->get_input_partial_shape(0);
+                        auto g8 = ov::as_type<const ov::op::util::GatherBase>(x);
                         bool ok = NK > 0 && NV % NK == 0 && idx && axis && ps.rank().is_static() && ps.size() == 4 &&
+                                  g8 && g8->get_batch_dims() == 0 &&
                                   axis->cast_vector<int64_t>() == std::vector<int64_t>{2} &&
                                   ps[2].is_static() && ps[2].get_length() == NK;
                         if (ok) {
@@ -1182,13 +1318,7 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         fail("n_head is not a multiple of n_kv");
     if (H % 16 || hp.ffn % 16)
         fail("hidden/ffn sizes must be multiples of 16");
-    if (DK != 128 || DV != 128)
-        fail("linear_attn head dims " + std::to_string(DK) + "/" + std::to_string(DV) +
-             " unsupported (deltanet.comp handles 128 x 128 states)");
-    if (NV % NK)
-        fail("linear_attn value heads " + std::to_string(NV) + " not a multiple of key heads " + std::to_string(NK));
-    if (hp.conv_k < 2 || hp.conv_k > 8)
-        fail("conv kernel size " + std::to_string(hp.conv_k) + " unsupported (2..8)");
+    // (the DeltaNet head dims, head ratio and conv kernel size are checked after step 6)
     // every declared state shape must be exactly what the engine allocates (get_state/set_state copy that many
     // values): conv [?, 2 nk dk + nv dv, conv_k], recurrent [?, nv, dk, dv], all f32; KV [?, n_kv, ?, head_dim]
     {

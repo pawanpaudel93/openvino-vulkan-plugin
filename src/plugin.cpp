@@ -219,6 +219,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
     m_vocab = lw.hp.vocab;
     m_last_only = lw.last_only;
     m_hybrid = lw.hybrid;
+    m_pos_from_ids = lw.positions_from_ids;
     for (const StateVar& sv : lw.states)
         m_state_of[sv.id] = sv;
     m_engine = std::make_unique<Engine>(lw, m_cfg.n_ctx);
@@ -464,7 +465,18 @@ void InferRequest::infer() {
         s.trimmed.clear();
     }
     int64_t p0 = s.kv_len;
-    if (cm.m_hybrid) {
+    if (cm.m_hybrid && cm.m_pos_from_ids) {
+        // the graph's RoPE reads position_ids, but the recurrent states always continue the cache: the positions
+        // must be exactly the next ones (no rewind; a trim goes through set_state)
+        OPENVINO_ASSERT(cm.m_pos >= 0, "VULKAN: the model's rotary positions read position_ids, but it is not an input");
+        const auto pos = read_ints(get_tensor(in[cm.m_pos]), "position_ids");
+        OPENVINO_ASSERT(int64_t(pos.size()) == n, "VULKAN: position_ids has ", pos.size(), " values for ", n,
+                        " tokens");
+        for (int64_t i = 0; i < n; ++i)
+            OPENVINO_ASSERT(pos[size_t(i)] == p0 + i, "VULKAN: position_ids must continue the cache (", s.kv_len,
+                            " positions) consecutively on this model (its recurrent states cannot rewind); got ",
+                            pos[size_t(i)], " at ", i);
+    } else if (cm.m_hybrid) {
         // the graph takes RoPE positions from the cached length (position_ids is not read), so the CPU plugin and
         // VULKAN both continue at the end of the cache whatever position_ids says
         if (verbose() && cm.m_pos >= 0) {

@@ -259,8 +259,11 @@ barriers are costly on a CPU.
   the size checks).
 - **Inputs.** `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx`
   must be all zeros. Starting `position_ids` below the cached length rewinds the cache; starting above it is an error.
-  Hybrid (Qwen3.5) graphs don't read `position_ids` (their RoPE positions are the cached length), so neither does the
-  plugin: every infer continues at the end of the cache, as on CPU.
+  Hybrid (Qwen3.5) graphs exported by optimum-intel don't read `position_ids` (their RoPE positions are the cached
+  length + 0..n-1, computed in the graph), so neither does the plugin: every infer continues at the end of the cache,
+  as on CPU. A hybrid graph whose RoPE positions do come from `position_ids` is accepted only with `position_ids` that
+  continue the cache exactly (no rewind: the recurrent states can't be rewound); any other source of positions is
+  refused at `compile_model`.
 - **Logits.** `[1, 1, vocab]` when the model's logits are sliced to the last position (as GenAI does), else
   `[1, n, vocab]` with every row computed (one extra submit per prompt token).
 - **KV-cache state.** `reset()` works. `get_state()` returns a **zero-filled** tensor of the variable's shape and cached
@@ -269,8 +272,11 @@ barriers are costly on a CPU.
   is how OpenVINO GenAI trims the cache in chat mode (`utils::trim_kv_cache`). Anything else fails with a clear error.
 - **Recurrent state (hybrid models).** The conv and DeltaNet states are real: `get_state()` returns their contents,
   `set_state()` accepts any f32 tensor of the declared shape and uploads it at the next `infer()`, and `reset()` zeroes
-  them. A KV trim on a hybrid model must come with `set_state()` on every recurrent state (a snapshot taken at that
-  length), since a recurrent state can't be shortened; otherwise the next `infer()` fails. GenAI 2026.4 doesn't trim
+  them. A KV trim on a hybrid model must come with `set_state()` on every recurrent state, since a recurrent state can't be
+  shortened; otherwise the next `infer()` fails. What is enforced is only that, at the `infer()` after a trim, every
+  recurrent state was given to `set_state()` since the previous `infer()` or `reset()`: the plugin can't tell whether those tensors are a snapshot taken at the trimmed
+  length. Restoring states taken at another length gives wrong results without an error; that is the caller's
+  responsibility, as with the CPU plugin. GenAI 2026.4 doesn't trim
   hybrid models: between chat turns it resets every state and prefills the whole history again (measured: turns of
   26, 50 and 75 tokens each start at position 0).
 - **Prefill on hybrid models.** In a batched prefill chunk the conv and the recurrence step through the chunk's tokens

@@ -11,6 +11,9 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/concat.hpp"
+#include "openvino/op/loop.hpp"
+#include "openvino/op/subtract.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/openvino.hpp"
@@ -163,6 +166,97 @@ int main(int argc, char** argv) {
                                 for (auto in : targets)
                                     in.replace_source_output(b);
                             }});
+        // the recurrence's reductions must sum over dk (axis -2 of [B, H, dk, dv]); dk == dv, so -1 still validates
+        variants.push_back({"recurrence ReduceSum over dv, not dk", [](const auto& m) {
+                                auto loop = ov::as_type_ptr<ov::op::v5::Loop>(by_type(m, "Loop"));
+                                for (const auto& b : loop->get_function()->get_ordered_ops())
+                                    if (std::string(b->get_type_name()) == "ReduceSum") {
+                                        b->input(1).replace_source_output(ov::op::v0::Constant::create(
+                                            ov::element::i64, ov::Shape{}, {int64_t(-1)}));
+                                        return;
+                                    }
+                                throw std::runtime_error("no ReduceSum in the Loop body");
+                            }});
+        // the window kept as the next conv state: every other column of the last 2 * conv_k
+        variants.push_back({"conv state slice with step 2", [&, L0](const auto& m) {
+                                auto cat = by_name(m, L0 + "/aten::_convolution/GroupConvolution")->input_value(0);
+                                for (auto in : cat.get_target_inputs()) {
+                                    auto* sl = in.get_node();
+                                    if (std::string(sl->get_type_name()) != "Slice")
+                                        continue;
+                                    sl->input(1).replace_source_output(
+                                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {int64_t(-8)}));
+                                    sl->input(3).replace_source_output(
+                                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {int64_t(2)}));
+                                    return;
+                                }
+                                throw std::runtime_error("no conv state Slice");
+                            }});
+        // the conv output keeps n + 1 columns instead of the last n
+        variants.push_back({"conv output slice keeps n + 1 columns", [&, L0](const auto& m) {
+                                auto gc = by_name(m, L0 + "/aten::_convolution/GroupConvolution");
+                                auto* sl = gc->output(0).get_target_inputs().begin()->get_node();
+                                auto start = sl->input_value(1);
+                                sl->input(1).replace_source_output(std::make_shared<ov::op::v1::Subtract>(
+                                    start, ov::op::v0::Constant::create(start.get_element_type(), ov::Shape{1}, {1})));
+                            }});
+        // RoPE positions = arange(new tokens) without the cached length: neither form the plugin supports
+        variants.push_back({"rotary positions without the cached length", [](const auto& m) {
+                                std::shared_ptr<ov::Node> bc;
+                                for (const auto& op : m->get_ordered_ops())
+                                    if (std::string(op->get_type_name()) == "Broadcast" &&
+                                        op->get_friendly_name().find("aten::expand") != std::string::npos &&
+                                        op->get_output_partial_shape(0).rank().get_length() == 3)
+                                        bc = op;
+                                if (!bc)
+                                    throw std::runtime_error("no positions Broadcast");
+                                auto x = bc->input_value(0).get_node_shared_ptr();
+                                while (std::string(x->get_type_name()) != "Add")
+                                    x = x->input_value(0).get_node_shared_ptr();
+                                for (size_t i = 0; i < 2; ++i)
+                                    if (std::string(x->input_value(i).get_node()->get_type_name()) == "Range") {
+                                        const auto targets = x->output(0).get_target_inputs();
+                                        for (auto in : targets)
+                                            in.replace_source_output(x->input_value(i));
+                                        return;
+                                    }
+                                throw std::runtime_error("no Range in the positions");
+                            }});
+        // more value than key heads (Qwen3.5-27B: 48 / 16): q and k are repeated per value head as repeat_interleave
+        // (h / r); only IRs with such a repeat get these variants
+        auto repeat_gather = [](const std::shared_ptr<ov::Model>& m, size_t which) -> std::shared_ptr<ov::Node> {
+            auto loop = by_type(m, "Loop");
+            auto x = loop->input_value(2 + which).get_node_shared_ptr();
+            for (int i = 0; i < 40 && x->get_input_size(); ++i, x = x->input_value(0).get_node_shared_ptr())
+                if (std::string(x->get_type_name()) == "Gather" && x->get_input_partial_shape(0).rank().is_static() &&
+                    x->get_input_partial_shape(0).size() == 4)
+                    return x;
+            return nullptr;
+        };
+        if (repeat_gather(core.read_model(xml), 1)) {
+            variants.push_back({"k heads repeated as tile (h % nk)", [repeat_gather](const auto& m) {
+                                    auto g = repeat_gather(m, 1);
+                                    const int64_t nk = g->get_input_partial_shape(0)[2].get_length();
+                                    const int64_t nv = g->get_output_partial_shape(0)[2].get_length();
+                                    std::vector<int64_t> idx;
+                                    for (int64_t h = 0; h < nv; ++h)
+                                        idx.push_back(h % nk);
+                                    g->input(1).replace_source_output(
+                                        ov::op::v0::Constant::create(ov::element::i64, ov::Shape{size_t(nv)}, idx));
+                                }});
+            // the repeat Gather on k removed; the value heads still get nv k heads (as a Concat tile, so the graph
+            // stays valid), but lowering must see that k reaches the recurrence without the repeat
+            variants.push_back({"k head repeat removed (k tiled by Concat)", [repeat_gather](const auto& m) {
+                                    auto gk = repeat_gather(m, 1);
+                                    const int64_t nk = gk->get_input_partial_shape(0)[2].get_length();
+                                    const int64_t nv = gk->get_output_partial_shape(0)[2].get_length();
+                                    ov::OutputVector parts(size_t(nv / nk), gk->input_value(0));
+                                    auto cat = std::make_shared<ov::op::v0::Concat>(parts, 2);
+                                    const auto targets = gk->output(0).get_target_inputs();
+                                    for (auto in : targets)
+                                        in.replace_source_output(cat);
+                                }});
+        }
     }
     if (hybrid) {
         // a declared state shape the engine does not allocate (the graph still validates: the dimension is dynamic);

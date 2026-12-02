@@ -875,6 +875,14 @@ int main() {
         test_qkrope(c, 256, 8, 2, 64, 33, 64);
         test_qkrope(c, 256, 8, 2, 4096, 4095, 64);
         test_pf_qkrope(c, 256, 8, 2, 256, 33, 64, 50, 64);
+        // Qwen3.5-27B's gated attention: head_dim 256, 24 query heads over 4 KV heads (6 per KV head), n_ctx 4096
+        for (uint32_t pos : {0u, 255u, 256u, 1023u, 2857u, 4095u})
+            test_attn(c, 256, 24, 4, 4096, pos);
+        for (uint32_t pos : {0u, 1u, 200u, 255u})
+            test_attn(c, 256, 24, 4, 4096, pos, 0, true);
+        test_pf_attn(c, 256, 24, 4, 4096, 0, 64, 64);
+        test_pf_attn(c, 256, 24, 4, 4096, 1000, 64, 37);
+        test_pf_attn(c, 256, 24, 4, 4096, 4096 - 50, 64, 50);
         test_conv(c, 6144, 4, 1, 1, false);
         test_conv(c, 1000, 4, 64, 37, true);
         test_conv(c, 300, 2, 8, 8, true);

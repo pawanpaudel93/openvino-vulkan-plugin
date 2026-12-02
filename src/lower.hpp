@@ -93,7 +93,9 @@ struct Lowered {
     std::vector<float> inv_freq;  // rot_dim/2 values, as in the graph
     float attn_scale = 0;         // the SDPA scale input (1/sqrt(head_dim) when the op has none)
     bool last_only = false;       // the logits output holds one position per call (GenAI slices before lm_head)
-    bool hybrid = false;          // Gated DeltaNet + gated attention (Qwen3.5); RoPE positions = cached length
+    bool hybrid = false;          // Gated DeltaNet + gated attention (Qwen3.5)
+    // hybrid: RoPE positions are the position_ids input (else the graph computes them as the cached length + i)
+    bool positions_from_ids = false;
     std::vector<StateVar> states; // hybrid: every state variable, mapped to its layer (empty for dense models)
     size_t n_graph_ops = 0, n_variables = 0;
     std::string summary;          // one-line description for the compile log
