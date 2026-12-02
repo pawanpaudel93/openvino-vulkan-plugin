@@ -229,6 +229,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     for (const Layer& l : M.layers)
         for (const Linear* x : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down})
             any_int4 |= x->group != 0;
+    m_int4 = any_int4;
     // int4 kernels are created only for models that have int4 weights (int8 models build exactly what they did)
     const vkrt::Kernel* k_mv4 = any_int4 ? &d.kernel("matvec_q4") : nullptr;
     const vkrt::Kernel* k_gu_mix = any_int4 ? &d.kernel("gateup_mix") : nullptr;

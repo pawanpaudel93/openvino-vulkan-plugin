@@ -36,6 +36,8 @@ public:
     uint32_t chunk() const { return m_chunk; }
     void prefill(const int32_t* tokens, uint32_t count, uint32_t p0);
     void prefill_logits(uint32_t row, float* logits);
+    // true when any layer has int4 weights: their batched matmul is slower per token than int8's
+    bool int4_weights() const { return m_int4; }
 
     uint32_t n_ctx() const { return m_n_ctx; }
     int64_t vocab() const { return m_hp.vocab; }
@@ -56,6 +58,7 @@ private:
     std::unique_ptr<vkrt::Program> m_full, m_prefill;
     // batched prefill: the chunk's token ids (host-visible), the chunk program and the one-row logits program
     uint32_t m_chunk = 0;
+    bool m_int4 = false;
     vkrt::Buffer m_ids;
     std::unique_ptr<vkrt::Program> m_pf_chunk, m_pf_logits;
     std::string m_summary;
