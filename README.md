@@ -178,7 +178,7 @@ one decode step per token. The values were chosen by browser measurement (see [P
 per workgroup, at most 13,312 bytes of shared memory (split attention; prefill attention uses 10,240 and the prefill
 matmul 8,192), at most 7 storage buffers per kernel, weight slabs of at most 128 MiB (the embedding is split into
 row parts; the weight scales, norm weights and one layer's K or V cache may use one binding up to the device's
-`maxStorageBufferRange`, at most 1 GiB, which on a device with WebGPU's default limits is 128 MiB), and no NaN/Inf literals.
+`maxStorageBufferRange`, at most 2 GiB, which on a device with WebGPU's default limits is 128 MiB), and no NaN/Inf literals.
 
 ## Performance
 
@@ -241,7 +241,7 @@ barriers are costly on a CPU.
   batched prefill's chunk activation buffers,
   `4 * T * (2 * hidden + 2 * n_head * head_dim + 2 * n_kv * head_dim + ffn) + 4 * hidden` bytes (11.0 MiB for
   Qwen3-0.6B at T = 256; T halves until each buffer fits one 128 MiB binding). One layer's K or V cache and the weight scales must each fit
-  one binding (the device's `maxStorageBufferRange`, at least 128 MiB and at most 1 GiB), and weights + KV cache + these buffers must fit the device's largest memory heap. Both are checked
+  one binding (the device's `maxStorageBufferRange`, at least 128 MiB and at most 2 GiB), and weights + KV cache + these buffers must fit the device's largest memory heap. Both are checked
   at `compile_model` before any weight is uploaded.
 - **Inputs.** `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx`
   must be all zeros. Starting `position_ids` below the cached length rewinds the cache; starting above it is an error.

@@ -21,8 +21,9 @@ namespace vkrt {
 constexpr VkDeviceSize kMaxBinding = 128ull << 20;
 // The cap on Device::max_binding(): a buffer that can't be split (the weight scales, the norm weights, one layer's K
 // or V cache) may be bound whole up to this size where the device allows it. kwvk requests the adapter's own limits,
-// so a browser GPU can allow far more than 128 MiB (4 GiB on an Apple M4 Max in Chromium).
-constexpr VkDeviceSize kMaxWideBinding = 1ull << 30;
+// so a browser GPU can allow far more than 128 MiB (4 GiB on an Apple M4 Max in Chromium). 2 GiB covers the f32 weight
+// scales of a 27B int4 model (about 1.2-1.5 GiB) and keeps every shader index (f32 or u32 elements) below 2^29.
+constexpr VkDeviceSize kMaxWideBinding = 2ull << 30;
 // The most storage buffers one kernel binds (qkrope.comp: 7); devices must allow this many per stage.
 constexpr uint32_t kMaxStorageBindings = 7;
 // The most workgroup shared memory one kernel uses (attn_split.comp: 2304 + 512 + 256 + 256 words); devices must
