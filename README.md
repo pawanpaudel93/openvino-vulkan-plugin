@@ -250,7 +250,7 @@ barriers are costly on a CPU.
   Qwen3-0.6B at T = 256; T halves until each buffer fits one 128 MiB binding). One layer's K or V cache and the weight scales must each fit
   one binding (the device's `maxStorageBufferRange`, at least 128 MiB and at most 2 GiB), and weights + KV cache + these buffers must fit the device's largest memory heap. Hybrid models allocate KV caches only for their
   attention layers, plus f32 recurrent states per DeltaNet layer: `4 * (conv_channels * conv_k + nv * 128 * 128)`
-  bytes (19.7 MiB for Qwen3.5-0.8B), all in one binding. Both are checked
+  bytes (19.7 MiB for Qwen3.5-0.8B), one buffer per DeltaNet layer. Both are checked
   at `compile_model` before any weight is uploaded.
 - **Inputs.** `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx`
   must be all zeros. Starting `position_ids` below the cached length rewinds the cache; starting above it is an error.

@@ -436,6 +436,7 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
 
     // ---- 4. every linear: x * W^T with the weight on input 1
     std::map<std::string, Node*> mm_of;
+    std::unordered_set<const Node*> gqa_index_ops;  // the checked repeat_interleave index subgraphs (step 8)
     for (const auto& op : ops) {
         if (!is(op.get(), "MatMul"))
             continue;
@@ -856,7 +857,34 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
             // q, k: L2-normalised (a ReduceSum between the split and the Loop); q also divided by sqrt(dk)
             for (size_t k = 0; k < 2; ++k) {
                 bool l2n = false, scaled = false;
+                int n_repeat = 0;
                 for (Node* x = loop_n->get_input_node_ptr(2 + k); x != split; x = x->get_input_node_ptr(0)) {
+                    // more value than key heads (NV = r * NK): q and k heads repeated as repeat_interleave does,
+                    // a Gather over the head axis of [b, t, heads, dk] with indices h / r (deltanet.comp's hk)
+                    if (is(x, "Gather")) {
+                        auto idx = const_eval(x->input_value(1));
+                        auto axis = const_eval(x->input_value(2));
+                        const auto& ps = x->get_input_partial_shape(0);
+                        bool ok = NK > 0 && NV % NK == 0 && idx && axis && ps.rank().is_static() && ps.size() == 4 &&
+                                  axis->cast_vector<int64_t>() == std::vector<int64_t>{2} &&
+                                  ps[2].is_static() && ps[2].get_length() == NK;
+                        if (ok) {
+                            const auto v = idx->cast_vector<int64_t>();
+                            ok = int64_t(v.size()) == NV;
+                            for (int64_t h = 0; ok && h < NV; ++h)
+                                ok = v[size_t(h)] == h / (NV / NK);
+                        }
+                        if (!ok)
+                            fail(la + ": " + (k ? "k" : "q") + " heads are gathered other than as repeat_interleave to " +
+                                 std::to_string(NV) + " value heads of the " + std::to_string(NK) + " key heads");
+                        ++n_repeat;
+                        std::vector<Node*> todo{x->get_input_node_ptr(1)};
+                        for (size_t i = 0; i < todo.size() && i < 64; ++i) {
+                            gqa_index_ops.insert(todo[i]);
+                            for (Node* p : producers(todo[i]))
+                                todo.push_back(p);
+                        }
+                    }
                     if (is(x, "Divide") && k == 0) {
                         auto dv = folded(x->input_value(1), la + " query scale");
                         scaled = dv.size() == 1 && std::fabs(dv[0] - std::sqrt(double(DK))) < 1e-4;
@@ -868,6 +896,9 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
                     if (x->get_input_size() == 0)
                         break;
                 }
+                if (n_repeat != (NV == NK ? 0 : 1))
+                    fail(la + ": " + (k ? "k" : "q") + " reaches the recurrence through " + std::to_string(n_repeat) +
+                         " head repeats, expected " + (NV == NK ? "none" : "one"));
                 if (!l2n || (k == 0 && !scaled))
                     fail(la + ": " + (k ? "k" : "q") + " is not L2-normalised" + (k ? "" : " and scaled by 1/sqrt(dk)") +
                          " before the recurrence");
@@ -1053,10 +1084,15 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
             "Greater", "GroupConvolution", "LessEqual", "Loop", "MatMul", "Mod", "Multiply", "Pad", "Parameter",
             "Power", "Range", "ReadValue", "ReduceMean", "ReduceProd", "ReduceSum", "Reshape", "Result",
             "ScaledDotProductAttention", "ScatterNDUpdate", "Select", "ShapeOf", "Sigmoid", "Sin", "Slice", "SoftPlus",
-            "Split", "Sqrt", "Squeeze", "StridedSlice", "Subtract", "Swish", "Transpose", "Unsqueeze", "VariadicSplit"};
+            "Split", "Sqrt", "Squeeze", "StridedSlice", "Subtract", "Swish", "Tile", "Transpose", "Unsqueeze",
+            "VariadicSplit"};
         for (const auto& [t, cnt] : type_count)
             if (!kAllowed.count(t))
                 fail("unsupported op type " + t + " (" + std::to_string(cnt) + "x) in the graph");
+        // Tile only builds the repeat_interleave indices checked in step 8
+        for (const auto& op : ops)
+            if (is(op.get(), "Tile") && !gqa_index_ops.count(op.get()))
+                fail("a Tile (" + op->get_friendly_name() + ") outside the linear_attn head-repeat indices");
     }
     if (!norms.count("final"))
         fail("final norm weight not found");

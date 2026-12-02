@@ -42,7 +42,7 @@ public:
 
     // Hybrid models: the conv and recurrent states of the DeltaNet layers (f32, in the IR's layout: conv
     // [channels][conv_k], recurrent [nv][dk][dv]). reset_recurrent() zeroes all of them; read/write_state copy one.
-    bool hybrid() const { return m_rec != nullptr; }
+    bool hybrid() const { return !m_recs.empty(); }
     void reset_recurrent();
     size_t state_floats(int layer, bool conv) const;
     // `bytes`: the caller's buffer size; anything but state_floats(layer, conv) * 4 is refused
@@ -73,8 +73,12 @@ private:
     vkrt::Buffer m_ids;
     std::unique_ptr<vkrt::Program> m_pf_chunk, m_pf_logits;
     std::string m_summary;
-    const vkrt::Buffer* m_rec = nullptr;                                  // hybrid: all recurrent states
-    std::map<int, std::pair<VkDeviceSize, VkDeviceSize>> m_rec_at;       // layer -> (conv, recurrent) offsets
+    struct RecAt {
+        const vkrt::Buffer* buf;
+        VkDeviceSize conv, rec;  // offsets of the conv and the recurrent state in `buf`
+    };
+    std::vector<const vkrt::Buffer*> m_recs;  // hybrid: one buffer per DeltaNet layer (conv + recurrent state)
+    std::map<int, RecAt> m_rec_at;            // layer -> its states
     size_t m_conv_floats = 0, m_rec_floats = 0;
 };
 

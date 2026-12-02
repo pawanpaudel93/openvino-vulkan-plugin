@@ -127,7 +127,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         Lin qkv{}, z{}, a{}, b{}, out{};                     // DeltaNet
         uint32_t attn_norm = 0, ffn_norm = 0, q_norm = 0, k_norm = 0;
         uint32_t conv_w = 0, a_neg = 0, dt_bias = 0, gnorm = 0;  // DeltaNet constants (in the norms buffer)
-        VkDeviceSize conv_state = 0, rec_state = 0;               // DeltaNet: offsets in the recurrent-state buffer
+        VkDeviceSize conv_state = 0, rec_state = 0;               // DeltaNet: offsets in its layer's state buffer
+        const Buffer* rec_buf = nullptr;
     };
     std::vector<LayerRefs> lrefs;
     for (const Layer& l : M.layers) {
@@ -174,19 +175,21 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                    DV = uint32_t(hp.lin_dv), CK = uint32_t(hp.conv_k);
     const uint32_t CH = 2 * NK * DK + NV * DV;  // conv channels (= in_proj_qkv rows)
     uint32_t n_attn = 0;
+    // one buffer per DeltaNet layer: all layers together exceed a 128 MiB binding from Qwen3.5-27B on (151.5 MiB)
+    const VkDeviceSize layer_rec = align_up(VkDeviceSize(CH) * CK * 4, align) + VkDeviceSize(NV) * DK * DV * 4;
     VkDeviceSize rec_bytes = 0;
     for (LayerRefs& r : lrefs) {
         if (r.mixer != Mixer::DeltaNet) {
             ++n_attn;
             continue;
         }
-        r.conv_state = rec_bytes;
-        rec_bytes = align_up(rec_bytes + VkDeviceSize(CH) * CK * 4, align);
-        r.rec_state = rec_bytes;
-        rec_bytes = align_up(rec_bytes + VkDeviceSize(NV) * DK * DV * 4, align);
+        r.conv_state = 0;
+        r.rec_state = align_up(VkDeviceSize(CH) * CK * 4, align);
+        rec_bytes += layer_rec;
     }
-    if (rec_bytes > wide_bind)
-        throw std::runtime_error("VULKAN: the recurrent states (" + mib(rec_bytes) + ") exceed one storage binding");
+    if (M.hybrid && layer_rec > wide_bind)
+        throw std::runtime_error("VULKAN: one layer's recurrent states (" + mib(layer_rec) +
+                                 ") exceed one storage binding");
     if (kv_bytes > wide_bind)
         throw std::runtime_error("VULKAN: KV cache of one layer (" + mib(kv_bytes) +
                                  ") exceeds one storage binding (" + mib(wide_bind) + "); lower VULKAN_N_CTX");
@@ -257,11 +260,14 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         ab = make("a", NV * 4);
         bb = make("b", NV * 4);
         core = make("core", NV * DV * 4);
-        m_rec = make("recurrent", std::max<VkDeviceSize>(rec_bytes, 256));
-        d.fill_zero(*m_rec);
         for (size_t l = 0; l < lrefs.size(); ++l)
-            if (lrefs[l].mixer == Mixer::DeltaNet)
-                m_rec_at[int(l)] = {lrefs[l].conv_state, lrefs[l].rec_state};
+            if (lrefs[l].mixer == Mixer::DeltaNet) {
+                LayerRefs& r = lrefs[l];
+                r.rec_buf = make("recurrent" + std::to_string(l), layer_rec);
+                d.fill_zero(*r.rec_buf);
+                m_recs.push_back(r.rec_buf);
+                m_rec_at[int(l)] = {r.rec_buf, r.conv_state, r.rec_state};
+            }
         m_conv_floats = size_t(CH) * CK;
         m_rec_floats = size_t(NV) * DK * DV;
     }
@@ -311,7 +317,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         Dispatch z;
         z.kernel = k_conv;
         z.params.u[0] = CH, z.params.u[1] = CK, z.params.u[2] = r.conv_w, z.params.u[3] = prefill;
-        z.storage = {{io}, {b_norms}, {m_rec, r.conv_state, VkDeviceSize(CH) * CK * 4}};
+        z.storage = {{io}, {b_norms}, {r.rec_buf, r.conv_state, VkDeviceSize(CH) * CK * 4}};
         z.groups = (CH + 255) / 256;
         return z;
     };
@@ -323,7 +329,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         z.params.u[4] = r.gnorm, z.params.u[5] = prefill;
         z.params.f[0] = float(hp.rms_eps), z.params.f[1] = float(hp.l2_eps);
         z.params.f[2] = float(std::sqrt(double(DK)));
-        z.storage = {{in}, {a}, {b}, {zz}, {b_norms}, {m_rec, r.rec_state, VkDeviceSize(NV) * DK * DV * 4}, {out}};
+        z.storage = {{in}, {a}, {b}, {zz}, {b_norms}, {r.rec_buf, r.rec_state, VkDeviceSize(NV) * DK * DV * 4}, {out}};
         z.groups = NV;
         return z;
     };
@@ -620,7 +626,7 @@ void Engine::release() {
         m_dev->destroy_buffer(m_step);
         m_dev->destroy_buffer(m_logits);
     }
-    m_rec = nullptr;
+    m_recs.clear();
     m_rec_at.clear();
     m_dev.reset();
 }
@@ -686,8 +692,8 @@ void Engine::prefill(const int32_t* tokens, uint32_t count, uint32_t p0) {
 }
 
 void Engine::reset_recurrent() {
-    if (m_rec)
-        m_dev->fill_zero(*m_rec);
+    for (const vkrt::Buffer* b : m_recs)
+        m_dev->fill_zero(*b);
 }
 
 size_t Engine::state_floats(int layer, bool conv) const {
@@ -705,15 +711,15 @@ static void check_state_bytes(int layer, bool conv, size_t have, size_t want) {
 void Engine::read_state(int layer, bool conv, float* dst, size_t bytes) {
     const size_t want = state_floats(layer, conv) * 4;
     check_state_bytes(layer, conv, bytes, want);
-    const auto& at = m_rec_at.at(layer);
-    m_dev->download(*m_rec, conv ? at.first : at.second, dst, want);
+    const RecAt& at = m_rec_at.at(layer);
+    m_dev->download(*at.buf, conv ? at.conv : at.rec, dst, want);
 }
 
 void Engine::write_state(int layer, bool conv, const float* src, size_t bytes) {
     const size_t want = state_floats(layer, conv) * 4;
     check_state_bytes(layer, conv, bytes, want);
-    const auto& at = m_rec_at.at(layer);
-    m_dev->upload(*m_rec, conv ? at.first : at.second, src, want);
+    const RecAt& at = m_rec_at.at(layer);
+    m_dev->upload(*at.buf, conv ? at.conv : at.rec, src, want);
 }
 
 void Engine::prefill_logits(uint32_t row, float* logits) {
