@@ -331,8 +331,11 @@ build-x86/model_test <model dir> $P 64 -1 kvf32             # the same against a
 # OV_VULKAN_VERBOSE=1 adds the plugin's timing lines
 OV_VULKAN_VERBOSE=1 build-x86/model_test <model dir> $P 16 long kvf32
 build-x86/lower_test <model dir> $P                         # LOWER TEST PASS
-# Inkling (random-weight tiny model: generate through EOS); the plan alone, without a GPU
-build-x86/model_test <tiny inkling dir> $P 64 -1 kvf32 noeos # MODEL TEST PASS
+# Inkling (random-weight tiny model: generate through EOS). Its router has near-ties (top-2 rank gaps down to 3e-5)
+# that rounding flips, so greedy runs part where a tie flips; "forced" feeds VULKAN the CPU's tokens and reports
+# each step's top-1, with both devices' margins where they differ. The plan alone needs no GPU.
+build-x86/model_test <tiny inkling dir> $P 64 -1 kvf32 noeos
+build-x86/model_test <tiny inkling dir> $P 64 -1 kvf32 noeos forced
 build-x86/lower_test --plan <inkling dir>                   # PLAN TEST PASS
 ./stage.sh $W/ov-x86/runtime/lib/intel64 $P
 build-x86/genai_test <model dir> CPU VULKAN                 # failures: 0
