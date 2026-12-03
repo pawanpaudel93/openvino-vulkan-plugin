@@ -1,6 +1,6 @@
-// Graph lowering: matches the decoder-LLM structure of an OpenVINO IR (weights int8 symmetric per-row and/or int4
-// symmetric per-group, as exported by optimum-intel --weight-format int8|int4 --sym) and extracts what the fused Vulkan
-// ops need. Two structures are recognised:
+// Graph lowering: matches the decoder-LLM structure of an OpenVINO IR (weights int8 per-row and/or int4 per-group,
+// symmetric or with zero points, as exported by optimum-intel --weight-format int8|int4 [--sym]) and extracts what the
+// fused Vulkan ops need. Two structures are recognised:
 //   dense   Qwen3: every layer is softmax attention (q/k RMSNorm, NeoX RoPE) + SwiGLU MLP;
 //   hybrid  Qwen3.5 (Qwen3_5ForCausalLM, text-only export): Gated DeltaNet layers (causal depthwise conv + gated delta
 //           rule recurrence + gated RMSNorm) interleaved with gated softmax attention layers (sigmoid output gate,
@@ -31,6 +31,8 @@ struct HParams {
 
 // A quantized [rows, cols] weight used as stored:
 //   group == 0: int8, one scale per row;  group > 0: int4 packed two per byte, one scale per `group` columns.
+// Symmetric (zp null): signed values (i8 / i4), w = q * scale. Asymmetric: unsigned values (u8 / u4) and one zero point
+// per scale (u8, or u4 packed two per byte like the weight), w = (q - zero_point) * scale.
 // Nothing is copied on the host: `w` and `scale` point into the model's constants (memory-mapped from the IR's .bin),
 // and the engine streams them to the device (scales widened to f32 on the way). A weight made of some rows of a
 // larger one (q_proj's query and gate halves) lists them as runs of consecutive source rows.
@@ -39,6 +41,7 @@ struct Linear {
     const int8_t* w = nullptr;     // source rows of row_bytes() each
     const void* scale = nullptr;   // source rows of row_scales() values each, of type scale_type
     ov::element::Type_t scale_type = ov::element::Type_t::f16;  // f16, bf16 or f32
+    const uint8_t* zp = nullptr;   // asymmetric: source zero points, one per scale value (u8, or u4 when group > 0)
     uint32_t rows = 0, cols = 0;
     uint32_t group = 0;
     struct Run {
@@ -54,6 +57,8 @@ struct Linear {
     void for_rows(uint32_t begin, uint32_t count, const std::function<void(uint32_t, uint32_t, uint32_t)>& fn) const;
     // Source scale values [first, first + count) (index = source row * row_scales() + group), widened exactly to f32.
     void read_scales(uint64_t first, uint64_t count, float* dst) const;
+    // Source zero points [first, first + count) (indexed as the scales), as one byte each. Asymmetric weights only.
+    void read_zero_points(uint64_t first, uint64_t count, uint8_t* dst) const;
 };
 
 // What a layer mixes tokens with (its MLP is SwiGLU in every case).

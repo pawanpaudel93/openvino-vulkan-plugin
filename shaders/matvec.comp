@@ -3,6 +3,7 @@
 //   y[OUT_OFF + r] (=|+=) scale[SCALE_OFF + r] * sum_c W[r, c] * x[c]
 // 8 rows per workgroup, 32 invocations per row, each reading 16 int8 weights (one uvec4) per step; the 32 partial
 // sums are reduced in shared memory (no subgroup ops under kwvk). MODE 1 adds into y (fused residual add).
+// -DZP (matvec_zp): u8 weights with a zero point per row, W[r, c] = q[r, c] - zp[SCALE_OFF + r].
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
@@ -18,10 +19,18 @@ const uint TPR = 32u;   // invocations per row
 const uint RPW = 8u;    // rows per workgroup
 shared float red[256];
 
+#ifdef ZP
+layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
+float dot16(uvec4 q, uint xi, vec4 z) {
+    return dot(unpack_u8x4(q.x) - z, x[xi]) + dot(unpack_u8x4(q.y) - z, x[xi + 1u]) +
+           dot(unpack_u8x4(q.z) - z, x[xi + 2u]) + dot(unpack_u8x4(q.w) - z, x[xi + 3u]);
+}
+#else
 float dot16(uvec4 q, uint xi) {
     return dot(unpack_i8x4(q.x), x[xi]) + dot(unpack_i8x4(q.y), x[xi + 1u]) +
            dot(unpack_i8x4(q.z), x[xi + 2u]) + dot(unpack_i8x4(q.w), x[xi + 3u]);
 }
+#endif
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -31,8 +40,14 @@ void main() {
     if (row < ROWS) {
         uint n16 = IN / 16u;
         uint base = row * n16;
+#ifdef ZP
+        vec4 z = vec4(ZP_AT(SCALE_OFF + row));
+        for (uint j = lane; j < n16; j += TPR)
+            acc += dot16(w[base + j], 4u * j, z);
+#else
         for (uint j = lane; j < n16; j += TPR)
             acc += dot16(w[base + j], 4u * j);
+#endif
     }
     red[t] = acc;
     barrier();

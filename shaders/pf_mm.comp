@@ -7,6 +7,7 @@
 // through shared memory, so every weight is read once per 64-token tile instead of once per token.
 // 256 invocations, each owning 4 rows x 4 tokens. Shared memory: 2 x 16 x 64 floats = 8 KiB.
 // MODE 0: store; 1: add (fused residual add); 2: Y = swish(Y) * v (SwiGLU: the gate's output is already in Y).
+// -DZP (pf_mm_zp): u8 / u4 weights with a zero point per scale slot, subtracted as the tile is loaded.
 #include "common.glsl"
 #include "q4.glsl"
 layout(local_size_x = 256) in;
@@ -20,6 +21,9 @@ layout(std430, binding = 5) buffer Y { float y[]; };             // [chunk][ROWS
 #define MODE      p.u1.x
 #define FMT       p.u1.y
 const uint BM = 64u, BN = 64u, BK = 16u;
+#ifdef ZP
+layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
+#endif
 shared float ws[BK][BM];
 shared float xs[BK][BN];
 void main() {
@@ -45,7 +49,12 @@ void main() {
         xs[lx_q * 4u + 3u][lx_tok] = xv.w;
         if (FMT == 0u) {  // 64 rows x 4 words of 4 int8
             uint r = t / 4u, q = t % 4u;
+#ifdef ZP
+            vec4 v = row0 + r < ROWS ? unpack_u8x4(w[((row0 + r) * IN + k0) / 4u + q]) - ZP_AT(SCALE_OFF + row0 + r)
+                                     : vec4(0.0);
+#else
             vec4 v = row0 + r < ROWS ? unpack_i8x4(w[((row0 + r) * IN + k0) / 4u + q]) : vec4(0.0);
+#endif
             ws[q * 4u + 0u][r] = v.x;
             ws[q * 4u + 1u][r] = v.y;
             ws[q * 4u + 2u][r] = v.z;
@@ -54,10 +63,18 @@ void main() {
             uint r = t / 2u, q = t % 2u;
             vec4 lo = vec4(0.0), hi = vec4(0.0);
             if (row0 + r < ROWS) {
+#ifdef ZP
+                uint u = w[((row0 + r) * IN + k0) / 8u + q];
+                uint si = SCALE_OFF + (row0 + r) * (IN / FMT) + k0 / FMT;
+                float s = sc[si], z = ZP_AT(si);
+                lo = (unpack_u4_lo(u) - z) * s;
+                hi = (unpack_u4_hi(u) - z) * s;
+#else
                 int i = int(w[((row0 + r) * IN + k0) / 8u + q]);
                 float s = sc[SCALE_OFF + (row0 + r) * (IN / FMT) + k0 / FMT];
                 lo = unpack_i4_lo(i) * s;
                 hi = unpack_i4_hi(i) * s;
+#endif
             }
             ws[q * 8u + 0u][r] = lo.x;
             ws[q * 8u + 1u][r] = lo.y;

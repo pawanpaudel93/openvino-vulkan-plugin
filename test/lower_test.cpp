@@ -276,6 +276,35 @@ int main(int argc, char** argv) {
         variants.push_back({"key cache heads not declared",
                             [redeclare](const auto& m) { redeclare(m, "cache_params.past.key.0", 1); }});
     }
+    // asymmetric weights: the zero point's Subtract (Convert(w) - Convert(zero_point)) of the first such weight
+    auto zp_subtract = [](const std::shared_ptr<ov::Model>& m) -> std::shared_ptr<ov::Node> {
+        for (const auto& op : m->get_ordered_ops()) {
+            if (std::string(op->get_type_name()) != "Subtract")
+                continue;
+            auto z = op->input_value(1).get_node_shared_ptr();
+            while (std::string(z->get_type_name()) == "Convert")
+                z = z->input_value(0).get_node_shared_ptr();
+            const std::string n = z->get_friendly_name();
+            if (n.size() > 11 && n.compare(n.size() - 11, 11, "/zero_point") == 0)
+                return op;
+        }
+        return nullptr;
+    };
+    if (zp_subtract(core.read_model(xml))) {
+        variants.push_back({"zero point dropped (u8/u4 used as signed)", [zp_subtract](const auto& m) {
+                                auto sub = zp_subtract(m);
+                                const auto targets = sub->output(0).get_target_inputs();
+                                for (auto in : targets)
+                                    in.replace_source_output(sub->input_value(0));
+                            }});
+        variants.push_back({"zero point added instead of subtracted", [zp_subtract](const auto& m) {
+                                auto sub = zp_subtract(m);
+                                auto add = std::make_shared<ov::op::v1::Add>(sub->input_value(0), sub->input_value(1));
+                                const auto targets = sub->output(0).get_target_inputs();
+                                for (auto in : targets)
+                                    in.replace_source_output(add);
+                            }});
+    }
     for (const auto& [name, edit] : variants) {
         std::string verdict;
         try {

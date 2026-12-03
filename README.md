@@ -39,11 +39,17 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");
   interleaved with gated full-attention layers (`self_attn`: q split into query and output gate, partial NeoX RoPE,
   `sigmoid(gate)` on the attention output). Limits: linear-attention key/value head dims 128, value heads a multiple
   of key heads, conv kernel 2..8. The conv and recurrent states are f32 on the GPU next to the KV cache.
-- Weights, per linear layer:
-  - **int8** symmetric per output row (`--weight-format int8 --sym`), and/or
-  - **int4** symmetric per group (`--weight-format int4 --sym --group-size N`), with a group size that is a multiple
-    of 32 (unit-tested with 32, 64 and 128). int4 weights stay packed two per byte on the GPU.
-- The embedding / lm_head (tied or separate) must be int8 per row.
+- Weights, per linear layer, in any mix:
+  - **int8** per output row: symmetric (i8, `--weight-format int8 --sym`) or asymmetric (u8 with a u8 zero point per
+    row, `--weight-format int8` without `--sym`, and the `int8_asym` backup precision of int4 exports), and/or
+  - **int4** per group: symmetric (i4, `--weight-format int4 --sym --group-size N`) or asymmetric (u4 with a u4 zero
+    point per group, `--weight-format int4 --group-size N` without `--sym`), with a group size that is a multiple of
+    32 (unit-tested with 32, 64 and 128). int4 weights stay packed two per byte on the GPU.
+
+  Asymmetric weights are dequantized as `(q - zero_point) * scale`, as the graph's
+  `Multiply(Subtract(Convert(q), Convert(zero_point)), scale)` does. Each module is decided on its own, so an IR may
+  mix symmetric and asymmetric modules.
+- The embedding / lm_head (tied or separate) must be int8 per row (symmetric or asymmetric).
 - Batch 1. Greedy or sampled decoding is done by the caller (GenAI); no beam search.
 
 Tested models:
@@ -151,6 +157,9 @@ dispatches and barriers in each recorded program, and the compile time.
 **Decode step.** One command buffer per program, recorded at `compile_model`:
 
 - embedding gather, RMSNorm, int8 matvec and int4 group matvec (both with a fused residual add);
+- for asymmetric weights, the same kernels built with `-DZP` (`*_zp`: they subtract the zero point from each value
+  before the scale), picked per linear at `compile_model`; symmetric models use exactly the kernels and dispatches they
+  used before;
 - fused gate/up/SwiGLU (int8, int4 or mixed);
 - fused q/k-norm + RoPE + KV-cache store (f16 KV cache);
 - decode attention with f32 accumulation, in two forms:
@@ -241,7 +250,11 @@ barriers are costly on a CPU.
   scaling, interleaved rotation). `query_model` reports either all nodes or none.
 - **Shapes.** `head_dim` must be even, at most 256, and `256 % (head_dim / 2) == 0` (e.g. 64, 128, 256). `n_head` must
   be a multiple of `n_kv`. `hidden` and `ffn` must be multiples of 16. int8 row lengths must be multiples of 16; int4
-  group sizes multiples of 32. No zero points (asymmetric weights).
+  group sizes multiples of 32.
+- **Zero points.** Only in the two forms NNCF writes: u8 weights with a u8 zero point per row, and u4 weights with a
+  u4 zero point per group, each zero point of the scale's shape and subtracted before the scale. Signed weights with
+  a zero point, unsigned weights without one, zero points of another type or shape (e.g. one per tensor), and an int4
+  embedding / lm_head are refused at `compile_model`.
 - **Batched prefill** needs `head_dim % 8 == 0` (true for 64, 128 and 256); other models prefill one token per submit.
 - **Memory.** The KV cache is f16 and allocated up front: `2 * layers * n_ctx * n_kv * head_dim * 2` bytes (448 MiB
   for Qwen3-0.6B at 4096). On top come the split attention's partial results (260 KiB for Qwen3-0.6B at 4096) and the
@@ -256,7 +269,8 @@ barriers are costly on a CPU.
   the device from the IR's memory-mapped constants through one 32 MiB staging buffer (scales widened from f16 to f32
   on the way, split weights such as Qwen3.5's query/gate rows copied run by run), so the anonymous memory
   `compile_model` adds does not grow with the model (measured: +23 MiB for Qwen3-0.6B, +12 MiB for Qwen3.5-27B up to
-  the size checks).
+  the size checks). Zero points are streamed the same way, unpacked to one byte per scale into their own device
+  buffer (a quarter of the f32 scales' size; models without zero points have none).
 - **Inputs.** `input_ids` [1, n]; `position_ids` must be consecutive; `attention_mask` must be all ones; `beam_idx`
   must be all zeros. Starting `position_ids` below the cached length rewinds the cache; starting above it is an error.
   Hybrid (Qwen3.5) graphs exported by optimum-intel don't read `position_ids` (their RoPE positions are the cached
@@ -314,7 +328,10 @@ python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and
    positions, split attention over 1 to 4096 positions (tile and split edges, one split, uneven splits, 1 to 8 query
    heads per KV head, `n_ctx` not a multiple of the tile), int4 g32/g64/g128 plus mixed int8/int4 gate/up, and
    head_dim 64, 128 and 256. The prefill kernels are checked the same way with full, partial and single-token chunks,
-   chunks starting at 0, mid-cache and near position 4096, and int8 / int4 / SwiGLU matmuls.
+   chunks starting at 0, mid-cache and near position 4096, and int8 / int4 / SwiGLU matmuls. Every zero-point kernel
+   (decode matvec int8 / int4, the lm_head's row parts, gate/up in every mix of u8, u4, i8 and i4, embedding, prefill
+   matmul and embedding) is checked against the same reference with odd row counts and zero points of 0, the maximum
+   (255 / 15), the middle and random values.
 2. **OpenVINO runtime, CPU vs VULKAN** (`model_test`): four chat-templated prompts give the same token ids on CPU
    (`INFERENCE_PRECISION_HINT=f32`, `DYNAMIC_QUANTIZATION_GROUP_SIZE=0`) and VULKAN, then 64 greedy steps. The long
    mode runs a ~2,870-token prompt and compares 16 greedy steps.
@@ -346,7 +363,8 @@ python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and
    dynamic quantization, f32 KV cache): with CPU defaults, near-ties flip on the CPU side alone.
 4. **Lowering checks** (`lower_test`): the unmodified models are fully supported. Edited copies (a q_proj bias, a RoPE
    attention factor, scaled positions, rotate_half without its negation, embedding / residual / logit scaling) are
-   rejected with `cannot lower`.
+   rejected with `cannot lower`; on asymmetric models also a zero point dropped from, or added instead of subtracted
+   in, a weight's decompression.
 
 ## Provenance
 

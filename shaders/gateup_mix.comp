@@ -4,6 +4,8 @@
 //   FMT 0: int8 per-row (scale per row, applied after the reduction), or
 //   FMT = group size (multiple of 32): int4 packed two per byte, scale per group (applied per 32-value step).
 // Used only when a layer has an int4 gate or up; int8-only models keep gateup.comp.
+// -DZP (gateup_mix_zp, used when the gate or up has zero points): ZP_G / ZP_U = 1 marks that weight asymmetric
+// (u8 / u4 values, (q - zero point) per row / per group); a 0 keeps the symmetric formats above.
 #include "common.glsl"
 #include "q4.glsl"
 layout(local_size_x = 256) in;
@@ -18,6 +20,11 @@ layout(std430, binding = 6) writeonly buffer H { float h[]; };
 #define SOFF_U  p.u0.w
 #define FMT_G   p.u1.x
 #define FMT_U   p.u1.y
+#ifdef ZP
+#define ZP_G    p.u2.x
+#define ZP_U    p.u2.y
+layout(std430, binding = 7) readonly buffer Z { uint zpb[]; };
+#endif
 const uint TPR = 32u;
 const uint RPW = 8u;
 shared float redg[256];
@@ -34,6 +41,33 @@ float dot32(uvec4 q, uint xi) {
            dot(unpack_i4_lo(i.z), x[xi + 4u]) + dot(unpack_i4_hi(i.z), x[xi + 5u]) +
            dot(unpack_i4_lo(i.w), x[xi + 6u]) + dot(unpack_i4_hi(i.w), x[xi + 7u]);
 }
+
+#ifdef ZP
+float dot16z(uvec4 q, uint xi, vec4 z) {
+    return dot(unpack_u8x4(q.x) - z, x[xi]) + dot(unpack_u8x4(q.y) - z, x[xi + 1u]) +
+           dot(unpack_u8x4(q.z) - z, x[xi + 2u]) + dot(unpack_u8x4(q.w) - z, x[xi + 3u]);
+}
+float dot32z(uvec4 q, uint xi, vec4 z) {
+    return dot(unpack_u4_lo(q.x) - z, x[xi]) + dot(unpack_u4_hi(q.x) - z, x[xi + 1u]) +
+           dot(unpack_u4_lo(q.y) - z, x[xi + 2u]) + dot(unpack_u4_hi(q.y) - z, x[xi + 3u]) +
+           dot(unpack_u4_lo(q.z) - z, x[xi + 4u]) + dot(unpack_u4_hi(q.z) - z, x[xi + 5u]) +
+           dot(unpack_u4_lo(q.w) - z, x[xi + 6u]) + dot(unpack_u4_hi(q.w) - z, x[xi + 7u]);
+}
+// the symmetric ROW_DOT below, or its asymmetric form when the weight has zero points
+#define ROW_DOT_ZP(W, FMT, SOFF, ZF, ACC)                                                \
+    if (ZF == 0u) {                                                                      \
+        ROW_DOT(W, FMT, SOFF, ACC)                                                       \
+    } else if (FMT == 0u) {                                                              \
+        uint n16 = IN / 16u, base = row * n16;                                           \
+        vec4 z = vec4(ZP_AT(SOFF + row));                                                \
+        for (uint j = lane; j < n16; j += TPR)                                           \
+            ACC += dot16z(W[base + j], 4u * j, z);                                       \
+    } else {                                                                             \
+        uint n32 = IN / 32u, per = FMT / 32u, base = row * n32, sb = SOFF + row * (IN / FMT); \
+        for (uint j = lane; j < n32; j += TPR)                                           \
+            ACC += dot32z(W[base + j], 8u * j, vec4(ZP_AT(sb + j / per))) * sc[sb + j / per]; \
+    }
+#endif
 
 // GLSL cannot pass buffers to functions, hence a macro per weight binding
 #define ROW_DOT(W, FMT, SOFF, ACC)                                                       \
@@ -53,8 +87,13 @@ void main() {
     uint row = wg_index() * RPW + t / TPR;
     float ag = 0.0, au = 0.0;
     if (row < ROWS) {
+#ifdef ZP
+        ROW_DOT_ZP(wg, FMT_G, SOFF_G, ZP_G, ag)
+        ROW_DOT_ZP(wu, FMT_U, SOFF_U, ZP_U, au)
+#else
         ROW_DOT(wg, FMT_G, SOFF_G, ag)
         ROW_DOT(wu, FMT_U, SOFF_U, au)
+#endif
     }
     redg[t] = ag;
     redu[t] = au;

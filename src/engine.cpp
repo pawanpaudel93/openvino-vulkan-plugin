@@ -91,6 +91,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         size_t item;
         uint32_t scale_off, rows, cols;
         uint32_t group;  // 0: int8 per-row; else int4 group size
+        bool zp;         // asymmetric: zero points at the scales' offset in the zero-point buffer
     };
     struct Part {
         size_t item;
@@ -124,7 +125,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         if (bytes > max_bind)
             throw std::runtime_error("VULKAN: " + l.module + " (" + mib(bytes) + ") exceeds one storage binding");
         items.push_back({&l, 0, l.rows, bytes});
-        return {items.size() - 1, add_scales(l), l.rows, l.cols, l.group};
+        return {items.size() - 1, add_scales(l), l.rows, l.cols, l.group, l.zp != nullptr};
     };
     // a table too large for one binding (embedding / lm_head: 148 MiB for Qwen3-0.6B) is split into row parts
     auto add_parts = [&](const Linear& l, uint32_t& scale_off) {
@@ -234,7 +235,12 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const VkDeviceSize pf_hybrid = M.hybrid ? VkDeviceSize(NH) * HD + CH + 2 * NV + 2 * NV * DV : 0;  // per token
     const VkDeviceSize pf_bytes =
         T ? VkDeviceSize(T) * 4 * (2 * H + 2 * NH * HD + 2 * NKV * HD + F + pf_hybrid) + VkDeviceSize(H) * 4 : 0;
-    VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(n_attn) + VkDeviceSize(n_scales + n_norms) * 4 +
+    // asymmetric weights: their zero points, one byte per scale slot at the scale's index (symmetric models: none)
+    bool any_zp = false;
+    for (const auto& sa : scale_at)
+        any_zp |= sa.first->zp != nullptr;
+    const VkDeviceSize zp_bytes = any_zp ? align_up(VkDeviceSize(n_scales), 4) : 0;
+    VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(n_attn) + VkDeviceSize(n_scales + n_norms) * 4 + zp_bytes +
                         VkDeviceSize(n_ctx) * half_rot * 8 + ap.part_floats * 4 + pf_bytes + rec_bytes;
     for (VkDeviceSize b : slab_size)
         need += b;
@@ -276,6 +282,27 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                 done += k;
             }
         });
+    }
+    // zero points (a quarter of the scales' size, so within one binding too): unpacked to one byte each on the way
+    const Buffer* b_zp = nullptr;
+    if (any_zp) {
+        b_zp = make("zero_points", zp_bytes);
+        d.fill_zero(*b_zp);  // the slots of symmetric weights (never read)
+        const uint64_t stage_bytes = d.staging_size();
+        for (const auto& [lp, off] : scale_at) {
+            const Linear& l = *lp;
+            if (!l.zp)
+                continue;
+            const uint64_t rs = l.row_scales();
+            l.for_rows(0, l.rows, [&](uint32_t src, uint32_t row, uint32_t n) {
+                const uint64_t count = uint64_t(n) * rs;
+                for (uint64_t done = 0; done < count;) {
+                    const uint64_t k = std::min(count - done, stage_bytes);
+                    l.read_zero_points(uint64_t(src) * rs + done, k, d.stage(*b_zp, off + uint64_t(row) * rs + done, k));
+                    done += k;
+                }
+            });
+        }
     }
     const Buffer* b_norms = make("norms", VkDeviceSize(n_norms) * 4);
     for (const auto& [v, off] : norm_at)
@@ -366,6 +393,16 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     // int4 kernels are created only for models that have int4 weights (int8 models build exactly what they did)
     const vkrt::Kernel* k_mv4 = any_int4 ? &d.kernel("matvec_q4") : nullptr;
     const vkrt::Kernel* k_gu_mix = any_int4 ? &d.kernel("gateup_mix") : nullptr;
+    // zero-point kernels only for models with asymmetric weights (symmetric models build exactly what they did)
+    bool zp_dec = M.lm_head.zp != nullptr, zp_q4 = false;  // the lm_head is int8 (lowering)
+    for (const Layer& l : M.layers)
+        for (const Linear* x : {&l.q, &l.k, &l.v, &l.o, &l.q_gate, &l.gate, &l.up, &l.down, &l.qkv, &l.z, &l.a, &l.b,
+                                &l.out})
+            (x->group ? zp_q4 : zp_dec) |= x->zp != nullptr;
+    const vkrt::Kernel* k_mvz = zp_dec ? &d.kernel("matvec_zp") : nullptr;
+    const vkrt::Kernel* k_mv4z = zp_q4 ? &d.kernel("matvec_q4_zp") : nullptr;
+    const vkrt::Kernel* k_gu_zp = any_zp ? &d.kernel("gateup_mix_zp") : nullptr;
+    const vkrt::Kernel* k_embed_zp = M.embed.zp ? &d.kernel("embed_zp") : nullptr;
     const vkrt::Kernel* k_conv = M.hybrid ? &d.kernel("conv") : nullptr;
     const vkrt::Kernel* k_dn = M.hybrid ? &d.kernel("deltanet") : nullptr;
     const vkrt::Kernel* k_gm = M.hybrid ? &d.kernel("gate_mul") : nullptr;
@@ -418,12 +455,19 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         z.barrier_after = barrier;
         ds.push_back(z);
     };
+    // asymmetric: the same dispatch on the zero-point kernel, which also binds the zero points
+    auto with_zp = [&](const vkrt::Kernel* k) {
+        ds.back().kernel = k;
+        ds.back().storage.push_back({b_zp});
+    };
     auto linear = [&](const Buffer* in, const Lin& l, const Buffer* out, uint32_t add, bool barrier) {
         matvec(in, W(l.item), l.scale_off, l.rows, l.cols, out, 0, add, barrier);
         if (l.group) {  // same bindings and params, plus the group size, on the int4 kernel
             ds.back().kernel = k_mv4;
             ds.back().params.u[5] = l.group;
         }
+        if (l.zp)
+            with_zp(l.group ? k_mv4z : k_mvz);
     };
 
     for (size_t i = 0; i < embed_parts.size(); ++i) {
@@ -434,6 +478,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         z.storage = {W(embed_parts[i].item), {b_scales}, {x}};
         z.barrier_after = i + 1 == embed_parts.size();  // parts write disjoint cases (only one holds the token)
         ds.push_back(z);
+        if (M.embed.zp)
+            with_zp(k_embed_zp);
     }
     for (size_t l = 0; l < lrefs.size(); ++l) {
         const LayerRefs& r = lrefs[l];
@@ -488,13 +534,21 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         g.storage = {{xn}, W(r.gate.item), W(r.up.item), {b_scales}, {h}};
         g.groups = (F + 7) / 8;
         ds.push_back(g);
+        if (r.gate.zp || r.up.zp) {  // zero points in either: the mixed-format kernel with zero points
+            ds.back().params.u[4] = r.gate.group, ds.back().params.u[5] = r.up.group;
+            ds.back().params.u[8] = r.gate.zp, ds.back().params.u[9] = r.up.zp;
+            with_zp(k_gu_zp);
+        }
         linear(h, r.down, x, 1, true);  // x += down_proj(swiglu)
     }
     const size_t n_prefill = ds.size();
     rmsnorm(x, final_norm_off, xn);
-    for (size_t i = 0; i < lm_parts.size(); ++i)
+    for (size_t i = 0; i < lm_parts.size(); ++i) {
         matvec(xn, W(lm_parts[i].item), lm_soff + lm_parts[i].row_begin, lm_parts[i].rows, H, &m_logits,
                lm_parts[i].row_begin, 0, i + 1 == lm_parts.size());
+        if (M.lm_head.zp)
+            with_zp(k_mvz);
+    }
 
     // ---- record once
     m_full = std::make_unique<vkrt::Program>(d, m_step, ds, &m_logits);
@@ -532,6 +586,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         const vkrt::Kernel& p_mm = d.kernel("pf_mm");
         const vkrt::Kernel& p_rope = d.kernel("pf_qkrope");
         const vkrt::Kernel& p_attn = d.kernel("pf_attn");
+        const vkrt::Kernel* p_mm_zp = any_zp ? &d.kernel("pf_mm_zp") : nullptr;
+        const vkrt::Kernel* p_embed_zp = M.embed.zp ? &d.kernel("pf_embed_zp") : nullptr;
         const Buffer* px = make("pf_x", VkDeviceSize(T) * H * 4);
         const Buffer* pxn = make("pf_xn", VkDeviceSize(T) * H * 4);
         const Buffer* pq = make("pf_q", VkDeviceSize(T) * NH * HD * 4);
@@ -567,6 +623,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             z.params.u[0] = l.cols, z.params.u[1] = l.rows, z.params.u[3] = l.scale_off, z.params.u[4] = mode;
             z.params.u[5] = l.group;
             z.storage = {{in}, W(l.item), {b_scales}, {out}};
+            if (l.zp) {
+                z.kernel = p_mm_zp;
+                z.storage.push_back({b_zp});
+            }
             z.groups = (l.rows + 63) / 64 * tok_tiles;
             z.barrier_after = barrier;
             pf.push_back(z);
@@ -577,6 +637,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             z.params.u[0] = embed_parts[i].row_begin, z.params.u[1] = embed_parts[i].rows, z.params.u[2] = H;
             z.params.u[3] = embed_soff;
             z.storage = {W(embed_parts[i].item), {b_scales}, {&m_ids}, {px}};
+            if (M.embed.zp) {
+                z.kernel = p_embed_zp;
+                z.storage.push_back({b_zp});
+            }
             z.groups = T;
             z.barrier_after = i + 1 == embed_parts.size();  // parts write disjoint rows
             pf.push_back(z);

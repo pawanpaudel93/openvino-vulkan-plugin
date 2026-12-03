@@ -424,6 +424,254 @@ void test_gateup_mix(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs_g, uint32_t
     report(name, got, want, 1e-5);
 }
 
+void check_untouched(const char* name, const std::vector<float>& got, const std::vector<float>& before, uint32_t cnt,
+                     uint32_t T, uint32_t width);
+
+// ---- asymmetric weights (the *_zp kernels): u8 per row / u4 per group, w = (q - zero_point) * scale, the zero points
+// one byte per scale slot at the scale's index. Zero points cycle through 0, the maximum (255 / 15), the middle and a
+// random value, so every test sees all of them.
+struct ZWeight {
+    uint32_t rows, cols, group;
+    bool asym;
+    std::vector<int> vals;       // q as stored (unsigned for asym, signed for sym)
+    std::vector<uint8_t> bytes;  // as uploaded
+    std::vector<float> scale;    // per row, or [rows][cols/group]
+    std::vector<uint8_t> zp;     // one per scale (asym)
+    size_t si(uint32_t r, uint32_t c) const { return group ? size_t(r) * (cols / group) + c / group : r; }
+    double w(uint32_t r, uint32_t c) const {
+        const size_t i = si(r, c);
+        return double(scale[i]) * (vals[size_t(r) * cols + c] - (asym ? double(zp[i]) : 0.0));
+    }
+};
+
+ZWeight make_zweight(uint32_t rows, uint32_t cols, uint32_t group, bool asym = true) {
+    ZWeight w{rows, cols, group, asym, {}, {}, {}, {}};
+    const int qmax = group ? 15 : 255;
+    std::uniform_int_distribution<int> dq(asym ? 0 : (group ? -8 : -127), asym ? qmax : (group ? 7 : 127));
+    w.vals.resize(size_t(rows) * cols);
+    for (auto& v : w.vals)
+        v = dq(rng);
+    if (group) {
+        w.bytes.resize(w.vals.size() / 2);
+        for (size_t b = 0; b < w.bytes.size(); ++b)
+            w.bytes[b] = uint8_t((w.vals[2 * b] & 0xf) | ((w.vals[2 * b + 1] & 0xf) << 4));
+    } else {
+        w.bytes.resize(w.vals.size());
+        for (size_t b = 0; b < w.bytes.size(); ++b)
+            w.bytes[b] = uint8_t(w.vals[b] & 0xff);
+    }
+    const size_t ns = group ? size_t(rows) * (cols / group) : rows;
+    w.scale = randf(ns, group ? 0.005f : 0.001f, group ? 0.05f : 0.02f);
+    if (asym) {
+        std::uniform_int_distribution<int> dz(0, qmax);
+        w.zp.resize(ns);
+        for (size_t i = 0; i < ns; ++i)
+            w.zp[i] = uint8_t(i % 4 == 0 ? 0 : i % 4 == 1 ? qmax : i % 4 == 2 ? (qmax + 1) / 2 : dz(rng));
+    }
+    return w;
+}
+
+double ref_zdot(const ZWeight& w, uint32_t r, const float* x) {
+    double acc = 0;
+    for (uint32_t k = 0; k < w.cols; ++k)
+        acc += w.w(r, k) * x[k];
+    return acc;
+}
+
+// scales and zero points of several weights in shared buffers, each at an offset (zero points padded to whole uints)
+struct ScaleZp {
+    std::vector<float> sc;
+    std::vector<uint8_t> zp;
+    uint32_t add(const ZWeight& w, uint32_t pad = 0) {
+        sc.resize(sc.size() + pad, 0.f);
+        zp.resize(sc.size(), 0xa5);  // filler: must never be read
+        const uint32_t off = uint32_t(sc.size());
+        sc.insert(sc.end(), w.scale.begin(), w.scale.end());
+        if (w.asym)
+            zp.insert(zp.end(), w.zp.begin(), w.zp.end());
+        else
+            zp.resize(sc.size(), 0xa5);
+        return off;
+    }
+    std::vector<uint8_t> zp_words() const {
+        std::vector<uint8_t> z(zp);
+        z.resize((z.size() + 3) / 4 * 4, 0xa5);
+        return z;
+    }
+};
+
+void test_matvec_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs, uint32_t mode) {
+    ZWeight w = make_zweight(rows, in, gs);
+    ScaleZp sz;
+    const uint32_t soff = sz.add(w, 7);  // scale_off 7 checks the offset
+    auto x = randf(in);
+    const uint32_t out_off = 3;
+    auto y0 = randf(rows + out_off);
+    const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w.bytes), *bs = c.buf("s", sz.sc), *by = c.buf("y", y0);
+    const Buffer* bz = c.buf("z", sz.zp_words());
+    Dispatch d;
+    d.kernel = &c.dev.kernel(gs ? "matvec_q4_zp" : "matvec_zp");
+    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = out_off, d.params.u[3] = soff, d.params.u[4] = mode;
+    d.params.u[5] = gs;
+    d.storage = {{bx}, {bw}, {bs}, {by}, {bz}};
+    d.groups = (rows + 7) / 8;
+    c.run({d}, 0, 0);
+    auto got = c.get<float>(by, rows, out_off);
+    std::vector<double> want(rows);
+    for (uint32_t r = 0; r < rows; ++r)
+        want[r] = (mode ? y0[out_off + r] : 0.0) + ref_zdot(w, r, x.data());
+    const std::string name = std::string(gs ? "matvec_q4_zp u4 g" + std::to_string(gs) : "matvec_zp u8") + " " +
+                             std::to_string(in) + "->" + std::to_string(rows) + (mode ? " +=" : "");
+    report(name.c_str(), got, want, 1e-5);
+    auto before = c.get<float>(by, out_off);
+    for (uint32_t i = 0; i < out_off; ++i)
+        if (before[i] != y0[i]) {
+            std::printf("  %s wrote outside its output range\n", name.c_str());
+            ++failures;
+            break;
+        }
+}
+
+// the lm_head as the engine records it: row parts of one u8 table, each part's dispatch at its scale / output offset
+void test_lm_parts_zp(Ctx& c, uint32_t in, uint32_t rows) {
+    ZWeight w = make_zweight(rows, in, 0);
+    ScaleZp sz;
+    const uint32_t soff = sz.add(w, 5);
+    auto x = randf(in);
+    const uint32_t split = rows / 2 + 1;
+    const Buffer* bx = c.buf("x", x);
+    const Buffer* wa = c.buf("wa", w.bytes.data(), size_t(split) * in);
+    const Buffer* wb = c.buf("wb", w.bytes.data() + size_t(split) * in, size_t(rows - split) * in);
+    const Buffer *bs = c.buf("s", sz.sc), *bz = c.buf("z", sz.zp_words()), *by = c.buf("y", nullptr, rows * 4);
+    std::vector<Dispatch> ds(2);
+    for (int part = 0; part < 2; ++part) {
+        const uint32_t r0 = part ? split : 0, n = part ? rows - split : split;
+        ds[part].kernel = &c.dev.kernel("matvec_zp");
+        ds[part].params.u[0] = in, ds[part].params.u[1] = n, ds[part].params.u[2] = r0, ds[part].params.u[3] = soff + r0;
+        ds[part].storage = {{bx}, {part ? wb : wa}, {bs}, {by}, {bz}};
+        ds[part].groups = (n + 7) / 8;
+        ds[part].barrier_after = false;
+    }
+    c.run(ds, 0, 0);
+    std::vector<double> want(rows);
+    for (uint32_t r = 0; r < rows; ++r)
+        want[r] = ref_zdot(w, r, x.data());
+    report(("lm_head parts u8 zp " + std::to_string(in) + "->" + std::to_string(rows)).c_str(), c.get<float>(by, rows),
+           want, 1e-5);
+}
+
+// gs 0: int8 per row; asym false: the symmetric format of the same kernel
+void test_gateup_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs_g, bool zp_g, uint32_t gs_u, bool zp_u) {
+    ZWeight wg = make_zweight(rows, in, gs_g, zp_g), wu = make_zweight(rows, in, gs_u, zp_u);
+    ScaleZp sz;
+    const uint32_t soff_g = sz.add(wg, 3), soff_u = sz.add(wu, 1);
+    auto x = randf(in);
+    const Buffer *bx = c.buf("x", x), *bg = c.buf("wg", wg.bytes), *bu = c.buf("wu", wu.bytes), *bs = c.buf("s", sz.sc);
+    const Buffer *bh = c.buf("h", nullptr, rows * 4), *bz = c.buf("z", sz.zp_words());
+    Dispatch d;
+    d.kernel = &c.dev.kernel("gateup_mix_zp");
+    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = soff_g, d.params.u[3] = soff_u;
+    d.params.u[4] = gs_g, d.params.u[5] = gs_u, d.params.u[8] = zp_g, d.params.u[9] = zp_u;
+    d.storage = {{bx}, {bg}, {bu}, {bs}, {bh}, {bz}};
+    d.groups = (rows + 7) / 8;
+    c.run({d}, 0, 0);
+    std::vector<double> want(rows);
+    for (uint32_t r = 0; r < rows; ++r) {
+        const double g = ref_zdot(wg, r, x.data()), u = ref_zdot(wu, r, x.data());
+        want[r] = g / (1.0 + std::exp(-g)) * u;
+    }
+    auto fmt = [](uint32_t gs, bool zp) {
+        return std::string(gs ? (zp ? "u4" : "i4") : (zp ? "u8" : "i8"));
+    };
+    report(("gateup_mix_zp " + fmt(gs_g, zp_g) + "/" + fmt(gs_u, zp_u) + " ->" + std::to_string(rows)).c_str(),
+           c.get<float>(bh, rows), want, 1e-5);
+}
+
+void test_embed_zp(Ctx& c, uint32_t rows, uint32_t cols, uint32_t token) {
+    ZWeight w = make_zweight(rows, cols, 0);
+    ScaleZp sz;
+    const uint32_t soff = sz.add(w, 2);
+    const uint32_t split = rows / 2;
+    const Buffer* wa = c.buf("wa", w.bytes.data(), size_t(split) * cols);
+    const Buffer* wb = c.buf("wb", w.bytes.data() + size_t(split) * cols, size_t(rows - split) * cols);
+    const Buffer *bs = c.buf("s", sz.sc), *bz = c.buf("z", sz.zp_words()), *bx = c.buf("x", nullptr, cols * 4);
+    std::vector<Dispatch> ds(2);
+    for (int part = 0; part < 2; ++part) {
+        ds[part].kernel = &c.dev.kernel("embed_zp");
+        ds[part].params.u[0] = part ? split : 0, ds[part].params.u[1] = part ? rows - split : split;
+        ds[part].params.u[2] = cols, ds[part].params.u[3] = soff;
+        ds[part].storage = {{part ? wb : wa}, {bs}, {bx}, {bz}};
+        ds[part].barrier_after = false;
+    }
+    c.run(ds, token, 0);
+    std::vector<double> want(cols);
+    for (uint32_t i = 0; i < cols; ++i)
+        want[i] = w.w(token, i);
+    report(("embed_zp u8 (token " + std::to_string(token) + ", zp " + std::to_string(w.zp[token]) + ")").c_str(),
+           c.get<float>(bx, cols), want, 1e-6);
+}
+
+void test_pf_embed_zp(Ctx& c, uint32_t rows, uint32_t cols, uint32_t T, const std::vector<uint32_t>& ids) {
+    const uint32_t cnt = uint32_t(ids.size());
+    ZWeight w = make_zweight(rows, cols, 0);
+    ScaleZp sz;
+    const uint32_t soff = sz.add(w, 6);
+    const uint32_t split = rows / 2;
+    const Buffer* wa = c.buf("wa", w.bytes.data(), size_t(split) * cols);
+    const Buffer* wb = c.buf("wb", w.bytes.data() + size_t(split) * cols, size_t(rows - split) * cols);
+    std::vector<uint32_t> idv(ids);
+    idv.resize(T, 0);
+    auto x0 = randf(size_t(T) * cols);
+    const Buffer *bs = c.buf("s", sz.sc), *bz = c.buf("z", sz.zp_words()), *bi = c.buf("ids", idv), *bx = c.buf("x", x0);
+    std::vector<Dispatch> ds(2);
+    for (int part = 0; part < 2; ++part) {
+        ds[part].kernel = &c.dev.kernel("pf_embed_zp");
+        ds[part].params.u[0] = part ? split : 0, ds[part].params.u[1] = part ? rows - split : split;
+        ds[part].params.u[2] = cols, ds[part].params.u[3] = soff;
+        ds[part].storage = {{part ? wb : wa}, {bs}, {bi}, {bx}, {bz}};
+        ds[part].groups = T;
+        ds[part].barrier_after = false;
+    }
+    c.run(ds, 0, 0, cnt);
+    auto all = c.get<float>(bx, size_t(T) * cols);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < cnt; ++t)
+        for (uint32_t i = 0; i < cols; ++i)
+            want.push_back(w.w(ids[t], i));
+    report(("pf_embed_zp u8 T" + std::to_string(T) + " n" + std::to_string(cnt)).c_str(),
+           std::vector<float>(all.begin(), all.begin() + size_t(cnt) * cols), want, 1e-6);
+    check_untouched("pf_embed_zp", all, x0, cnt, T, cols);
+}
+
+void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group, uint32_t mode) {
+    ZWeight w = make_zweight(rows, in, group);
+    ScaleZp sz;
+    const uint32_t soff = sz.add(w, 7);
+    auto x = randf(size_t(T) * in);
+    auto y0 = randf(size_t(T) * rows, -2, 2);
+    const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w.bytes), *bs = c.buf("s", sz.sc), *by = c.buf("y", y0);
+    const Buffer* bz = c.buf("z", sz.zp_words());
+    Dispatch d;
+    d.kernel = &c.dev.kernel("pf_mm_zp");
+    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[3] = soff, d.params.u[4] = mode, d.params.u[5] = group;
+    d.storage = {{bx}, {bw}, {bs}, {by}, {bz}};
+    d.groups = (rows + 63) / 64 * ((T + 63) / 64);
+    c.run({d}, 0, 0, cnt);
+    auto all = c.get<float>(by, size_t(T) * rows);
+    std::vector<float> got(all.begin(), all.begin() + size_t(cnt) * rows);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < cnt; ++t)
+        for (uint32_t r = 0; r < rows; ++r) {
+            const double v = ref_zdot(w, r, x.data() + size_t(t) * in), y = y0[size_t(t) * rows + r];
+            want.push_back(mode == 0 ? v : mode == 1 ? y + v : y / (1.0 + std::exp(-y)) * v);
+        }
+    const std::string name = std::string("pf_mm_zp ") + (group ? "u4 g" + std::to_string(group) : "u8") + " " +
+                             std::to_string(in) + "->" + std::to_string(rows) + " T" + std::to_string(T) + " n" +
+                             std::to_string(cnt) + (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
+    report(name.c_str(), got, want, 1e-5);
+    check_untouched(name.c_str(), all, y0, cnt, T, rows);
+}
+
 // ---- batched prefill kernels (pf_*.comp): a chunk buffer of T rows of which the first cnt are live
 
 // rows >= cnt of a [T][width] output must be left as they were
@@ -892,6 +1140,36 @@ int main() {
         test_deltanet(c, 2, 6, 1, 1, false);    // 3 value heads per key head
         test_gate_mul(c, 2048, 1, 1, false);
         test_gate_mul(c, 2048, 64, 37, true);
+        // asymmetric weights (zero points): odd row counts, zero points 0 / max / middle / random in every test
+        test_matvec_zp(c, 1024, 1001, 0, 0);
+        test_matvec_zp(c, 3072, 1023, 0, 1);
+        test_matvec_zp(c, 16, 7, 0, 0);
+        test_matvec_zp(c, 1024, 2049, 64, 0);
+        test_matvec_zp(c, 3072, 1023, 64, 1);
+        test_matvec_zp(c, 1024, 1001, 128, 0);
+        test_matvec_zp(c, 1024, 999, 32, 1);
+        test_lm_parts_zp(c, 1024, 2001);
+        test_gateup_zp(c, 1024, 3071, 64, true, 64, true);
+        test_gateup_zp(c, 1024, 3071, 64, true, 0, true);
+        test_gateup_zp(c, 1024, 3071, 0, true, 64, true);
+        test_gateup_zp(c, 1024, 3071, 0, true, 0, true);
+        test_gateup_zp(c, 1024, 1001, 64, true, 0, false);  // a symmetric weight beside an asymmetric one
+        test_gateup_zp(c, 1024, 1001, 32, false, 0, true);
+        test_gateup_zp(c, 1024, 1001, 0, false, 128, true);
+        test_embed_zp(c, 1001, 1024, 0);
+        test_embed_zp(c, 1001, 1024, 1);
+        test_embed_zp(c, 1001, 1024, 2);
+        test_embed_zp(c, 1001, 1024, 777);
+        test_pf_embed_zp(c, 1001, 1024, 64, {3, 777, 500, 499, 3, 1000, 0, 1, 2});
+        test_pf_mm_zp(c, 1024, 1001, 64, 64, 0, 0);
+        test_pf_mm_zp(c, 1024, 1001, 64, 37, 0, 1);
+        test_pf_mm_zp(c, 1024, 3071, 64, 33, 0, 2);
+        test_pf_mm_zp(c, 1024, 2049, 64, 64, 64, 0);
+        test_pf_mm_zp(c, 3072, 1023, 64, 5, 64, 1);
+        test_pf_mm_zp(c, 1024, 3071, 64, 64, 64, 2);
+        test_pf_mm_zp(c, 1024, 1001, 128, 70, 128, 0);
+        test_pf_mm_zp(c, 1024, 99, 64, 1, 32, 1);
+        test_pf_mm_zp(c, 16, 71, 32, 3, 0, 0);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

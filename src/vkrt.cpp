@@ -62,6 +62,25 @@ const uint32_t kSpvDeltanet[] = {
 const uint32_t kSpvGateMul[] = {
 #include "gate_mul.spv.inc"
 };
+// asymmetric weights: the kernels above built with -DZP (one more storage binding: the zero points)
+const uint32_t kSpvEmbedZp[] = {
+#include "embed_zp.spv.inc"
+};
+const uint32_t kSpvMatvecZp[] = {
+#include "matvec_zp.spv.inc"
+};
+const uint32_t kSpvMatvecQ4Zp[] = {
+#include "matvec_q4_zp.spv.inc"
+};
+const uint32_t kSpvGateupMixZp[] = {
+#include "gateup_mix_zp.spv.inc"
+};
+const uint32_t kSpvPfEmbedZp[] = {
+#include "pf_embed_zp.spv.inc"
+};
+const uint32_t kSpvPfMmZp[] = {
+#include "pf_mm_zp.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -82,6 +101,11 @@ const Embedded kEmbedded[] = {
     // hybrid (Gated DeltaNet) models
     {"conv", kSpvConv, sizeof kSpvConv, 3},              {"deltanet", kSpvDeltanet, sizeof kSpvDeltanet, 7},
     {"gate_mul", kSpvGateMul, sizeof kSpvGateMul, 2},
+    // asymmetric (zero-point) weights
+    {"embed_zp", kSpvEmbedZp, sizeof kSpvEmbedZp, 4},    {"matvec_zp", kSpvMatvecZp, sizeof kSpvMatvecZp, 5},
+    {"matvec_q4_zp", kSpvMatvecQ4Zp, sizeof kSpvMatvecQ4Zp, 5},
+    {"gateup_mix_zp", kSpvGateupMixZp, sizeof kSpvGateupMixZp, 6},
+    {"pf_embed_zp", kSpvPfEmbedZp, sizeof kSpvPfEmbedZp, 5}, {"pf_mm_zp", kSpvPfMmZp, sizeof kSpvPfMmZp, 5},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

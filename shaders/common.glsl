@@ -30,3 +30,13 @@ vec4 unpack_i8x4(uint u) {
     int i = int(u);
     return vec4(bitfieldExtract(i, 0, 8), bitfieldExtract(i, 8, 8), bitfieldExtract(i, 16, 8), bitfieldExtract(i, 24, 8));
 }
+
+#ifdef ZP
+// Asymmetric weights (the *_zp kernels, compiled from the same sources with -DZP): unsigned values, dequantized as
+// (q - zero_point) * scale. The zero points are one u8 per scale slot, at the scale's index, packed 4 per uint in a
+// buffer the kernel declares as `zpb`.
+vec4 unpack_u8x4(uint u) {
+    return vec4(bitfieldExtract(u, 0, 8), bitfieldExtract(u, 8, 8), bitfieldExtract(u, 16, 8), bitfieldExtract(u, 24, 8));
+}
+#define ZP_AT(i) float(bitfieldExtract(zpb[(i) >> 2u], int(((i) & 3u) * 8u), 8))
+#endif

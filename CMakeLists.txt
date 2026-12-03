@@ -65,6 +65,18 @@ foreach(k ${KERNELS})
         COMMENT "glslc ${k}.comp")
     list(APPEND SPV_INCS ${out})
 endforeach()
+# <k>_zp: the same kernel for asymmetric weights (zero points), compiled from the same source with -DZP; the kernels
+# above are built without it, so their SPIR-V does not change
+set(ZP_KERNELS embed matvec matvec_q4 gateup_mix pf_embed pf_mm)
+foreach(k ${ZP_KERNELS})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
+    set(out ${SPV_DIR}/${k}_zp.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DZP -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
+        DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/q4.glsl
+        COMMENT "glslc -DZP ${k}.comp")
+    list(APPEND SPV_INCS ${out})
+endforeach()
 add_custom_target(kernels DEPENDS ${SPV_INCS})
 
 add_library(vkrt STATIC src/vkrt.cpp)

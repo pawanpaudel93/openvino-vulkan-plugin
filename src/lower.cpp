@@ -90,7 +90,33 @@ std::shared_ptr<const Constant> const_value(const Node* n) {
 
 using ModuleOf = std::unordered_map<const Node*, std::string>;
 
-// the module whose quantized weight reaches MatMul `mm` (through its dequantize Convert/Multiply)
+// An asymmetric weight's decompression, as NNCF builds it: Multiply(Subtract(Convert(w), Convert(zero_point)), scale)
+// (each operand optionally behind a Convert). Returns the Subtract, or null when the chain is anything else.
+Node* zero_point_subtract(Node* w, const Node* zp, const Node* scale) {
+    auto skip_convert = [](Node* n) {
+        while (is(n, "Convert"))
+            n = n->get_input_node_ptr(0);
+        return n;
+    };
+    const auto cw = consumers(w);
+    if (cw.size() != 1 || !is(cw[0], "Convert"))
+        return nullptr;
+    const auto cs = consumers(cw[0]);
+    if (cs.size() != 1 || !is(cs[0], "Subtract"))
+        return nullptr;
+    Node* sub = cs[0];
+    if (sub->get_input_node_ptr(0) != cw[0] || skip_convert(sub->get_input_node_ptr(1)) != zp)
+        return nullptr;
+    const auto cm = consumers(sub);
+    if (cm.size() != 1 || !is(cm[0], "Multiply"))
+        return nullptr;
+    Node* mul = cm[0];
+    const Node* other = mul->get_input_node_ptr(0) == sub ? mul->get_input_node_ptr(1) : mul->get_input_node_ptr(0);
+    return skip_convert(const_cast<Node*>(other)) == scale ? sub : nullptr;
+}
+
+// the module whose quantized weight reaches MatMul `mm` (through its dequantize Convert/Multiply; an asymmetric
+// weight's zero-point Subtract is itself in `module_of`)
 const std::string* matmul_module_of(Node* mm, const ModuleOf& module_of) {
     std::unordered_set<Node*> seen;
     std::vector<Node*> todo = producers(mm);
@@ -344,7 +370,7 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
     const std::string embed_m = P + "embed_tokens";
     if (!lin.count(embed_m))
         fail("a linear_attn (Gated DeltaNet) model without the int8 constant '" + embed_m +
-             "._openvino_orig_weight' (expects an optimum-intel Qwen3.5 export with --weight-format int8|int4 --sym)");
+             "._openvino_orig_weight' (expects an optimum-intel Qwen3.5 export with --weight-format int8|int4)");
     L.embed = get(embed_m);
     hp.hidden = L.embed.cols;
     hp.vocab = L.embed.rows;
@@ -1370,9 +1396,9 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
         }
     }
 
-    size_t n_int4 = 0;
+    size_t n_int4 = 0, n_zp = 0;
     for (const auto& [m, l] : lin)
-        n_int4 += l.group != 0;
+        n_int4 += l.group != 0, n_zp += l.zp != nullptr;
     std::ostringstream s;
     s << "hybrid (Gated DeltaNet + gated attention): hidden=" << H << " layers=" << hp.layers << " (" << n_lin
       << " linear_attn, " << n_full << " self_attn) heads=" << NH << "/" << NKV << " head_dim=" << HD
@@ -1380,7 +1406,8 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
       << " conv_k=" << hp.conv_k << " ffn=" << hp.ffn << " vocab=" << hp.vocab << " rms_eps=" << hp.rms_eps
       << " rope_theta=" << hp.rope_theta << " attn_scale=" << L.attn_scale
       << " tied_lm_head=" << (L.tied ? "yes" : "no") << "; matched " << L.n_graph_ops << " graph ops -> "
-      << lin.size() << " linears (" << n_int4 << " int4), " << L.n_variables << " state variables";
+      << lin.size() << " linears (" << n_int4 << " int4, " << n_zp << " with zero points), " << L.n_variables
+      << " state variables";
     L.summary = s.str();
     return L;
 }
@@ -1429,6 +1456,19 @@ void Linear::read_scales(uint64_t first, uint64_t count, float* dst) const {
     }
 }
 
+void Linear::read_zero_points(uint64_t first, uint64_t count, uint8_t* dst) const {
+    if (!zp)
+        OPENVINO_THROW("VULKAN: ", module, " has no zero points");
+    if (!group) {  // u8
+        std::memcpy(dst, zp + first, count);
+        return;
+    }
+    for (uint64_t i = 0; i < count; ++i) {  // u4: element 2b in the low nibble of byte b, as the weights
+        const uint64_t e = first + i;
+        dst[i] = uint8_t((zp[e / 2] >> ((e & 1) * 4)) & 0xf);
+    }
+}
+
 Lowered lower(const ov::Model& model) {
     Lowered L;
     const auto ops = model.get_ordered_ops();
@@ -1448,28 +1488,37 @@ Lowered lower(const ov::Model& model) {
     // 1. quantized weights + scales, found by name. Per module either
     //    int8 per-row:  i8 [out, in]          + scale [out, 1]          (--weight-format int8 --sym, and int4's backup)
     //    int4 grouped:  i4 [out, groups, gs]  + scale [out, groups, 1]  (--weight-format int4 --sym --group-size gs)
+    //    or the same asymmetric: u8 / u4 values + a zero point of the scale's shape, u8 / u4 as the weight
+    //    (--weight-format int8, int4 --group-size gs, without --sym; int8_asym backup), decided per module
     std::map<std::string, Linear> lin;                       // module -> weight
-    std::unordered_map<const Node*, std::string> module_of;  // weight constant -> module
+    std::unordered_map<const Node*, std::string> module_of;  // weight constant (and zero-point Subtract) -> module
+    std::unordered_set<const Node*> zp_subtracts;            // the asymmetric weights' decompression Subtracts
     for (const auto& [name, c] : by_name) {
         const size_t sl = std::strlen(kSuffix);
         if (name.size() <= sl || name.compare(name.size() - sl, sl, kSuffix) != 0)
             continue;
         const std::string module = name.substr(0, name.size() - sl);
         const auto et = c->get_element_type();
-        if (et != ov::element::i8 && et != ov::element::i4)
+        const bool int8 = et == ov::element::i8 || et == ov::element::u8;
+        const bool asym = et == ov::element::u8 || et == ov::element::u4;
+        if (!int8 && et != ov::element::i4 && et != ov::element::u4)
             fail(module + ": weight is " + et.get_type_name() +
-                 ", only symmetric int8 per-row and int4 per-group weights are supported (export with "
-                 "--weight-format int8 --sym, or int4 --sym --group-size N)");
+                 ", only int8 per-row and int4 per-group weights are supported (i8 / i4 symmetric, u8 / u4 with zero "
+                 "points: export with --weight-format int8 or int4 --group-size N, with or without --sym)");
         auto s = by_name.find(name + "/scale");
         if (s == by_name.end())
-            fail(module + ": no '/scale' constant (only symmetric scale-only weights are supported)");
-        if (by_name.count(name + "/zero_point"))
-            fail(module + ": has a zero point (asymmetric weights are not supported)");
+            fail(module + ": no '/scale' constant");
+        auto z = by_name.find(name + "/zero_point");
+        if (asym && z == by_name.end())
+            fail(module + ": " + et.get_type_name() + " weight without a '/zero_point' constant");
+        if (!asym && z != by_name.end())
+            fail(module + ": signed (" + et.get_type_name() + ") weight with a zero point; zero points are supported "
+                 "only with u8 / u4 weights");
         const auto ws = c->get_shape(), ss = s->second->get_shape();
         Linear l;
         l.module = module;
-        l.w = static_cast<const int8_t*>(c->get_data_ptr());  // i4: two per byte, as OpenVINO stores them
-        if (et == ov::element::i8) {
+        l.w = static_cast<const int8_t*>(c->get_data_ptr());  // i4/u4: two per byte, as OpenVINO stores them
+        if (int8) {
             if (ws.size() != 2 || ss != ov::Shape{ws[0], 1} || ws[1] % 16)
                 fail(module + ": int8 weight " + ws.to_string() + " / scale " + ss.to_string() +
                      " is not per-row with a row length that is a multiple of 16");
@@ -1484,8 +1533,22 @@ Lowered lower(const ov::Model& model) {
         }
         l.rows = uint32_t(ws[0]);  // after the rank checks above
         // a zero dimension passes the "multiple of 16/32" checks above but would divide by zero later
-        if (l.rows == 0 || l.cols == 0 || (et != ov::element::i8 && l.group == 0))
+        if (l.rows == 0 || l.cols == 0 || (!int8 && l.group == 0))
             fail(module + ": weight " + ws.to_string() + " has an empty dimension");
+        if (asym) {
+            // one zero point per scale, of the weight's own type (u8 per row, u4 per group packed like the weight)
+            const Constant* zc = z->second;
+            if (zc->get_element_type() != et || zc->get_shape() != ss)
+                fail(module + ": zero point " + zc->get_element_type().get_type_name() + " " +
+                     zc->get_shape().to_string() + " for a " + et.get_type_name() + " weight " + ws.to_string() +
+                     " with scale " + ss.to_string() + " (expected one " + et.get_type_name() + " per scale)");
+            Node* sub = zero_point_subtract(const_cast<Constant*>(c), zc, s->second);
+            if (!sub)
+                fail(module + ": the zero point is not applied as (Convert(weight) - zero point) * scale");
+            l.zp = static_cast<const uint8_t*>(zc->get_data_ptr());
+            module_of[sub] = module;
+            zp_subtracts.insert(sub);
+        }
         // read on upload (f16/bf16 -> f32 is exact); int4: [out][groups]
         const auto st = s->second->get_element_type();
         if (st != ov::element::f16 && st != ov::element::bf16 && st != ov::element::f32)
@@ -1500,7 +1563,7 @@ Lowered lower(const ov::Model& model) {
             return lower_hybrid(model, ops, type_count, lin, module_of, std::move(L));
     if (!lin.count("self.model.embed_tokens"))
         fail("no 'self.model.embed_tokens._openvino_orig_weight' int8 constant (expects an optimum-intel export with "
-             "--weight-format int8 --sym)");
+             "--weight-format int8|int4)");
 
     auto matmul_module = [&](Node* mm) { return matmul_module_of(mm, module_of); };
     auto search = [&](Node* start, const std::function<std::vector<Node*>(Node*)>& step, int depth) {
@@ -1758,10 +1821,14 @@ Lowered lower(const ov::Model& model) {
             "Add", "Assign", "BitwiseAnd", "Broadcast", "Concat", "Constant", "Convert", "Cos", "Divide", "Gather",
             "LessEqual", "MatMul", "Multiply", "Parameter", "Power", "Range", "ReadValue", "ReduceMean",
             "ReduceProd", "Reshape", "Result", "ScaledDotProductAttention", "Select", "ShapeOf", "Sin", "Slice",
-            "Split", "Sqrt", "Squeeze", "StridedSlice", "Swish", "Transpose", "Unsqueeze"};
+            "Split", "Sqrt", "Squeeze", "StridedSlice", "Subtract", "Swish", "Transpose", "Unsqueeze"};
         for (const auto& [t, n] : type_count)
             if (!kAllowed.count(t))
                 fail("unsupported op type " + t + " (" + std::to_string(n) + "x) in the graph");
+        // Subtract only as an asymmetric weight's zero point (step 1)
+        for (const auto& op : ops)
+            if (is(op.get(), "Subtract") && !zp_subtracts.count(op.get()))
+                fail("a Subtract outside the weights' zero-point decompression (" + op->get_friendly_name() + ")");
 
         // constant-only subgraphs (e.g. a bias or scale constant behind a Convert/Reshape)
         std::unordered_map<const Node*, bool> memo;
@@ -1983,8 +2050,10 @@ Lowered lower(const ov::Model& model) {
     if (hp.hidden % 16 || hp.ffn % 16)
         fail("hidden/ffn sizes must be multiples of 16");
 
-    size_t n_int4 = 0;
+    size_t n_int4 = 0, n_zp = 0;
     std::string group_sizes;
+    for (const auto& [m, l] : lin)
+        n_zp += l.zp != nullptr;
     for (const auto& [m, l] : lin)
         if (l.group) {
             ++n_int4;
@@ -1999,7 +2068,8 @@ Lowered lower(const ov::Model& model) {
       << " head_dim=" << hp.head_dim << " ffn=" << hp.ffn << " vocab=" << hp.vocab << " rms_eps=" << hp.rms_eps
       << " rope_theta=" << hp.rope_theta << " attn_scale=" << L.attn_scale << " tied_lm_head=" << (L.tied ? "yes" : "no")
       << "; matched " << L.n_graph_ops << " graph ops -> " << 7 * hp.layers + 1 << " linears (" << n_int4
-      << " int4 group " << group_sizes << ", " << 7 * hp.layers + 1 - n_int4 << " int8 per-row), "
+      << " int4 group " << group_sizes << ", " << 7 * hp.layers + 1 - n_int4 << " int8 per-row; " << n_zp
+      << " with zero points), "
       << 4 * hp.layers + 1 << " norms, " << hp.layers << " SDPA, " << L.n_variables << " KV variables";
     L.summary = s.str();
     return L;

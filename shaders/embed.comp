@@ -1,6 +1,7 @@
 #version 450
 // Embedding gather: x[c] = scale[token] * W[token, c] for the int8 table. The table is split into row parts (one
 // storage binding may not exceed 128 MiB under WebGPU); one dispatch per part, only the part holding the token writes.
+// -DZP (embed_zp): u8 table with a zero point per row, x[c] = scale[token] * (W[token, c] - zp[token]).
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer W { uint w[]; };      // this part's rows, int8 packed 4 per uint
@@ -10,14 +11,24 @@ layout(std430, binding = 4) writeonly buffer X { float x[]; };
 #define ROWS      p.u0.y
 #define COLS      p.u0.z
 #define SCALE_OFF p.u0.w
+#ifdef ZP
+layout(std430, binding = 5) readonly buffer Z { uint zpb[]; };
+#endif
 void main() {
     uint tok = st.token;
     if (tok < ROW_BEGIN || tok >= ROW_BEGIN + ROWS)
         return;
     float s = sc[SCALE_OFF + tok];
     uint base = (tok - ROW_BEGIN) * (COLS / 4u);
+#ifdef ZP
+    vec4 z = vec4(ZP_AT(SCALE_OFF + tok));
+#endif
     for (uint i = gl_LocalInvocationID.x; i < COLS / 4u; i += 256u) {
+#ifdef ZP
+        vec4 v = (unpack_u8x4(w[base + i]) - z) * s;
+#else
         vec4 v = unpack_i8x4(w[base + i]) * s;
+#endif
         x[4u * i] = v.x;
         x[4u * i + 1u] = v.y;
         x[4u * i + 2u] = v.z;

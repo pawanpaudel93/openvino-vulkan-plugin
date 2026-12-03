@@ -7,3 +7,12 @@ vec4 unpack_i4_lo(int i) {
 vec4 unpack_i4_hi(int i) {
     return vec4(bitfieldExtract(i, 16, 4), bitfieldExtract(i, 20, 4), bitfieldExtract(i, 24, 4), bitfieldExtract(i, 28, 4));
 }
+#ifdef ZP
+// u4 (asymmetric exports): the same packing, values unsigned [0, 15] (bitfieldExtract on a uint zero-extends)
+vec4 unpack_u4_lo(uint u) {
+    return vec4(bitfieldExtract(u, 0, 4), bitfieldExtract(u, 4, 4), bitfieldExtract(u, 8, 4), bitfieldExtract(u, 12, 4));
+}
+vec4 unpack_u4_hi(uint u) {
+    return vec4(bitfieldExtract(u, 16, 4), bitfieldExtract(u, 20, 4), bitfieldExtract(u, 24, 4), bitfieldExtract(u, 28, 4));
+}
+#endif
