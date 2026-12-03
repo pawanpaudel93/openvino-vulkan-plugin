@@ -11,6 +11,11 @@
 // final_input: 1; message_input: query[loop_layer] = 4 queries), out[q] at O_OFF + q * H.
 // NB + 1 <= 5 rows (NB <= 4), NQ <= 4. out must not overlap the block states or the partial state.
 // One workgroup: sums of squares and raw dot products in one pass, then one reduction each.
+// No private arrays: every per-row / per-query value is its own variable (ss0 .. ss4, dt00 .. dt34, ...), and every
+// loop over rows or queries is written out by the FOR_* macros below with `n < N` / `q < NQ` guards. A private array
+// indexed by a runtime loop lands in slow memory on Metal (WebGPU through kwvk): this kernel took 4.19 ms per decode
+// token with arrays, 2.82 ms without (Brave, M4 Max). Each value keeps its summation order, so the results are the
+// same bit for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer BS { float bs[]; };
@@ -48,57 +53,51 @@ float reduce(float v) {
     return r;
 }
 
+// rows n = 0 .. MAXN - 1 and queries q = 0 .. MAXQ - 1, written out (keep in step with MAXN = 5, MAXQ = 4)
+#define FOR_ROWS(X)       X(0) X(1) X(2) X(3) X(4)
+#define FOR_ROWS_OF(X, q) X(q, 0) X(q, 1) X(q, 2) X(q, 3) X(q, 4)
+#define FOR_QUERIES(X)    X(0) X(1) X(2) X(3)
+
+// per row n: its sum of squares, 1 / rms, and its value at the current column; per (q, n): dot product and logit
+#define DECL_ROW(n)   float ss##n = 0.0, rn##n = 0.0, xv##n;
+#define DECL_QN(q, n) float dt##q##n = 0.0, a##q##n = 0.0;
+#define DECL_Q(q)     FOR_ROWS_OF(DECL_QN, q)
+// pass 1, column i: sums of squares and the raw dot products with every query
+#define SQ_ROW(n)     if (uint(n) < N) { xv##n = row_at(uint(n), i); ss##n += xv##n * xv##n; }
+#define DOT_QN(q, n)  if (uint(n) < N) dt##q##n += qv * xv##n;
+#define DOT_Q(q)      if (uint(q) < NQ) { float qv = cn[Q_OFF + uint(q) * H + i]; FOR_ROWS_OF(DOT_QN, q) }
+// the reductions: 1 / rms per row, then the logits
+#define NORM_ROW(n)   if (uint(n) < N) rn##n = 1.0 / sqrt(reduce(ss##n) / float(H) + EPS);
+#define LOGIT_QN(q, n) if (uint(q) < NQ && uint(n) < N) a##q##n = SCALE * reduce(dt##q##n) * rn##n;
+#define LOGIT_Q(q)    FOR_ROWS_OF(LOGIT_QN, q)
+// softmax over the rows of query q (thread 0): max from row 0 up, exp and sum in row order, weights into pr_s
+#define MAX_QN(q, n)  if (uint(n) > 0u && uint(n) < N) m = max(m, a##q##n);
+#define EXP_QN(q, n)  float e##n = 0.0; if (uint(n) < N) { e##n = exp(a##q##n - m); sum += e##n; }
+#define PR_QN(q, n)   if (uint(n) < N) pr_s[uint(q) * MAXN + uint(n)] = e##n / sum * rn##n;
+#define SOFTMAX_Q(q)  if (uint(q) < NQ) { float m = a##q##0; FOR_ROWS_OF(MAX_QN, q) float sum = 0.0; \
+                                       FOR_ROWS_OF(EXP_QN, q) FOR_ROWS_OF(PR_QN, q) }
+// pass 2, column i: out[q] = sum_n p[q][n] * s_n
+#define LOAD_ROW(n)   if (uint(n) < N) xv##n = row_at(uint(n), i);
+#define OUT_QN(q, n)  if (uint(n) < N) acc += pr_s[uint(q) * MAXN + uint(n)] * xv##n;
+#define OUT_Q(q)      if (uint(q) < NQ) { float acc = 0.0; FOR_ROWS_OF(OUT_QN, q) o[O_OFF + uint(q) * H + i] = acc; }
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint N = NB + 1u;
-    float ss[MAXN], dt[MAXQ * MAXN];
-    for (uint n = 0u; n < MAXN; ++n)
-        ss[n] = 0.0;
-    for (uint j = 0u; j < MAXQ * MAXN; ++j)
-        dt[j] = 0.0;
+    FOR_ROWS(DECL_ROW)
+    FOR_QUERIES(DECL_Q)
     for (uint i = t; i < H; i += 256u) {
-        float xv[MAXN];
-        for (uint n = 0u; n < N; ++n) {
-            xv[n] = row_at(n, i);
-            ss[n] += xv[n] * xv[n];
-        }
-        for (uint q = 0u; q < NQ; ++q) {
-            float qv = cn[Q_OFF + q * H + i];
-            for (uint n = 0u; n < N; ++n)
-                dt[q * MAXN + n] += qv * xv[n];
-        }
+        FOR_ROWS(SQ_ROW)
+        FOR_QUERIES(DOT_Q)
     }
-    float rn[MAXN];
-    for (uint n = 0u; n < N; ++n)
-        rn[n] = 1.0 / sqrt(reduce(ss[n]) / float(H) + EPS);
-    float a[MAXQ * MAXN];
-    for (uint q = 0u; q < NQ; ++q)
-        for (uint n = 0u; n < N; ++n)
-            a[q * MAXN + n] = SCALE * reduce(dt[q * MAXN + n]) * rn[n];
+    FOR_ROWS(NORM_ROW)
+    FOR_QUERIES(LOGIT_Q)
     if (t == 0u) {
-        for (uint q = 0u; q < NQ; ++q) {
-            float m = a[q * MAXN];
-            for (uint n = 1u; n < N; ++n)
-                m = max(m, a[q * MAXN + n]);
-            float e[MAXN], sum = 0.0;
-            for (uint n = 0u; n < N; ++n) {
-                e[n] = exp(a[q * MAXN + n] - m);
-                sum += e[n];
-            }
-            for (uint n = 0u; n < N; ++n)
-                pr_s[q * MAXN + n] = e[n] / sum * rn[n];
-        }
+        FOR_QUERIES(SOFTMAX_Q)
     }
     barrier();
     for (uint i = t; i < H; i += 256u) {
-        float xv[MAXN];
-        for (uint n = 0u; n < N; ++n)
-            xv[n] = row_at(n, i);
-        for (uint q = 0u; q < NQ; ++q) {
-            float acc = 0.0;
-            for (uint n = 0u; n < N; ++n)
-                acc += pr_s[q * MAXN + n] * xv[n];
-            o[O_OFF + q * H + i] = acc;
-        }
+        FOR_ROWS(LOAD_ROW)
+        FOR_QUERIES(OUT_Q)
     }
 }
