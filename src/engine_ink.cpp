@@ -741,6 +741,10 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
 
     size_t n_pre = 0, n_pre1 = 0;
     const std::vector<Dispatch> ds = record(true, n_pre), ds1 = record(false, n_pre1);
+    if (vkrt::dump_program_wanted()) {
+        vkrt::dump_program(d, "decode_split", ds);  // positions >= kSplitFrom
+        vkrt::dump_program(d, "decode", ds1);       // below kSplitFrom: single-pass attention
+    }
     m_full = std::make_unique<vkrt::Program>(d, m_step, ds, &m_logits);
     m_prefill = std::make_unique<vkrt::Program>(d, m_step, std::vector<Dispatch>(ds.begin(), ds.begin() + n_pre),
                                                 nullptr);

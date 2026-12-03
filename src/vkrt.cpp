@@ -1,7 +1,11 @@
 #include "vkrt.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
+#include <sstream>
 #include <stdexcept>
 
 namespace vkrt {
@@ -740,6 +744,63 @@ void Program::wait() {
     const VkResult rr = vkResetFences(m_dev.dev(), 1, &m_fence);
     check(r, "vkWaitForFences");
     check(rr, "vkResetFences");
+}
+
+bool dump_program_wanted() {
+    static const bool v = [] {
+        const char* e = std::getenv("OV_VULKAN_DUMP_PROGRAM");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    return v;
+}
+
+void dump_program(const Device& dev, const std::string& label, const std::vector<Dispatch>& ds) {
+    // the grid as Program::init records it
+    const uint32_t max_x = std::min<uint32_t>(65535, dev.props().limits.maxComputeWorkGroupCount[0]);
+    auto line = [](const std::string& s) {
+        std::fprintf(stderr, "[VULKAN] dump%s\n", s.c_str());
+    };
+    std::map<const Buffer*, size_t> ids;
+    std::vector<const Buffer*> order;
+    for (const Dispatch& x : ds)
+        for (const Range& r : x.storage)
+            if (r.buf && ids.emplace(r.buf, order.size()).second)
+                order.push_back(r.buf);
+    {
+        std::ostringstream s;
+        s << "head {\"program\":\"" << label << "\",\"dispatches\":" << ds.size() << ",\"buffers\":" << order.size()
+          << ",\"maxX\":" << max_x << "}";
+        line(s.str());
+    }
+    for (size_t i = 0; i < order.size(); ++i) {
+        std::ostringstream s;
+        s << "buf {\"program\":\"" << label << "\",\"id\":" << i << ",\"name\":\"" << order[i]->name
+          << "\",\"size\":" << order[i]->size << ",\"host\":" << (order[i]->map ? 1 : 0) << "}";
+        line(s.str());
+    }
+    for (size_t i = 0; i < ds.size(); ++i) {
+        const Dispatch& x = ds[i];
+        const uint32_t gx = std::min(x.groups, max_x), gy = (x.groups + gx - 1) / gx;
+        std::ostringstream s;
+        s.precision(9);
+        s << " {\"p\":\"" << label << "\",\"i\":" << i << ",\"k\":\"" << x.kernel->name << "\",\"g\":[" << gx << ","
+          << gy << ",1],\"u\":[";
+        for (int j = 0; j < 12; ++j)
+            s << (j ? "," : "") << x.params.u[j];
+        s << "],\"f\":[";
+        for (int j = 0; j < 4; ++j)
+            s << (j ? "," : "") << x.params.f[j];
+        s << "],\"b\":[";
+        for (size_t j = 0; j < x.storage.size(); ++j) {
+            const Range& r = x.storage[j];
+            const VkDeviceSize size = r.buf ? (r.size ? r.size : r.buf->size - r.off) : 0;
+            s << (j ? "," : "") << "[" << (r.buf ? long(ids[r.buf]) : -1) << "," << r.off << "," << size << ","
+              << (r.size ? 1 : 0) << "]";
+        }
+        s << "],\"bar\":" << (x.barrier_after && i + 1 < ds.size() ? 1 : 0) << "}";
+        line(s.str());
+    }
+    std::fflush(stderr);
 }
 
 }  // namespace vkrt

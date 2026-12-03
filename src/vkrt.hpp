@@ -199,4 +199,11 @@ private:
     size_t m_n_dispatches = 0, m_n_barriers = 0;
 };
 
+// Profiling aid: prints every dispatch of `ds` to stderr, one compact JSON line each, as Program records them
+// (kernel, workgroup grid, Params, the storage bindings' buffer/offset/range, barrier after), after one line per
+// buffer they use. Lines start "[VULKAN] dump" (the kernel bench in the scope's perf/kernels.html reads them).
+// Nothing else changes. Engines call it when dump_program_wanted() (environment OV_VULKAN_DUMP_PROGRAM=1).
+bool dump_program_wanted();
+void dump_program(const Device& dev, const std::string& label, const std::vector<Dispatch>& ds);
+
 }  // namespace vkrt

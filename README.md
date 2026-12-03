@@ -159,6 +159,7 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");  // or add {{"VULKAN_N_CTX", "
 |---|---|
 | Property `VULKAN_N_CTX` | KV-cache length in tokens (default 4096, range 16 to 65536). Unknown properties are accepted and ignored, with one stderr note per key. |
 | Environment `OV_VULKAN_VERBOSE=1` | Per-`infer()` timing on stderr: the host-side split per token (step write, submit, fence wait, logits readback) and the submit count. A batched prefill adds its chunk count and the same split per chunk. |
+| Environment `OV_VULKAN_DUMP_PROGRAM=1` | Profiling aid (Inkling only): at `compile_model`, every dispatch of both decode programs on stderr as `[VULKAN] dump` JSON lines (kernel, grid, Params, binding buffer/offset/range, barrier), after `[VULKAN] dumphead` and one `[VULKAN] dumpbuf` line per buffer. Nothing else changes. |
 
 `compile_model` always logs one line: matched ops, hyperparameters, weight / KV / other buffer sizes, the number of
 dispatches and barriers in each recorded program, and the compile time.
