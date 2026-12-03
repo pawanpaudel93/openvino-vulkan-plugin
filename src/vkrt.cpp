@@ -186,6 +186,9 @@ const uint32_t kSpvPfMmkSum[] = {
 const uint32_t kSpvPfMmF32[] = {
 #include "pf_mm_f32.spv.inc"
 };
+const uint32_t kSpvPfMmZpr[] = {
+#include "pf_mm_zpr.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -243,6 +246,8 @@ const Embedded kEmbedded[] = {
     {"pf_moe_combine", kSpvPfMoeCombine, sizeof kSpvPfMoeCombine, 3},
     {"pf_mmk", kSpvPfMmk, sizeof kSpvPfMmk, 5},          {"pf_mmk_sum", kSpvPfMmkSum, sizeof kSpvPfMmkSum, 3},
     {"pf_mm_f32", kSpvPfMmF32, sizeof kSpvPfMmF32, 3},
+    // the chunk's wide asymmetric linears: 128 x 64 tiles, weights in registers
+    {"pf_mm_zpr", kSpvPfMmZpr, sizeof kSpvPfMmZpr, 5},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

@@ -789,8 +789,8 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     // st.pos + st.n - 1), recorded once, one submit per chunk. Its own activation buffers ([T][...] f32 rows); the
     // weights, the KV caches (RING 0: every slot holds all n_ctx positions, sliding layers too) and the conv states are
     // the decode step's. Per visit, as the decode step does it but for st.n tokens at once: the per-token kernels' -DPF
-    // variants (the same math per token), pf_mm_zp for the wide linears, split-K pf_mmk / pf_mm_f32 for the small ones,
-    // pf_attn_ink, and the chunk MoE (router_pf -> pf_route -> pf_moe gate / up / down -> pf_moe_combine).
+    // variants (the same math per token), pf_mm_zpr for the wide linears, split-K pf_mmk / pf_mm_f32 for the small
+    // ones, pf_attn_ink, and the chunk MoE (router_pf -> pf_route -> pf_moe gate / up / down -> pf_moe_combine).
     // Block states are [n][T][H] (row n of every token contiguous, bound by range as in the decode step). Messages: at
     // the first visit of a later pass, pf_copy snapshots the previous pass's block states after its first one (the
     // rows message_input reads, which this pass overwrites); each visit with messages then computes its own 4 messages
@@ -811,10 +811,10 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
         for (const Lin* l : {&r.gate, &r.up, &r.down})
             if (no_chunk.empty() && (l->group == 0 || l->group % 16 || !l->zp))
                 no_chunk = "pf_moe.comp takes asymmetric u4 experts in groups of a multiple of 16";
-    // split-K slice width of a small matmul `rows` x `in` (0: none, pf_mm_zp's 64 x 64 tiles). Measured in Brave at
+    // split-K slice width of a small matmul `rows` x `in` (0: none, pf_mm_zpr's 128 x 64 tiles). Measured in Brave at
     // T = 512 (CHUNK-IFACE-2 "Measured picks"): 24 / 32 rows of 2304 KC 192, 64 rows of 4608 KC 128, 384 rows of 2304
-    // KC 384, the f32 router 128 rows of 2304 KC 384; linears of >= 1024 rows stay on pf_mm_zp. As slice counts (12,
-    // 36, 6) so smaller models split the same way; a multiple of 16.
+    // KC 384, the f32 router 128 rows of 2304 KC 384; linears of >= 1024 rows stay whole (pf_mm_zpr). As slice counts
+    // (12, 36, 6) so smaller models split the same way; a multiple of 16.
     auto kc_for = [&](uint32_t rows, uint32_t in) -> uint32_t {
         if (rows >= 1024)
             return 0;
@@ -937,20 +937,21 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 throw std::logic_error("VULKAN: chunk split-K partials regions");
             return Range{cpart, VkDeviceSize(reg) * part_region * 4, VkDeviceSize(part_region) * 4};
         };
-        // out (=) l(in) for the chunk's rows: in [T][cols], out [T][rows], both bound by range. Wide linears (and
-        // symmetric ones) on pf_mm(_zp), small ones split-K (pf_mmk + pf_mmk_sum at the next flush, partials in the
-        // next free region).
+        // out (=) l(in) for the chunk's rows: in [T][cols], out [T][rows], both bound by range. Wide linears on
+        // pf_mm_zpr (128 x 64 tiles; symmetric ones on pf_mm, 64 x 64), small ones split-K (pf_mmk + pf_mmk_sum at the
+        // next flush, partials in the next free region).
         auto lin = [&](Range in, const Lin& l, Range out, bool barrier) {
             const uint32_t kc = l.zp ? kc_for(l.rows, l.cols) : 0, ns = nsplit(kc, l.cols);
             Dispatch z;
             z.params.u[0] = l.cols, z.params.u[1] = l.rows, z.params.u[3] = l.scale_off;
             z.params.u[4] = 0, z.params.u[5] = l.group;
             if (kc == 0) {
-                z.kernel = &d.kernel(l.zp ? "pf_mm_zp" : "pf_mm");
+                z.kernel = &d.kernel(l.zp ? "pf_mm_zpr" : "pf_mm");
                 z.storage = {in, W(l.item), {b_scales}, out};
                 if (l.zp)
                     z.storage.push_back({b_zp});
-                z.groups = (l.rows + 63) / 64 * ((T + 63) / 64);
+                const uint32_t bm = l.zp ? 128 : 64;  // row tile
+                z.groups = (l.rows + bm - 1) / bm * ((T + 63) / 64);
                 push(z, barrier);
                 return;
             }

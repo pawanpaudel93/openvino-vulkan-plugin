@@ -102,8 +102,9 @@ foreach(k ${INK_VARIANT_KERNELS})
     list(APPEND SPV_INCS ${out})
 endforeach()
 # Inkling chunked prompt reading (new sources): the MoE pipeline pf_route -> pf_moe (gate, up, down) -> pf_moe_combine,
-# and the split-K small matmuls pf_mmk (u8 / u4 asymmetric) + pf_mmk_sum; pf_mm_f32 is pf_mmk.comp with -DF32W
-set(CHUNK_KERNELS pf_route pf_moe pf_moe_combine pf_mmk pf_mmk_sum)
+# the wide asymmetric linears pf_mm_zpr (u8 / u4, weights in registers), and the split-K small matmuls pf_mmk (u8 / u4
+# asymmetric) + pf_mmk_sum; pf_mm_f32 is pf_mmk.comp with -DF32W
+set(CHUNK_KERNELS pf_route pf_moe pf_moe_combine pf_mm_zpr pf_mmk pf_mmk_sum)
 foreach(k ${CHUNK_KERNELS})
     set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
     set(out ${SPV_DIR}/${k}.spv.inc)

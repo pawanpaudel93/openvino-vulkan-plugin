@@ -209,14 +209,14 @@ one decode step per token. The values were chosen by browser measurement (see [P
 
 **Chunked prompt reading (Inkling-2).** The same 48 layer visits for a chunk of up to 512 prompt tokens, recorded once,
 one submit per chunk (partial chunks run the same program with fewer tokens). The per-token kernels run their `-DPF`
-variants (the same math per token as the decode step), the wide linears (q, k, v, o, output gate) the tiled
-`pf_mm_zp`, the small ones split-K (`pf_mmk` / `pf_mm_f32` + `pf_mmk_sum`: sink, dynamic-conv weights, relative bias,
-message down-projections, router), attention `pf_attn_ink` over the full-length KV cache (sliding layers too: no ring),
-and the experts as one routing plan per visit built on the GPU (`router_pf` -> `pf_route` -> `pf_moe` gate / up / down
--> `pf_moe_combine`). Messages are computed per visit from a snapshot of the previous pass's block states. A chunk's
-cost follows the expert tiles its tokens make live more than its token count, so chunks start from 64 remaining tokens.
-After a chunk, `final_input` for the returned row (`blockres_pf` in row mode) and the decode step's final norm, lm_head
-and softcap run in one submit per row.
+variants (the same math per token as the decode step), the wide linears (q, k, v, o, output gate) `pf_mm_zpr` (128 rows
+x 64 tokens, weights in registers), the small ones split-K (`pf_mmk` / `pf_mm_f32` + `pf_mmk_sum`: sink, dynamic-conv
+weights, relative bias, message down-projections, router), attention `pf_attn_ink` over the full-length KV cache
+(sliding layers too: no ring), and the experts as one routing plan per visit built on the GPU (`router_pf` -> `pf_route`
+-> `pf_moe` gate / up / down -> `pf_moe_combine`). Messages are computed per visit from a snapshot of the previous
+pass's block states. A chunk's cost follows the expert tiles its tokens make live more than its token count, so chunks
+start from 64 remaining tokens. After a chunk, `final_input` for the returned row (`blockres_pf` in row mode) and the
+decode step's final norm, lm_head and softcap run in one submit per row.
 
 **WebGPU limits.** The kernels avoid subgroup operations and keep to WebGPU's default limits: at most 256 invocations
 per workgroup, at most 13,312 bytes of shared memory (split attention; prefill attention uses 10,240 and the prefill

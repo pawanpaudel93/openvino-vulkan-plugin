@@ -1,0 +1,134 @@
+#version 450
+// Prefill linear layer for a chunk of tokens, asymmetric weights (zero points), weights in registers: Y[t][r] (=|+=|
+// swiglu) sum_c W[r, c] * X[t][c] for t < st.n. The same Params, bindings 2..6 (X, W, S, Y, Z), Step.n, MODE and FMT
+// meaning as pf_mm_zp (pf_mm.comp -DZP); Inkling's chunked prompt reading uses it for its wide linears.
+//   FMT 0: u8 + a zero point per row, one scale per row (applied after the sum);
+//   FMT = group size (multiple of 32): u4 packed two per byte + a zero point and scale per group, applied as the
+//   weight is loaded ((q - z) * s).
+// MODE 0: store; 1: add (fused residual add); 2: Y = swish(Y) * v (SwiGLU: the gate's output is already in Y).
+// Tile: 128 rows x 64 tokens per workgroup of 256 invocations = 8 groups of 32 (group = local index / 32; no subgroup
+// operations). Group g computes tokens tok0 + 8 g .. + 7; lane l owns rows row0 + l + 32 j (j < 4): 4 rows x 8 tokens
+// = 32 sums, each its own variable (acc00 .. acc37: row j, token t; a private array indexed in a loop lands in slow
+// memory on Metal). Weights are read straight from W into registers and dequantized there (no weight tile in shared
+// memory); only X goes through shared memory, 64 tokens x BK = 8 columns per step, and every lane of a group reads the
+// same X address (a broadcast).
+// Bits: each output is a sum from 0.0 over ascending columns of (the dequantized weight) * (the X value), then s * sum
+// (FMT 0) and put(), the same order as pf_mm_zp: the same results bit for bit.
+// Needs IN % 8 == 0. Shared memory: 8 x 64 floats = 2,048 bytes (WebGPU's default limit: 16 KiB).
+// Grid: ceil(ROWS / 128) * ceil(T / 64) workgroups, the row tile fastest.
+#define ZP
+#include "common.glsl"
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };     // [chunk][IN]
+layout(std430, binding = 3) readonly buffer W { uint w[]; };     // [ROWS][IN] u8, or [ROWS][IN/2] u4 bytes
+layout(std430, binding = 4) readonly buffer S { float sc[]; };
+layout(std430, binding = 5) buffer Y { float y[]; };             // [chunk][ROWS]
+layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
+#define IN        p.u0.x
+#define ROWS      p.u0.y
+#define SCALE_OFF p.u0.w
+#define MODE      p.u1.x
+#define FMT       p.u1.y
+const uint BM = 128u, BN = 64u, BK = 8u;
+shared float xs[8][64];   // [column in step][token in the workgroup tile]
+
+void put(uint o, float v) {
+    if (MODE == 0u) {
+        y[o] = v;
+    } else if (MODE == 1u) {
+        y[o] += v;
+    } else {
+        float g = y[o];
+        // swish(g) = g * sigmoid(g); the clamp keeps exp() finite (as gateup.comp)
+        y[o] = g / (1.0 + exp(clamp(-g, -80.0, 80.0))) * v;
+    }
+}
+
+// the 8 columns of a step, the 4 rows j and the 8 tokens t of an invocation, written out
+#define FOR_C(X)        X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define FOR_J(X)        X(0) X(1) X(2) X(3)
+#define FOR_T_OF(X, j)  X(j, 0) X(j, 1) X(j, 2) X(j, 3) X(j, 4) X(j, 5) X(j, 6) X(j, 7)
+#define DECL_JT(j, t)   float acc##j##t = 0.0;
+#define DECL_J(j)       FOR_T_OF(DECL_JT, j)
+#define ROW_J(j)        uint r##j = row0 + lane + 32u * uint(j); bool ok##j = r##j < ROWS;
+// FMT 0: the row's zero point, once (pf_mm_zp subtracts ZP_AT(SCALE_OFF + row) from every weight of the row)
+#define ZROW_J(j)       float z##j = ok##j ? ZP_AT(SCALE_OFF + r##j) : 0.0;
+// one step's words of row j: u8 2 words of 4, u4 1 word of 8 (+ the group's scale and zero point)
+#define W8(j, q)        (ok##j ? w[(r##j * IN + k0) / 4u + uint(q)] : 0u)
+#define W4(j, q)        (ok##j ? w[(r##j * IN + k0) / 8u + uint(q)] : 0u)
+#define LW8_J(j)        uint a##j##0 = W8(j, 0), a##j##1 = W8(j, 1);
+#define LW4_J(j)        uint a##j##0 = W4(j, 0); \
+                        uint si##j = SCALE_OFF + r##j * (IN / FMT) + k0 / FMT; \
+                        float s##j = ok##j ? sc[si##j] : 0.0, z##j = ok##j ? ZP_AT(si##j) : 0.0;
+// column c of the step, row j: u8: word c / 4, byte c % 4, minus z (exact: integers in float); u4: nibble c,
+// (q - z) * s. Rows past ROWS: word 0 and z 0 give 0.0 (pf_mm_zp stores 0.0 there; such sums are not stored).
+#define DQ8_0(j) float wv##j = float(bitfieldExtract(a##j##0, 0, 8)) - z##j;
+#define DQ8_1(j) float wv##j = float(bitfieldExtract(a##j##0, 8, 8)) - z##j;
+#define DQ8_2(j) float wv##j = float(bitfieldExtract(a##j##0, 16, 8)) - z##j;
+#define DQ8_3(j) float wv##j = float(bitfieldExtract(a##j##0, 24, 8)) - z##j;
+#define DQ8_4(j) float wv##j = float(bitfieldExtract(a##j##1, 0, 8)) - z##j;
+#define DQ8_5(j) float wv##j = float(bitfieldExtract(a##j##1, 8, 8)) - z##j;
+#define DQ8_6(j) float wv##j = float(bitfieldExtract(a##j##1, 16, 8)) - z##j;
+#define DQ8_7(j) float wv##j = float(bitfieldExtract(a##j##1, 24, 8)) - z##j;
+#define DQ4_0(j) float wv##j = (float(bitfieldExtract(a##j##0, 0, 4)) - z##j) * s##j;
+#define DQ4_1(j) float wv##j = (float(bitfieldExtract(a##j##0, 4, 4)) - z##j) * s##j;
+#define DQ4_2(j) float wv##j = (float(bitfieldExtract(a##j##0, 8, 4)) - z##j) * s##j;
+#define DQ4_3(j) float wv##j = (float(bitfieldExtract(a##j##0, 12, 4)) - z##j) * s##j;
+#define DQ4_4(j) float wv##j = (float(bitfieldExtract(a##j##0, 16, 4)) - z##j) * s##j;
+#define DQ4_5(j) float wv##j = (float(bitfieldExtract(a##j##0, 20, 4)) - z##j) * s##j;
+#define DQ4_6(j) float wv##j = (float(bitfieldExtract(a##j##0, 24, 4)) - z##j) * s##j;
+#define DQ4_7(j) float wv##j = (float(bitfieldExtract(a##j##0, 28, 4)) - z##j) * s##j;
+// acc[j][t] += weight * x (pf_mm_zp's `acc += a * b` with a = weight, b = x)
+#define FMA_JT(j, t)    acc##j##t += wv##j * xv;
+#define FMA_T(c, t)     { float xv = xs[c][g8 + uint(t)]; FMA_JT(0, t) FMA_JT(1, t) FMA_JT(2, t) FMA_JT(3, t) }
+#define FMA_ALL_T(c)    FMA_T(c, 0) FMA_T(c, 1) FMA_T(c, 2) FMA_T(c, 3) FMA_T(c, 4) FMA_T(c, 5) FMA_T(c, 6) FMA_T(c, 7)
+#define STEP8(c)        { DQ8_##c(0) DQ8_##c(1) DQ8_##c(2) DQ8_##c(3) FMA_ALL_T(c) }
+#define STEP4(c)        { DQ4_##c(0) DQ4_##c(1) DQ4_##c(2) DQ4_##c(3) FMA_ALL_T(c) }
+#define STORE_JT(j, t)  { uint tok = tok0 + g8 + uint(t); if (tok < cnt) put(tok * ROWS + r##j, s * acc##j##t); }
+#define STORE_J(j)      if (ok##j) { float s = FMT == 0u ? sc[SCALE_OFF + r##j] : 1.0; FOR_T_OF(STORE_JT, j) }
+
+// X tile of the step: 64 tokens x 8 columns = 128 vec4, one per invocation t < 128 (zeros past the chunk's tokens)
+void load_x(uint t, uint tok0, uint cnt, uint k0) {
+    const uint QPT = BK / 4u;  // vec4 per token per step
+    if (t < 64u * QPT) {
+        uint lt = t / QPT, lq = t % QPT;
+        vec4 xv = tok0 + lt < cnt ? x[((tok0 + lt) * IN + k0) / 4u + lq] : vec4(0.0);
+        xs[lq * 4u + 0u][lt] = xv.x;
+        xs[lq * 4u + 1u][lt] = xv.y;
+        xs[lq * 4u + 2u][lt] = xv.z;
+        xs[lq * 4u + 3u][lt] = xv.w;
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationIndex;
+    uint n_rt = (ROWS + BM - 1u) / BM;
+    uint idx = wg_index();
+    uint row0 = (idx % n_rt) * BM, tok0 = (idx / n_rt) * BN;
+    uint cnt = st.n;
+    if (tok0 >= cnt)
+        return;  // the whole workgroup: this token tile is past the chunk's end
+    uint lane = t % 32u, g8 = (t / 32u) * 8u;
+    FOR_J(ROW_J)
+    FOR_J(DECL_J)
+    if (FMT == 0u) {
+        FOR_J(ZROW_J)
+        for (uint k0 = 0u; k0 < IN; k0 += BK) {
+            load_x(t, tok0, cnt, k0);
+            FOR_J(LW8_J)
+            barrier();
+            FOR_C(STEP8)
+            barrier();  // xs is overwritten by the next step
+        }
+    } else {
+        for (uint k0 = 0u; k0 < IN; k0 += BK) {
+            load_x(t, tok0, cnt, k0);
+            FOR_J(LW4_J)
+            barrier();
+            FOR_C(STEP4)
+            barrier();
+        }
+    }
+    FOR_J(STORE_J)
+}
