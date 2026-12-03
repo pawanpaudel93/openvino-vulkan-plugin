@@ -135,7 +135,8 @@ if not inkling:
     bc.input(0).replace_source_output(new_row.output(0))
     pm.validate_nodes_and_infer_types()
 runs = {}
-for dev, cfg in [("CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}), ("VULKAN", {})]:
+for dev, cfg in [("CPU", {"INFERENCE_PRECISION_HINT": "f32", "DYNAMIC_QUANTIZATION_GROUP_SIZE": "0",
+                         "KV_CACHE_PRECISION": "f32"}), ("VULKAN", {})]:
     r = core.compile_model(pm, dev, cfg).create_infer_request(); r.reset_state()
     t = feed(r, ids, 0)
     runs[dev] = gen(r, t, len(ids), 6)

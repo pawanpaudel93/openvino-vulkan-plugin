@@ -257,9 +257,10 @@ int main(int argc, char** argv) {
         size_t same = 0;
         while (same < a.gen.size() && same < b.gen.size() && a.gen[same] == b.gen[same])
             ++same;
+        std::string forced_report;  // printed under the prompt header
         if (forced) {
             // every step saw the same inputs; a differing top-1 is reported with both devices' margins
-            same = std::min(a.gen.size(), b.gen.size()) - 1;
+            same = std::min(a.gen.size(), b.gen.size());
             size_t agree = 0, n_f = std::min(a.gen.size(), b.gen.size());
             for (size_t s = 0; s < n_f; ++s) {
                 if (a.gen[s] == b.gen[s]) {
@@ -271,11 +272,15 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < ca.size(); ++i)
                     d = std::max(d, double(std::fabs(ca[i] - cb[i])));
                 const int64_t x = a.gen[s], y = b.gen[s];
-                std::printf("  forced step %zu: top-1 differs: CPU %lld by %.3g on CPU, VULKAN %lld by %.3g on VULKAN; "
-                            "this step's max|logit diff| %.4g\n",
-                            s + 1, (long long)x, double(ca[x] - ca[y]), (long long)y, double(cb[y] - cb[x]), d);
+                char line[256];
+                std::snprintf(line, sizeof line,
+                              "  forced step %zu: top-1 differs: CPU %lld by %.3g on CPU, VULKAN %lld by %.3g on VULKAN; "
+                              "this step's max|logit diff| %.4g\n",
+                              s + 1, (long long)x, double(ca[x] - ca[y]), (long long)y, double(cb[y] - cb[x]), d);
+                forced_report += line;
             }
-            std::printf("  forced: top-1 agrees on %zu / %zu steps\n", agree, n_f);
+            forced_report +=
+                "  forced: top-1 agrees on " + std::to_string(agree) + " / " + std::to_string(n_f) + " steps\n";
         }
         // steps 0 .. same saw the same tokens on both devices
         double maxall = 0, maxabs = 0;
@@ -293,6 +298,7 @@ int main(int argc, char** argv) {
                     ids_eq, ids_eq_all);
         std::printf("  max|logit diff| over %zu steps with the same inputs = %.4g (max|CPU logit| %.4g)\n", n_cmp, maxall,
                     maxabs);
+        std::fputs(forced_report.c_str(), stdout);
         if (same < a.gen.size() && same < b.gen.size() && same < a.steps.size() && same < b.steps.size()) {
             // the first differing step saw the same inputs: how close the two picks were on each device
             const auto& ca = a.steps[same];
@@ -303,9 +309,10 @@ int main(int argc, char** argv) {
                         same + 1, (long long)x, ca[x], cb[x], (long long)y, ca[y], cb[y], double(ca[x] - ca[y]),
                         double(cb[y] - cb[x]));
         }
-        std::printf("  greedy common prefix %zu / %zu (CPU %zu tokens, VULKAN %zu tokens)%s\n", same,
-                    std::min(a.gen.size(), b.gen.size()), a.gen.size(), b.gen.size(),
-                    a.gen == b.gen ? " IDENTICAL" : "");
+        if (!forced)
+            std::printf("  greedy common prefix %zu / %zu (CPU %zu tokens, VULKAN %zu tokens)%s\n", same,
+                        std::min(a.gen.size(), b.gen.size()), a.gen.size(), b.gen.size(),
+                        a.gen == b.gen ? " IDENTICAL" : "");
         std::printf("  CPU    text: %s\n", tok.decode(a.gen).c_str());
         std::printf("  VULKAN text: %s\n", tok.decode(b.gen).c_str());
         std::printf("  VULKAN prefill %.1f ms (%zu tokens), decode %.2f ms/token over %zu steps; CPU decode %.2f ms/token\n",
