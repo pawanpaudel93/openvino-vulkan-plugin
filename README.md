@@ -60,6 +60,9 @@ Tested models:
 | `pawanpaudel93/Qwen3-0.6B-int4-sym-g64-r08-ov@e2396a35175e330a5972688249e0f02a146970a6` | 139 linears int4 group 64, 58 int8 per row (backup precision), int8 embedding |
 | `Qwen/Qwen3.5-0.8B`, local optimum-intel export (int8 sym) | all linears int8 per row |
 | `Qwen/Qwen3.5-0.8B`, local optimum-intel export (int4 sym, group 64, ratio 0.8) | 142 linears int4 group 64, the rest int8 per row |
+| `Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca`, local optimum-intel export (int8 asym) | all 197 linears u8 per row with zero points, u8 embedding |
+| `Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca`, local optimum-intel export (int4 asym, group 64, ratio 0.8, `int8_asym` backup) | 139 linears u4 group 64, 58 u8 per row, all with zero points |
+| `Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17`, local optimum-intel export (int4 asym, group 64, ratio 0.8) | 142 linears u4 group 64, 45 u8 per row, all with zero points |
 
 ## Requirements
 
@@ -360,7 +363,8 @@ python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and
    state reset works), plus multi-turn chat through both `start_chat()` and `ChatHistory`. A 3-turn `ChatHistory` chat
    with `enable_thinking=false` exercises GenAI's KV trim (Qwen3's template drops the empty think block of earlier
    turns), and each turn's text is compared with CPU. The CPU pipeline runs at full precision (f32 inference, no
-   dynamic quantization, f32 KV cache): with CPU defaults, near-ties flip on the CPU side alone.
+   dynamic quantization, f32 KV cache) on the stateful SDPA graph (`ATTENTION_BACKEND=SDPA`, the graph VULKAN runs;
+   GenAI's CPU default is paged attention): with CPU defaults, near-ties flip on the CPU side alone.
 4. **Lowering checks** (`lower_test`): the unmodified models are fully supported. Edited copies (a q_proj bias, a RoPE
    attention factor, scaled positions, rotate_half without its negation, embedding / residual / logit scaling) are
    rejected with `cannot lower`; on asymmetric models also a zero point dropped from, or added instead of subtracted

@@ -53,9 +53,12 @@ int main(int argc, char** argv) {
             // CPU is the reference, so run it at full precision: with its defaults (reduced-precision inference,
             // dynamic quantization, u8 KV cache) near-ties flip on the CPU side alone.
             ov::AnyMap props;
+            // ATTENTION_BACKEND=SDPA: the stateful graph VULKAN runs. GenAI's CPU default is the paged-attention
+            // backend, a different graph whose rounding flips near-ties (measured on a Qwen3.5-0.8B int4 asym export:
+            // chat turn 2 '9' vs '6', 0.09 apart on the stateful graph; with SDPA the CPU answers as VULKAN does).
             if (dev == "CPU")
                 props = {{"INFERENCE_PRECISION_HINT", "f32"}, {"DYNAMIC_QUANTIZATION_GROUP_SIZE", "0"},
-                         {"KV_CACHE_PRECISION", "f32"}};
+                         {"KV_CACHE_PRECISION", "f32"}, {"ATTENTION_BACKEND", "SDPA"}};
             ov::genai::LLMPipeline pipe(model_dir, dev, props);
             auto tok = pipe.get_tokenizer();
             auto cfg = pipe.get_generation_config();
