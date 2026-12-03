@@ -1513,6 +1513,32 @@ void test_router(Ctx& c) {
     }
 }
 
+// ---- D26 softcap: Inkling2LoopSoftcap (HF 751-757) on the logits (1534-1535): tanh(x / 30) * 30
+void test_softcap(Ctx& c, uint32_t len) {
+    const uint32_t off = 5, tail = 3;
+    auto y = randf(off + len + tail, -200, 200);
+    const float special[] = {0.f, 1e-7f, -1e-7f, 0.03f, -0.03f, 30.f, -30.f, 89.f, -89.f, 1e4f, -1e4f, 3e38f, -3e38f};
+    for (size_t i = 0; i < sizeof special / sizeof *special; ++i)
+        y[off + 1 + 7 * i] = special[i];
+    for (uint32_t i = 0; i < len; i += 997)  // a slow sweep over the whole range
+        y[off + i] = -3000.f + 6000.f * float(i) / float(len);
+    const Buffer* by = c.buf("y", y);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("softcap");
+    d.params.u[0] = len, d.params.u[1] = off, d.params.f[0] = 30.f;
+    d.storage = {{by}};
+    d.groups = (len + 255) / 256;
+    c.run({d}, 0, 0);
+    auto all = c.get<float>(by, y.size());
+    std::vector<float> got(all.begin() + off, all.begin() + off + len);
+    std::vector<double> want(len);
+    for (uint32_t i = 0; i < len; ++i)
+        want[i] = std::tanh(double(y[off + i]) / 30.0) * 30.0;
+    report(("softcap 30 n=" + std::to_string(len)).c_str(), got, want, 5e-7);  // tolerance x |ref| max (30)
+    check_kept("softcap", all, y, 0, off);
+    check_kept("softcap", all, y, off + len, all.size());
+}
+
 }  // namespace
 
 int main() {
@@ -1681,6 +1707,9 @@ int main() {
         test_kvstore(c, 64, 4, 16, 5, 0);
         // D19 router (f32, top 8 of 128)
         test_router(c);
+        // D26 logits softcap over the real head's 200058 rows
+        test_softcap(c, 200058);
+        test_softcap(c, 1000);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

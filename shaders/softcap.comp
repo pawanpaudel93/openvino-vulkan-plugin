@@ -1,0 +1,17 @@
+#version 450
+// Logits softcap, in place, after the lm_head (HF Inkling2LoopSoftcap, modeling_inkling2_loop.py 751-757 and 1535):
+//   y[OFF + i] <- tanh(y[OFF + i] / CAP) * CAP    for i < LEN; CAP = final_logit_softcapping (30.0)
+// tanh in the overflow-free form of ink.glsl. One invocation per logit.
+#include "common.glsl"
+#include "ink.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) buffer Y { float y[]; };
+#define LEN p.u0.x
+#define OFF p.u0.y
+#define CAP p.f0.x
+void main() {
+    uint i = wg_index() * 256u + gl_LocalInvocationID.x;
+    if (i >= LEN)
+        return;
+    y[OFF + i] = ink_tanh(y[OFF + i] / CAP) * CAP;
+}
