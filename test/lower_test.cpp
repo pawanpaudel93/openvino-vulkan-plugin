@@ -262,7 +262,11 @@ int plan_mode(const std::string& dir) {
     cfg("d_rel", double(P.d_rel));
     cfg("n_routed_experts", double(P.experts));
     cfg("num_experts_per_tok", double(P.c.top_k));
-    cfg("moe_intermediate_size", double(P.moe_inter));
+    // HF Inkling2LoopConfig maps "intermediate_size" to moe_intermediate_size (configuration_inkling2_loop.py
+    // attribute_map): the real Inkling-2-Mini config.json writes the former, the tiny test model the latter
+    double inter = 0;
+    cfg(config_number(json, "moe_intermediate_size", inter) ? "moe_intermediate_size" : "intermediate_size",
+        double(P.moe_inter));
     cfg("unpadded_vocab_size", double(P.vocab));
     cfg("vocab_size", double(P.embed_rows));
     cfg("sliding_window_size", double(P.c.window));
