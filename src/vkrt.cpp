@@ -89,6 +89,9 @@ const uint32_t kSpvMatvecF32[] = {
 const uint32_t kSpvQprep[] = {
 #include "qprep.spv.inc"
 };
+const uint32_t kSpvSconv[] = {
+#include "sconv.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -117,6 +120,7 @@ const Embedded kEmbedded[] = {
     // Inkling-2
     {"matvec_f32", kSpvMatvecF32, sizeof kSpvMatvecF32, 3},
     {"qprep", kSpvQprep, sizeof kSpvQprep, 2},
+    {"sconv", kSpvSconv, sizeof kSpvSconv, 4},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

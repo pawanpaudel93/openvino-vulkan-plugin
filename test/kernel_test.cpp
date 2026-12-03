@@ -1143,6 +1143,61 @@ void test_qprep(Ctx& c, uint32_t hd, uint32_t nh, uint32_t pos, bool logsc, floa
     check_kept(name, all, x, 0, x_off);
 }
 
+// ---- D10 / D17 / D18 sconv: Inkling2LoopShortConvolution's decode path (HF 362-393 with causal_conv1d_update
+// 286-302), several tokens in a row so the state carries. The reference keeps HF's own cache form: conv_state of K
+// columns (lazy_initialization / update_conv_state in cache_utils.py); the GPU keeps the K-1 columns the conv reads.
+// ADD: the residual add that follows (HF 899-905 block residual, 909-910 the MLP residual).
+void test_sconv(Ctx& c, uint32_t ch, uint32_t k, uint32_t steps, bool add) {
+    const uint32_t w_off = 3, s_off = 5, x_off = 2, r_off = 1, km = k - 1;
+    auto cn = randf(w_off + size_t(ch) * k);
+    auto s0 = randf(s_off + size_t(ch) * km + 3, -2, 2);  // a state as left by earlier tokens
+    const Buffer *bn = c.buf("n", cn), *bs = c.buf("s", s0);
+    std::vector<std::vector<double>> hf(ch, std::vector<double>(k, 0.0));  // HF conv_state [C][K]
+    for (uint32_t i = 0; i < ch; ++i)
+        for (uint32_t j = 0; j < km; ++j)
+            hf[i][1 + j] = s0[s_off + size_t(i) * km + j];  // HF's first column is never read again
+    const float div = float(std::sqrt(double(k + 1)));
+    const std::string tag = "sconv C" + std::to_string(ch) + " K" + std::to_string(k) + (add ? " +res" : "");
+    for (uint32_t t = 0; t < steps; ++t) {
+        auto x = randf(x_off + ch + 2, -3, 3);
+        auto r = randf(r_off + ch, -1, 1);
+        const Buffer *bx = c.buf("x", x), *br = c.buf("r", r);
+        Dispatch d;
+        d.kernel = &c.dev.kernel("sconv");
+        d.params.u[0] = ch, d.params.u[1] = k, d.params.u[2] = w_off, d.params.u[3] = s_off;
+        d.params.u[4] = x_off, d.params.u[5] = add ? 1 : 0, d.params.u[6] = r_off;
+        d.params.f[0] = div;
+        d.storage = {{bx}, {bn}, {bs}, {br}};
+        d.groups = (ch + 255) / 256;
+        c.run({d}, 0, 7 + t);
+        auto all = c.get<float>(bx, x.size());
+        std::vector<float> got(all.begin() + x_off, all.begin() + x_off + ch);
+        std::vector<double> want(ch);
+        for (uint32_t i = 0; i < ch; ++i) {
+            // hidden_states_new = cat(conv_state, x); conv_state = its last K columns; out = conv1d(...)[-1]
+            std::vector<double> nw(hf[i]);
+            nw.push_back(x[x_off + i]);
+            hf[i].assign(nw.end() - k, nw.end());
+            double o = 0;
+            for (uint32_t j = 0; j < k; ++j)
+                o += double(cn[w_off + size_t(i) * k + j]) * nw[1 + j];
+            want[i] = (o + x[x_off + i]) / std::sqrt(double(k + 1)) + (add ? double(r[r_off + i]) : 0.0);
+        }
+        report((tag + " token " + std::to_string(t)).c_str(), got, want, 1e-5);
+        check_kept(tag.c_str(), all, x, 0, x_off);
+        check_kept(tag.c_str(), all, x, x_off + ch, all.size());
+    }
+    auto sall = c.get<float>(bs, s0.size());
+    std::vector<float> got(sall.begin() + s_off, sall.begin() + s_off + size_t(ch) * km);
+    std::vector<double> want(size_t(ch) * km);
+    for (uint32_t i = 0; i < ch; ++i)
+        for (uint32_t j = 0; j < km; ++j)
+            want[size_t(i) * km + j] = hf[i][1 + j];
+    report((tag + " (state)").c_str(), got, want, 0);
+    check_kept((tag + " (state)").c_str(), sall, s0, 0, s_off);
+    check_kept((tag + " (state)").c_str(), sall, s0, s_off + size_t(ch) * km, sall.size());
+}
+
 }  // namespace
 
 int main() {
@@ -1296,6 +1351,12 @@ int main() {
         test_qprep(c, 16, 24, 77, false, 8.f, 0.1f, 8192.f);
         test_qprep(c, 16, 24, 9000, true, 8.f, 0.1f, 8192.f);
         test_qprep(c, 300, 5, 9000, true, 22.627416997969522f, 0.1f, 8192.f);  // head dim above 256
+        // D10 k/v static conv (C 1024), D17 / D18 post-attention / post-MLP conv with the residual add (C 2304)
+        test_sconv(c, 1024, 4, 5, false);
+        test_sconv(c, 2304, 4, 5, true);
+        test_sconv(c, 2304, 4, 2, false);
+        test_sconv(c, 1001, 3, 4, true);
+        test_sconv(c, 300, 2, 3, false);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

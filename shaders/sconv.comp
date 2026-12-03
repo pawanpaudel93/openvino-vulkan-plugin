@@ -1,0 +1,47 @@
+#version 450
+// Inkling-2 static short convolution, one decode token, in place (HF Inkling2LoopShortConvolution,
+// modeling_inkling2_loop.py 329-393 with causal_conv1d_update 286-302): per channel c,
+//   window = (state[c][0], ..., state[c][K-2], x[c])          oldest first
+//   x[c] <- (sum_k w[c][k] * window[k] + x[c]) / DIV  (+ r[c])  DIV = sqrt(K + 1) in HF; no activation, no bias
+//   state[c] <- window[1 .. K-1]                              the last K-1 inputs
+// w is the depthwise Conv1d weight [C][K] (torch order: w[c][K-1] weights the current token) at W_OFF of the
+// constants buffer; the state is [C][K-1] f32 at S_OFF. ADD = 1 adds r[R_OFF + c] after the division (the block
+// residual after post_attention_convolution, or the residual after post_mlp_convolution, HF 899-910).
+// Used for the k/v convs of sliding layers (D10), post-attention (D17) and post-MLP (D18). x at X_OFF.
+// One invocation per channel, K <= 8.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) buffer X { float x[]; };
+layout(std430, binding = 3) readonly buffer N { float cn[]; };
+layout(std430, binding = 4) buffer CS { float cs[]; };
+layout(std430, binding = 5) readonly buffer R { float r[]; };
+#define C     p.u0.x
+#define K     p.u0.y
+#define W_OFF p.u0.z
+#define S_OFF p.u0.w
+#define X_OFF p.u1.x
+#define ADD   p.u1.y
+#define R_OFF p.u1.z
+#define DIV   p.f0.x
+void main() {
+    uint c = wg_index() * 256u + gl_LocalInvocationID.x;
+    if (c >= C)
+        return;
+    uint km = K - 1u, sb = S_OFF + c * km, wb = W_OFF + c * K;
+    float xc = x[X_OFF + c];
+    float acc = 0.0;
+    float win[8];
+    for (uint k = 0u; k < km; ++k) {
+        win[k] = cs[sb + k];
+        acc += cn[wb + k] * win[k];
+    }
+    acc += cn[wb + km] * xc;
+    float y = (acc + xc) / DIV;
+    if (ADD == 1u)
+        y += r[R_OFF + c];
+    x[X_OFF + c] = y;
+    for (uint k = 0u; k + 1u < km; ++k)
+        cs[sb + k] = win[k + 1u];
+    if (km > 0u)
+        cs[sb + km - 1u] = xc;
+}
