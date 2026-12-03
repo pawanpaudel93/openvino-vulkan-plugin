@@ -1,7 +1,7 @@
 // Model check: the same token ids through the OpenVINO runtime on CPU (f32, no dynamic quantization) as reference
 // and on VULKAN; stateful loop: prefill the templated prompt, then greedy steps.
 //   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long]
-//              [kvf32 | kvf16] [noeos]
+//              [kvf32 | kvf16] [noeos] [forced] [vscpu=f16|f32] [prompts=<file>]
 // "long" runs only the long-prompt check: a fixed public-domain paragraph (the Gettysburg Address) repeated until the
 // chat-templated prompt reaches kLongTokens tokens, then a question about it. It is the playground's slow case
 // (~2,800 prompt tokens), so it exercises attention over long contexts; run it with OV_VULKAN_VERBOSE=1 for the
@@ -13,6 +13,9 @@
 // "kvf16" sets KV_CACHE_PRECISION=f16 instead: the same KV rounding as VULKAN's f16 cache, so what remains is the
 // engine's own arithmetic.
 // "noeos" keeps generating through end-of-sequence tokens (a random-weight test model emits them anywhere).
+// "vscpu=f16|f32" compares the CPU reference with a second CPU run whose KV_CACHE_PRECISION is f16 or f32 instead of
+// VULKAN (the CPU's own disagreement baseline); the output still labels that second run "VULKAN".
+// "prompts=<file>" takes the prompts from a file, one per line, instead of the four built-in ones.
 // Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1 and over every step both devices
 // computed from the same tokens (the greedy common prefix + 1), greedy common prefix, and VULKAN decode ms/token (wall
 // time around infer()).
@@ -20,6 +23,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -169,7 +173,9 @@ int main(int argc, char** argv) {
                      "  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n"
                      "  kvf16: KV_CACHE_PRECISION=f16 on the CPU reference (the precision VULKAN keeps Inkling's K/V in)\n"
                      "  noeos: generate through end-of-sequence tokens\n"
-                     "  forced: VULKAN is fed the CPU's tokens; compare logits and top-1 at every step\n",
+                     "  forced: VULKAN is fed the CPU's tokens; compare logits and top-1 at every step\n"
+                     "  vscpu=f16|f32: a second CPU run with that KV_CACHE_PRECISION replaces VULKAN (labelled VULKAN)\n"
+                     "  prompts=<file>: one prompt per line instead of the built-in four\n",
                      argv[0], kLongTokens);
         return 2;
     }
@@ -178,7 +184,13 @@ int main(int argc, char** argv) {
     const bool long_mode = argc > 4 && std::string(argv[4]) == "long";
     const int only = argc > 4 && !long_mode ? std::atoi(argv[4]) : -1;
     bool kv_f32 = false, kv_f16 = false, forced = false;
+    std::string vscpu, prompts_file;
     for (int i = 5; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a.rfind("vscpu=", 0) == 0)
+            vscpu = a.substr(6);
+        if (a.rfind("prompts=", 0) == 0)
+            prompts_file = a.substr(8);
         kv_f32 |= std::string(argv[i]) == "kvf32";
         kv_f16 |= std::string(argv[i]) == "kvf16";
         forced |= std::string(argv[i]) == "forced";
@@ -210,10 +222,22 @@ int main(int argc, char** argv) {
     std::printf("CPU reference: INFERENCE_PRECISION_HINT=f32 DYNAMIC_QUANTIZATION_GROUP_SIZE=0 KV_CACHE_PRECISION=%s\n",
                 cpu.get_property("KV_CACHE_PRECISION").as<std::string>().c_str());
     const auto t0 = std::chrono::steady_clock::now();
-    auto vk = core.compile_model(model, "VULKAN");
-    std::printf("VULKAN compile_model: %.1f s; device: %s\n",
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
-                core.get_property("VULKAN", ov::device::full_name).c_str());
+    ov::CompiledModel vk;
+    if (!vscpu.empty()) {
+        if (vscpu != "f16" && vscpu != "f32")
+            throw std::runtime_error("model_test: vscpu= takes f16 or f32");
+        ov::AnyMap b_cfg{{"INFERENCE_PRECISION_HINT", "f32"}, {"DYNAMIC_QUANTIZATION_GROUP_SIZE", "0"},
+                         {"KV_CACHE_PRECISION", vscpu}};
+        vk = core.compile_model(model, "CPU", b_cfg);
+        std::printf("COMPARED DEVICE IS CPU, not VULKAN (labelled VULKAN below): INFERENCE_PRECISION_HINT=f32 "
+                    "DYNAMIC_QUANTIZATION_GROUP_SIZE=0 KV_CACHE_PRECISION=%s\n",
+                    vk.get_property("KV_CACHE_PRECISION").as<std::string>().c_str());
+    } else {
+        vk = core.compile_model(model, "VULKAN");
+        std::printf("VULKAN compile_model: %.1f s; device: %s\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                    core.get_property("VULKAN", ov::device::full_name).c_str());
+    }
 
     int fails = 0;
     double dec_ms = 0;
@@ -225,6 +249,15 @@ int main(int argc, char** argv) {
         return std::vector<int64_t>(enc.data<int64_t>(), enc.data<int64_t>() + enc.get_size());
     };
     std::vector<std::string> prompts = kPrompts;
+    if (!prompts_file.empty()) {
+        std::ifstream f(prompts_file);
+        if (!f)
+            throw std::runtime_error("model_test: cannot read " + prompts_file);
+        prompts.clear();
+        for (std::string line; std::getline(f, line);)
+            if (!line.empty())
+                prompts.push_back(line);
+    }
     if (long_mode) {
         // whole paragraphs until the templated prompt reaches kLongTokens: deterministic for a given tokenizer
         std::string body;
