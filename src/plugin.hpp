@@ -90,6 +90,7 @@ public:
     bool m_pos_from_ids = false;                 // hybrid: the graph's RoPE reads position_ids (else the cached length)
     std::map<std::string, StateVar> m_state_of;  // hybrid: variable id -> what it holds
     int64_t m_vocab = 0;
+    int64_t m_tokens = 0;                        // valid input ids: 0 .. m_tokens - 1 (the embedding's rows)
     int m_ids = -1, m_pos = -1, m_beam = -1, m_mask = -1;  // input indices; -1 = the model has no such input
     std::vector<ov::op::util::VariableInfo> m_variables;
     std::unique_ptr<Engine> m_engine;

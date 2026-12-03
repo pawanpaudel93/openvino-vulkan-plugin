@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "lower.hpp"
@@ -41,13 +42,15 @@ public:
     bool int4_weights() const { return m_int4; }
 
     // Hybrid models: the conv and recurrent states of the DeltaNet layers (f32, in the IR's layout: conv
-    // [channels][conv_k], recurrent [nv][dk][dv]). reset_recurrent() zeroes all of them; read/write_state copy one.
+    // [channels][conv_k], recurrent [nv][dk][dv]); Inkling: the 4 conv states of every slot (f32 [channels][conv_k - 1],
+    // the IR's layout). reset_recurrent() zeroes all of them; read/write_state copy the one `sv` names (a Conv or
+    // Recurrent StateVar of the lowered model).
     bool hybrid() const { return !m_recs.empty(); }
     void reset_recurrent();
-    size_t state_floats(int layer, bool conv) const;
-    // `bytes`: the caller's buffer size; anything but state_floats(layer, conv) * 4 is refused
-    void read_state(int layer, bool conv, float* dst, size_t bytes);
-    void write_state(int layer, bool conv, const float* src, size_t bytes);
+    size_t state_floats(const StateVar& sv) const;
+    // `bytes`: the caller's buffer size; anything but state_floats(sv) * 4 is refused
+    void read_state(const StateVar& sv, float* dst, size_t bytes);
+    void write_state(const StateVar& sv, const float* src, size_t bytes);
 
     uint32_t n_ctx() const { return m_n_ctx; }
     int64_t vocab() const { return m_hp.vocab; }
@@ -57,6 +60,7 @@ public:
 
 private:
     void build(const Lowered& model, uint32_t n_ctx);
+    void build_ink(const InklingPlan& plan, uint32_t n_ctx);  // engine_ink.cpp
     void release();
     void run(vkrt::Program& prog, const vkrt::Step& st, float* logits);
 
@@ -73,13 +77,21 @@ private:
     vkrt::Buffer m_ids;
     std::unique_ptr<vkrt::Program> m_pf_chunk, m_pf_logits;
     std::string m_summary;
-    struct RecAt {
+    struct StateAt {
         const vkrt::Buffer* buf;
-        VkDeviceSize conv, rec;  // offsets of the conv and the recurrent state in `buf`
+        VkDeviceSize off;  // bytes
+        size_t floats;
     };
-    std::vector<const vkrt::Buffer*> m_recs;  // hybrid: one buffer per DeltaNet layer (conv + recurrent state)
-    std::map<int, RecAt> m_rec_at;            // layer -> its states
-    size_t m_conv_floats = 0, m_rec_floats = 0;
+    // hybrid: one buffer per DeltaNet layer (conv + recurrent state); Inkling: one buffer of every conv state
+    std::vector<const vkrt::Buffer*> m_recs;
+    std::map<std::tuple<int, int, int>, StateAt> m_state_at;  // (layer or slot, StateVar::Kind, sub) -> its state
+    const StateAt& state_at(const StateVar& sv) const;
+    int64_t m_tokens = 0;  // valid token ids: 0 .. m_tokens - 1 (the embedding's rows)
 };
+
+// Decode steps at positions below this use the single-pass attention (one workgroup per query head); from here on the
+// split attention. The split's extra dispatch and barrier per layer cost more than they save while the cache is short
+// (measured in a browser, README "Measured performance").
+constexpr uint32_t kSplitFrom = 256;
 
 }  // namespace ovvk

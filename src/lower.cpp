@@ -1475,10 +1475,34 @@ void Linear::read_zero_points(uint64_t first, uint64_t count, uint8_t* dst) cons
 
 Lowered lower(const ov::Model& model) {
     if (is_inkling(model)) {
-        // recognised (lower_inkling refuses anything else with "cannot lower"), but there is no engine for it yet
-        const InklingPlan plan = lower_inkling(model);
-        OPENVINO_THROW("VULKAN: cannot run this model yet: ", plan.summary,
-                       "; the engine does not execute the Inkling plan yet");
+        // lower_inkling refuses anything else with "cannot lower"; the engine records the plan (Engine::build_ink)
+        auto plan = std::make_shared<InklingPlan>(lower_inkling(model));
+        Lowered L;
+        L.hp.hidden = plan->hidden;
+        L.hp.layers = plan->n_layers;
+        L.hp.vocab = plan->vocab;
+        L.embed_rows = plan->embed_rows;
+        L.last_only = plan->last_only;
+        // the conv states summarise every cached token (no rewind, a trim must set them all, reset zeroes them) and
+        // the log scaling reads position_ids: the hybrid models' state and position rules
+        L.hybrid = true;
+        L.positions_from_ids = true;
+        for (const InkState& st : plan->states) {
+            StateVar sv;
+            sv.id = st.id;
+            sv.layer = st.slot;
+            switch (st.kind) {
+            case InkStateKind::Key: sv.kind = StateVar::Kind::Key; break;
+            case InkStateKind::Value: sv.kind = StateVar::Kind::Value; break;
+            default: sv.kind = StateVar::Kind::Conv, sv.sub = int(st.kind) - int(InkStateKind::ConvK); break;
+            }
+            L.states.push_back(sv);
+        }
+        L.n_graph_ops = plan->n_graph_ops;
+        L.n_variables = plan->n_variables;
+        L.summary = plan->summary;
+        L.ink = std::move(plan);
+        return L;
     }
     Lowered L;
     const auto ops = model.get_ordered_ops();

@@ -1,8 +1,8 @@
 // Lowering checks: the unmodified model must be fully supported, and variants that the fused kernels would compute
 // wrongly (a bias, scaled RoPE, extra scalings, a different rotation) must be rejected at compile_model with
 // "cannot lower". The variants are made by editing a supported Qwen3 (dense) or Qwen3.5 (hybrid) IR in memory.
-// An Inkling-2-Mini IR (--attention sdpa export) is recognised but not run yet: the unmodified model must be refused with
-// "cannot run this model yet" (its plan built), and its variants with "cannot lower".
+// An Inkling-2-Mini IR (--attention sdpa export): the unmodified model (and its real-model Clamp form) must compile and
+// be fully supported by query_model, and its variants must be refused with "cannot lower".
 //   lower_test <model_dir> <path to libopenvino_vulkan_plugin.so>
 //   lower_test --plan <model_dir>    Inkling: build the plan in-process, print it, check it against <model_dir>/config.json
 #include <cmath>
@@ -558,29 +558,21 @@ int main(int argc, char** argv) {
     int failures = 0;
     const bool inkling = ovvk::is_inkling(*core.read_model(xml));
 
-    // Inkling: recognised (the plan builds) but not run yet, so compile_model refuses it with "cannot run this model
-    // yet" and query_model reports no op supported
+    // Inkling: the plan builds and the engine records it, so compile_model succeeds and query_model supports every op
     if (inkling) {
         auto m = core.read_model(xml);
         std::string verdict;
         try {
             core.compile_model(m, "VULKAN");
-            verdict = "COMPILED FAIL (no engine for it yet)";
-            ++failures;
+            verdict = "COMPILED OK";
         } catch (const std::exception& e) {
-            const std::string msg = e.what();
-            const size_t at = msg.find("cannot run this model yet: ");
-            if (at == std::string::npos) {
-                verdict = "FAIL: " + msg.substr(0, 400);
-                ++failures;
-            } else {
-                verdict = "RECOGNISED OK: " + msg.substr(at + 27, msg.find('\n', at) - at - 27).substr(0, 600);
-            }
+            verdict = "FAIL: " + std::string(e.what()).substr(0, 400);
+            ++failures;
         }
         std::printf("%-44s %s\n", "unmodified Inkling model", verdict.c_str());
-        const size_t n = core.query_model(m, "VULKAN").size();
-        failures += n != 0;
-        std::printf("%-44s %s (%zu ops)\n", "query_model (no engine yet)", n ? "SUPPORTED FAIL" : "NONE OK", n);
+        const size_t n = core.query_model(m, "VULKAN").size(), all = m->get_ordered_ops().size();
+        failures += n != all;
+        std::printf("%-44s %s (%zu of %zu ops)\n", "query_model", n == all ? "ACCEPTED OK" : "REJECTED FAIL", n, all);
         // the real model's form: OpenVINO folds the rel bias index Minimum(Maximum(d, 0), extent - 1) into one Clamp
         // (window == rel_extent there); the plan must accept it
         auto r = core.read_model(xml);
@@ -600,14 +592,11 @@ int main(int argc, char** argv) {
         std::string v2;
         try {
             core.compile_model(r, "VULKAN");
-            v2 = "COMPILED FAIL";
-            ++failures;
+            failures += folded == 0;
+            v2 = folded ? "COMPILED OK (" + std::to_string(folded) + " index clamps folded)" : "FAIL: nothing folded";
         } catch (const std::exception& e) {
-            const std::string msg = e.what();
-            const bool ok = folded > 0 && msg.find("cannot run this model yet: ") != std::string::npos;
-            failures += !ok;
-            v2 = ok ? "RECOGNISED OK (" + std::to_string(folded) + " index clamps folded)"
-                    : "FAIL: " + msg.substr(0, 400);
+            ++failures;
+            v2 = "FAIL: " + std::string(e.what()).substr(0, 400);
         }
         std::printf("%-44s %s\n", "real-model form: Clamp on the distance", v2.c_str());
     }

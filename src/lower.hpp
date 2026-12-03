@@ -85,8 +85,11 @@ struct Layer {
 struct StateVar {
     enum class Kind { Key, Value, Conv, Recurrent } kind = Kind::Key;
     std::string id;  // VariableInfo::variable_id
-    int layer = -1;  // the decoder layer it belongs to
+    int layer = -1;  // the decoder layer it belongs to (Inkling: the KV / conv state slot)
+    int sub = 0;     // Inkling conv states: 0 conv_k, 1 conv_v, 2 conv_attn, 3 conv_mlp (0 elsewhere)
 };
+
+struct InklingPlan;
 
 struct Lowered {
     HParams hp;
@@ -104,11 +107,15 @@ struct Lowered {
     std::vector<StateVar> states; // hybrid: every state variable, mapped to its layer (empty for dense models)
     size_t n_graph_ops = 0, n_variables = 0;
     std::string summary;          // one-line description for the compile log
+    // Inkling-2-Mini: the whole plan (the engine records it instead of `layers`); hp.hidden / hp.vocab, last_only,
+    // hybrid (conv states: no rewind, positions from position_ids) and states are filled from it too
+    std::shared_ptr<const InklingPlan> ink;
+    int64_t embed_rows = 0;       // rows of the embedding table: valid input ids are 0 .. embed_rows - 1
 };
 
 // Throws ov::Exception ("VULKAN: cannot lower this model: ...") when the structure is not recognised.
 // The returned pointers are valid while `model` is alive.
-// An Inkling-2-Mini IR is recognised by lower_inkling() (below) and then refused: the engine does not run it yet.
+// An Inkling-2-Mini IR is lowered by lower_inkling() (below) and returned as `Lowered::ink`.
 Lowered lower(const ov::Model& model);
 
 // ---------------------------------------------------------------- Inkling-2-Mini (inkling2_loop_text)

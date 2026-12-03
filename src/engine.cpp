@@ -41,17 +41,16 @@ std::string mib(VkDeviceSize b) {
 // (README "Measured performance").
 constexpr uint32_t kChunk = 256;
 
-// Decode steps at positions below this use the single-pass attention (one workgroup per query head); from here on the
-// split attention. The split's extra dispatch and barrier per layer cost more than they save while the cache is short
-// (measured in a browser, README "Measured performance").
-constexpr uint32_t kSplitFrom = 256;
-
 }  // namespace
 
 Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
+    m_tokens = M.embed_rows ? M.embed_rows : M.hp.vocab;
     // A throw part-way leaves buffers and programs that must go before the device does (no destructor runs).
     try {
-        build(M, n_ctx);
+        if (M.ink)
+            build_ink(*M.ink, n_ctx);
+        else
+            build(M, n_ctx);
     } catch (...) {
         release();
         throw;
@@ -350,10 +349,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                 r.rec_buf = make("recurrent" + std::to_string(l), layer_rec);
                 d.fill_zero(*r.rec_buf);
                 m_recs.push_back(r.rec_buf);
-                m_rec_at[int(l)] = {r.rec_buf, r.conv_state, r.rec_state};
+                m_state_at[{int(l), int(StateVar::Kind::Conv), 0}] = {r.rec_buf, r.conv_state, size_t(CH) * CK};
+                m_state_at[{int(l), int(StateVar::Kind::Recurrent), 0}] = {r.rec_buf, r.rec_state,
+                                                                           size_t(NV) * DK * DV};
             }
-        m_conv_floats = size_t(CH) * CK;
-        m_rec_floats = size_t(NV) * DK * DV;
     }
 
     // KV cache: per attention layer, f16, [n_ctx][n_kv][head_dim] (sizes checked above)
@@ -748,14 +747,14 @@ void Engine::release() {
         m_dev->destroy_buffer(m_logits);
     }
     m_recs.clear();
-    m_rec_at.clear();
+    m_state_at.clear();
     m_dev.reset();
 }
 
 void Engine::step(int32_t token, uint32_t pos, float* logits) {
-    if (token < 0 || token >= m_hp.vocab)
+    if (token < 0 || token >= m_tokens)
         throw std::runtime_error("VULKAN: token id " + std::to_string(token) + " out of range [0, " +
-                                 std::to_string(m_hp.vocab) + ")");
+                                 std::to_string(m_tokens) + ")");
     if (pos >= m_n_ctx)
         throw std::runtime_error("VULKAN: position " + std::to_string(pos) + " >= n_ctx " + std::to_string(m_n_ctx) +
                                  " (set property VULKAN_N_CTX)");
@@ -817,30 +816,33 @@ void Engine::reset_recurrent() {
         m_dev->fill_zero(*b);
 }
 
-size_t Engine::state_floats(int layer, bool conv) const {
-    if (!m_rec_at.count(layer))
-        throw std::runtime_error("VULKAN: layer " + std::to_string(layer) + " has no recurrent state");
-    return conv ? m_conv_floats : m_rec_floats;
+const Engine::StateAt& Engine::state_at(const StateVar& sv) const {
+    auto it = m_state_at.find({sv.layer, int(sv.kind), sv.sub});
+    if (it == m_state_at.end())
+        throw std::runtime_error("VULKAN: no recurrent or conv state for " + sv.id);
+    return it->second;
 }
 
-static void check_state_bytes(int layer, bool conv, size_t have, size_t want) {
+size_t Engine::state_floats(const StateVar& sv) const {
+    return state_at(sv).floats;
+}
+
+static void check_state_bytes(const StateVar& sv, size_t have, size_t want) {
     if (have != want)
-        throw std::runtime_error("VULKAN: layer " + std::to_string(layer) + (conv ? " conv" : " recurrent") +
-                                 " state is " + std::to_string(want) + " bytes, the buffer " + std::to_string(have));
+        throw std::runtime_error("VULKAN: state " + sv.id + " is " + std::to_string(want) + " bytes, the buffer " +
+                                 std::to_string(have));
 }
 
-void Engine::read_state(int layer, bool conv, float* dst, size_t bytes) {
-    const size_t want = state_floats(layer, conv) * 4;
-    check_state_bytes(layer, conv, bytes, want);
-    const RecAt& at = m_rec_at.at(layer);
-    m_dev->download(*at.buf, conv ? at.conv : at.rec, dst, want);
+void Engine::read_state(const StateVar& sv, float* dst, size_t bytes) {
+    const StateAt& at = state_at(sv);
+    check_state_bytes(sv, bytes, at.floats * 4);
+    m_dev->download(*at.buf, at.off, dst, at.floats * 4);
 }
 
-void Engine::write_state(int layer, bool conv, const float* src, size_t bytes) {
-    const size_t want = state_floats(layer, conv) * 4;
-    check_state_bytes(layer, conv, bytes, want);
-    const RecAt& at = m_rec_at.at(layer);
-    m_dev->upload(*at.buf, conv ? at.conv : at.rec, src, want);
+void Engine::write_state(const StateVar& sv, const float* src, size_t bytes) {
+    const StateAt& at = state_at(sv);
+    check_state_bytes(sv, bytes, at.floats * 4);
+    m_dev->upload(*at.buf, at.off, src, at.floats * 4);
 }
 
 void Engine::prefill_logits(uint32_t row, float* logits) {

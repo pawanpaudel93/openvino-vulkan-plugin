@@ -117,7 +117,7 @@ target_link_libraries(kernel_test PRIVATE vkrt)
 
 # ---- the plugin
 find_package(OpenVINO REQUIRED COMPONENTS Runtime PATHS ${OV_ROOT}/cmake NO_DEFAULT_PATH)
-add_library(openvino_vulkan_plugin SHARED src/plugin.cpp src/lower.cpp src/engine.cpp)
+add_library(openvino_vulkan_plugin SHARED src/plugin.cpp src/lower.cpp src/engine.cpp src/engine_ink.cpp)
 target_compile_definitions(openvino_vulkan_plugin PRIVATE IMPLEMENT_OPENVINO_RUNTIME_PLUGIN)
 target_include_directories(openvino_vulkan_plugin PRIVATE
     ${OV_DEV_API_DIR}/src/inference/dev_api ${OV_DEV_API_DIR}/src/core/dev_api

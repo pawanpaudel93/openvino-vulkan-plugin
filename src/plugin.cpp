@@ -217,6 +217,7 @@ CompiledModel::CompiledModel(const std::shared_ptr<const ov::Model>& model,
 
     const Lowered lw = lower(*model);
     m_vocab = lw.hp.vocab;
+    m_tokens = lw.embed_rows ? lw.embed_rows : lw.hp.vocab;
     m_last_only = lw.last_only;
     m_hybrid = lw.hybrid;
     m_pos_from_ids = lw.positions_from_ids;
@@ -339,10 +340,9 @@ ov::SoPtr<ov::ITensor> VariableState::get_state() const {
         auto t = ov::make_tensor(m_info.data_type, recurrent_shape());
         float* dst = static_cast<float*>(t->data());
         const size_t bytes = t->get_byte_size();
-        const bool conv = m_sv->kind == StateVar::Kind::Conv;
         const Session& s = *m_session;
         std::lock_guard<std::mutex> lock(m_cm->m_mu);
-        const size_t want = m_cm->m_engine->state_floats(m_sv->layer, conv) * 4;
+        const size_t want = m_cm->m_engine->state_floats(*m_sv) * 4;
         OPENVINO_ASSERT(bytes == want, "VULKAN: recurrent state ", m_name, " declares ", bytes, " bytes, the engine holds ",
                         want);
         if (auto it = s.staged.find(m_name); it != s.staged.end()) {
@@ -351,7 +351,7 @@ ov::SoPtr<ov::ITensor> VariableState::get_state() const {
         } else if (s.zero_recurrent || m_cm->m_owner != s.id) {
             std::memset(dst, 0, bytes);
         } else {
-            m_cm->m_engine->read_state(m_sv->layer, conv, dst, bytes);
+            m_cm->m_engine->read_state(*m_sv, dst, bytes);
         }
         return t;
     }
@@ -373,7 +373,7 @@ void VariableState::set_state(const ov::SoPtr<ov::ITensor>& state) {
         const size_t n = ov::shape_size(want);
         {
             std::lock_guard<std::mutex> lock(m_cm->m_mu);
-            const size_t floats = m_cm->m_engine->state_floats(m_sv->layer, m_sv->kind == StateVar::Kind::Conv);
+            const size_t floats = m_cm->m_engine->state_floats(*m_sv);
             OPENVINO_ASSERT(n == floats && state->get_byte_size() == floats * 4, "VULKAN: set_state(", m_name,
                             ") got ", state->get_byte_size(), " bytes, the engine holds ", floats * 4);
         }
@@ -442,7 +442,7 @@ void InferRequest::infer() {
     OPENVINO_ASSERT(n > 0, "VULKAN: empty input_ids");
     // checked as int64, before the int32 cast below (4294967301 must not become token 5)
     for (int64_t id : ids)
-        OPENVINO_ASSERT(id >= 0 && id < cm.m_vocab, "VULKAN: token id ", id, " out of range [0, ", cm.m_vocab, ")");
+        OPENVINO_ASSERT(id >= 0 && id < cm.m_tokens, "VULKAN: token id ", id, " out of range [0, ", cm.m_tokens, ")");
 
     Session& s = *m_session;
     if (!s.trimmed.empty()) {
@@ -525,7 +525,7 @@ void InferRequest::infer() {
         s.zero_recurrent = false;
         for (const auto& [name, data] : s.staged) {
             const StateVar& sv = cm.m_state_of.at(name);
-            cm.m_engine->write_state(sv.layer, sv.kind == StateVar::Kind::Conv, data.data(), data.size() * 4);
+            cm.m_engine->write_state(sv, data.data(), data.size() * 4);
         }
         s.staged.clear();
     }
