@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
@@ -42,6 +43,29 @@ std::string mib(VkDeviceSize b) {
 constexpr uint32_t kChunk = 256;
 
 }  // namespace
+
+bool chunk_disabled() {
+    static const bool v = [] {
+        const char* e = std::getenv("OV_VULKAN_CHUNK");
+        return e && std::strcmp(e, "0") == 0;
+    }();
+    return v;
+}
+
+int64_t min_chunk_override() {
+    static const int64_t v = [] {
+        const char* e = std::getenv("OV_VULKAN_MIN_CHUNK");
+        if (!e || !*e)
+            return int64_t(0);
+        char* end = nullptr;
+        const long long n = std::strtoll(e, &end, 10);
+        if (*end || n < 1)
+            throw std::runtime_error(std::string("VULKAN: OV_VULKAN_MIN_CHUNK must be a positive integer, got '") + e +
+                                     "'");
+        return int64_t(n);
+    }();
+    return v;
+}
 
 Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
     m_tokens = M.embed_rows ? M.embed_rows : M.hp.vocab;
@@ -231,7 +255,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const vkrt::AttnPlan ap = vkrt::attn_plan(HD, NH, NKV, n_ctx);
     // Batched prefill (pf_attn.comp needs head_dim % 8 == 0): activations for a chunk of T tokens, each buffer
     // within one storage binding; T shrinks for very wide models.
-    uint32_t T = HD % 8 == 0 ? kChunk : 0;
+    uint32_t T = HD % 8 == 0 && !chunk_disabled() ? kChunk : 0;
     const VkDeviceSize widest = 4 * VkDeviceSize(std::max({H, F, NH * HD, CH, NV * DV}));
     while (T > 0 && VkDeviceSize(T) * widest > max_bind)
         T /= 2;
@@ -393,6 +417,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                                 &l.out})
             any_int4 |= x->group != 0;
     m_int4 = any_int4;
+    m_min_batched = kMinBatched;
+    m_min_batched_pos = any_int4 ? kMinBatchedPosInt4 : 0;
     // int4 kernels are created only for models that have int4 weights (int8 models build exactly what they did)
     const vkrt::Kernel* k_mv4 = any_int4 ? &d.kernel("matvec_q4") : nullptr;
     const vkrt::Kernel* k_gu_mix = any_int4 ? &d.kernel("gateup_mix") : nullptr;
@@ -725,7 +751,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         s << "batched prefill: " << m_chunk << " tokens per run, " << m_pf_chunk->n_dispatches() << " dispatches, "
           << m_pf_chunk->n_barriers() << " barriers; ";
     else
-        s << "no batched prefill (head_dim % 8 != 0); ";
+        s << (chunk_disabled() ? "no batched prefill (OV_VULKAN_CHUNK=0); " : "no batched prefill (head_dim % 8 != 0); ");
     s << "upload+record " << secs << " s";
     m_summary = s.str();
 }
@@ -804,9 +830,9 @@ void Engine::prefill(const int32_t* tokens, uint32_t count, uint32_t p0) {
     const auto t = Clock::now();
     auto* ids = static_cast<uint32_t*>(m_ids.map);  // host-coherent, like the Step buffer
     for (uint32_t i = 0; i < count; ++i) {
-        if (tokens[i] < 0 || tokens[i] >= m_hp.vocab)
+        if (tokens[i] < 0 || tokens[i] >= m_tokens)  // the embedding's rows, as step()
             throw std::runtime_error("VULKAN: token id " + std::to_string(tokens[i]) + " out of range [0, " +
-                                     std::to_string(m_hp.vocab) + ")");
+                                     std::to_string(m_tokens) + ")");
         ids[i] = uint32_t(tokens[i]);
     }
     timing.write_us += us_since(t);

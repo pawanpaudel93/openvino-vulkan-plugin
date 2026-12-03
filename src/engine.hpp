@@ -40,6 +40,10 @@ public:
     void prefill_logits(uint32_t row, float* logits);
     // true when any layer has int4 weights: their batched matmul is slower per token than int8's
     bool int4_weights() const { return m_int4; }
+    // When a chunk beats one decode step per token: the caller runs a chunk only while at least min_batched() prompt
+    // tokens remain and the chunk starts at position min_batched_pos() or later; anything else runs decode steps.
+    int64_t min_batched() const { return m_min_batched; }
+    int64_t min_batched_pos() const { return m_min_batched_pos; }
 
     // Hybrid models: the conv and recurrent states of the DeltaNet layers (f32, in the IR's layout: conv
     // [channels][conv_k], recurrent [nv][dk][dv]); Inkling: the 4 conv states of every slot (f32 [channels][conv_k - 1],
@@ -74,6 +78,7 @@ private:
     // batched prefill: the chunk's token ids (host-visible), the chunk program and the one-row logits program
     uint32_t m_chunk = 0;
     bool m_int4 = false;
+    int64_t m_min_batched = 0, m_min_batched_pos = 0;
     vkrt::Buffer m_ids;
     std::unique_ptr<vkrt::Program> m_pf_chunk, m_pf_logits;
     std::string m_summary;
@@ -93,5 +98,25 @@ private:
 // split attention. The split's extra dispatch and barrier per layer cost more than they save while the cache is short
 // (measured in a browser, README "Measured performance").
 constexpr uint32_t kSplitFrom = 256;
+
+// When a batched prefill chunk beats one decode step per token (measured in a browser, README "Measured
+// performance"). Qwen-style models: a chunk's matmuls cost about as much per 64-token tile as 64 decode steps, so a
+// chunk wins only when it is nearly full: from about 225 tokens (int8), hence 240. A step's attention grows with its
+// position and a chunk's much less, so deeper chunks win by more; int4 decode steps are cheaper (half the weight bytes)
+// while int4 chunks are not, so an int4 chunk wins only from about position 1,000.
+constexpr int64_t kMinBatched = 240;
+constexpr int64_t kMinBatchedPosInt4 = 1024;
+// Inkling-2: a chunk's cost follows the expert tiles its tokens make live, not its token count (Brave, M4 Max: a
+// 33-token chunk ~40 ms per layer visit, as much as a full one, vs ~29 ms per one-token decode step for all 48
+// visits), so a chunk wins from roughly 50-100 tokens. Starting point; OV_VULKAN_MIN_CHUNK overrides it (debug).
+constexpr int64_t kMinBatchedInk = 64;
+// Inkling-2 prompt tokens per chunk (pf_route.comp takes at most 512).
+constexpr uint32_t kChunkInk = 512;
+
+// Debug switches read from the environment (README "Usage"): OV_VULKAN_CHUNK=0 builds no batched prefill program
+// (every prompt token one decode step, for A/B runs); OV_VULKAN_MIN_CHUNK=<n> (n >= 1) replaces Inkling's
+// kMinBatchedInk.
+bool chunk_disabled();
+int64_t min_chunk_override();  // 0: not set
 
 }  // namespace ovvk

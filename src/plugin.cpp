@@ -44,14 +44,6 @@ bool Config::set(const std::string& key, const ov::Any& value) {
 
 namespace {
 
-// When a batched prefill chunk beats one decode step per token (measured in a browser, README "Measured
-// performance"). A chunk's matmuls cost about as much per 64-token tile as 64 decode steps, so a chunk wins only when
-// it is nearly full: from about 225 tokens (int8), hence 240. A step's attention grows with its position and a chunk's
-// much less, so deeper chunks win by more; int4 decode steps are cheaper (half the weight bytes) while int4 chunks
-// are not, so an int4 chunk wins only from about position 1,000. Anything else runs one decode step per token.
-constexpr int64_t kMinBatched = 240;
-constexpr int64_t kMinBatchedPosInt4 = 1024;
-
 // GenAI and Core pass generic keys (performance hints, cache dir, ...). They mean nothing here; say so once per key.
 void note_ignored(const std::string& key) {
     static std::mutex mu;
@@ -534,13 +526,14 @@ void InferRequest::infer() {
     s.kv_len = uint32_t(p0);
     Engine& e = *cm.m_engine;
     const StepTiming before = e.timing;
+    // a chunk only while enough tokens remain and from the engine's start position (Engine::min_batched())
     const int64_t T = e.chunk();
-    const int64_t min_pos = e.int4_weights() ? kMinBatchedPosInt4 : 0;
+    const int64_t min_n = e.min_batched(), min_pos = e.min_batched_pos();
     std::vector<int32_t> ids32;  // range-checked above; only a run long enough for a chunk needs them as int32
-    if (T > 0 && n >= kMinBatched)
+    if (T > 0 && n >= min_n)
         ids32.assign(ids.begin(), ids.end());
     for (int64_t i = 0; i < n;) {
-        if (T > 0 && n - i >= kMinBatched && p0 + i >= min_pos) {
+        if (T > 0 && n - i >= min_n && p0 + i >= min_pos) {
             // batched prefill: a chunk of up to T tokens, then the final norm + lm_head only for the rows whose logits
             // are returned (the last one when GenAI slices to the last position; every row otherwise)
             const uint32_t cnt = uint32_t(std::min(T, n - i));
@@ -553,7 +546,7 @@ void InferRequest::infer() {
                 e.prefill_logits(cnt - 1, dst);
             i += cnt;
         } else {
-            // one decode step (a short prompt or remainder, int4 positions below kMinBatchedPosInt4, every decode step)
+            // one decode step (a short prompt or remainder, positions below min_batched_pos(), every decode step)
             const bool want = !last_only || i == n - 1;
             e.step(int32_t(ids[size_t(i)]), uint32_t(p0 + i), want ? dst + (last_only ? 0 : i) * V : nullptr);
             s.kv_len = uint32_t(p0 + i + 1);

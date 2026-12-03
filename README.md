@@ -45,8 +45,9 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");
   with a relative-position bias and a per-head sink, static and dynamic short convs, a sigmoid top-8 router over 128
   u4 experts (one group per row) and a softcapped lm_head. u8 per-row linears, embedding and lm_head with zero points;
   router, gates and convs in f32. The 192 conv states are f32 on the GPU; the KV cache is f16 (the IR declares f32).
-  Prompt tokens run one per submit (no batched prefill). Each layer's expert tensor (162 MiB on the real model) is
-  bound whole, so the device must allow storage bindings that large (`maxStorageBufferRange`).
+  Prompts are read in chunks of up to 512 tokens (see "Chunked prompt reading (Inkling-2)" below). Each layer's expert
+  tensor (162 MiB on the real model) is bound whole, so the device must allow storage bindings that large
+  (`maxStorageBufferRange`).
 - Weights, per linear layer, in any mix:
   - **int8** per output row: symmetric (i8, `--weight-format int8 --sym`) or asymmetric (u8 with a u8 zero point per
     row, `--weight-format int8` without `--sym`, and the `int8_asym` backup precision of int4 exports), and/or
@@ -159,7 +160,9 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");  // or add {{"VULKAN_N_CTX", "
 |---|---|
 | Property `VULKAN_N_CTX` | KV-cache length in tokens (default 4096, range 16 to 65536). Unknown properties are accepted and ignored, with one stderr note per key. |
 | Environment `OV_VULKAN_VERBOSE=1` | Per-`infer()` timing on stderr: the host-side split per token (step write, submit, fence wait, logits readback) and the submit count. A batched prefill adds its chunk count and the same split per chunk. |
-| Environment `OV_VULKAN_DUMP_PROGRAM=1` | Profiling aid (Inkling only): at `compile_model`, every dispatch of both decode programs on stderr as `[VULKAN] dump` JSON lines (kernel, grid, Params, binding buffer/offset/range, barrier), after `[VULKAN] dumphead` and one `[VULKAN] dumpbuf` line per buffer. Nothing else changes. |
+| Environment `OV_VULKAN_DUMP_PROGRAM=1` | Profiling aid (Inkling only): at `compile_model`, every dispatch of both decode programs (`decode_split`, `decode`) and of the prompt chunk program (`prefill_chunk`) on stderr as `[VULKAN] dump` JSON lines (kernel, grid, Params, binding buffer/offset/range, barrier), after `[VULKAN] dumphead` and one `[VULKAN] dumpbuf` line per buffer. Nothing else changes. |
+| Environment `OV_VULKAN_CHUNK=0` | Debug: no batched prefill / chunk program is built (any model), so every prompt token runs as one decode step. For A/B comparisons. |
+| Environment `OV_VULKAN_MIN_CHUNK=<n>` | Debug (Inkling only): a prompt chunk runs while at least `n` tokens (n >= 1) remain, instead of `kMinBatchedInk` (64). For tuning sweeps; `n = 1` reads every prompt in chunks. |
 
 `compile_model` always logs one line: matched ops, hyperparameters, weight / KV / other buffer sizes, the number of
 dispatches and barriers in each recorded program, and the compile time.
@@ -195,12 +198,25 @@ chunk, the final norm + lm_head run for each row whose logits are returned, one 
 | Constant | Value | Rule |
 |---|---|---|
 | `kChunk` (`src/engine.cpp`) | 256 | Most tokens per chunk. |
-| `kMinBatched` (`src/plugin.cpp`) | 240 | A chunk runs only while at least this many tokens remain. |
-| `kMinBatchedPosInt4` (`src/plugin.cpp`) | 1,024 | With int4 weights, chunks start only at this position. |
+| `kMinBatched` (`src/engine.hpp`) | 240 | A chunk runs only while at least this many tokens remain. |
+| `kMinBatchedPosInt4` (`src/engine.hpp`) | 1,024 | With int4 weights, chunks start only at this position. |
+| `kChunkInk` (`src/engine.hpp`) | 512 | Inkling-2: most tokens per chunk. |
+| `kMinBatchedInk` (`src/engine.hpp`) | 64 | Inkling-2: a chunk runs only while at least this many tokens remain (any position; `OV_VULKAN_MIN_CHUNK` overrides it). |
 | `kSplitFrom` (`src/engine.cpp`) | 256 | Decode steps from this position on use the split attention. |
 
 Everything else (a short prompt, the remainder after the chunks, int4 positions below 1,024, every decode step) runs
 one decode step per token. The values were chosen by browser measurement (see [Performance](#performance)).
+
+**Chunked prompt reading (Inkling-2).** The same 48 layer visits for a chunk of up to 512 prompt tokens, recorded once,
+one submit per chunk (partial chunks run the same program with fewer tokens). The per-token kernels run their `-DPF`
+variants (the same math per token as the decode step), the wide linears (q, k, v, o, output gate) the tiled
+`pf_mm_zp`, the small ones split-K (`pf_mmk` / `pf_mm_f32` + `pf_mmk_sum`: sink, dynamic-conv weights, relative bias,
+message down-projections, router), attention `pf_attn_ink` over the full-length KV cache (sliding layers too: no ring),
+and the experts as one routing plan per visit built on the GPU (`router_pf` -> `pf_route` -> `pf_moe` gate / up / down
+-> `pf_moe_combine`). Messages are computed per visit from a snapshot of the previous pass's block states. A chunk's
+cost follows the expert tiles its tokens make live more than its token count, so chunks start from 64 remaining tokens.
+After a chunk, `final_input` for the returned row (`blockres_pf` in row mode) and the decode step's final norm, lm_head
+and softcap run in one submit per row.
 
 **WebGPU limits.** The kernels avoid subgroup operations and keep to WebGPU's default limits: at most 256 invocations
 per workgroup, at most 13,312 bytes of shared memory (split attention; prefill attention uses 10,240 and the prefill

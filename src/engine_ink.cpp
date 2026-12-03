@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
@@ -393,6 +394,18 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     auto rng = [&](Loc l, uint32_t n = 1) { return Range{l.b, VkDeviceSize(l.off) * 4, VkDeviceSize(n) * H * 4}; };
     auto BS = [&](int n) { return Loc{bs, uint32_t(n) * H}; };
     const float eps = float(C.norm_eps);
+    // Where visit vi's output goes (shared by the decode and the chunk recordings, each with its own buffers): the next
+    // pass's message source, the block-state row the next visit (a block boundary) reads as its input, or the other of
+    // two scratch buffers.
+    auto out_loc = [&](size_t vi, Loc in, Loc a, Loc b, Loc msg, auto bs_row) -> Loc {
+        const InkVisit& v = P.visits[vi];
+        const InkVisit* next = vi + 1 < P.visits.size() ? &P.visits[vi + 1] : nullptr;
+        if (v.msg_source)
+            return msg;
+        if (next && next->boundary)
+            return bs_row(next->stored_before);
+        return in.b == a.b ? b : a;
+    };
 
     // Records the decode step; `split`: split attention (positions >= kSplitFrom). Returns the dispatches and, in
     // n_pre, how many of them make the prefill variant (everything before the final residual, norm and lm_head).
@@ -543,14 +556,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             if (v.save_pre_loop && !v.boundary)
                 refuse("the first loop layer is not a block boundary (its input could not be kept without a copy)");
             // where this visit's output goes
-            Loc out;
-            const InkVisit* next = vi + 1 < P.visits.size() ? &P.visits[vi + 1] : nullptr;
-            if (v.msg_source)
-                out = {xmsg, 0};
-            else if (next && next->boundary)
-                out = BS(next->stored_before);
-            else
-                out = in.b == xa ? Loc{xb, 0} : Loc{xa, 0};
+            const Loc out = out_loc(vi, in, Loc{xa, 0}, Loc{xb, 0}, Loc{xmsg, 0}, BS);
             const bool msgs = v.msg_query >= 0;
             const uint32_t ll = msgs ? uint32_t(v.msg_query) : 0;
 
@@ -779,12 +785,548 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     m_full1 = std::make_unique<vkrt::Program>(d, m_step, ds1, &m_logits);
     m_prefill1 = std::make_unique<vkrt::Program>(d, m_step, std::vector<Dispatch>(ds1.begin(), ds1.begin() + n_pre1),
                                                  nullptr);
-    m_chunk = 0;  // one token per submit: every token picks its own experts
+    // ---- chunked prompt reading: the same visits for a chunk of up to T prompt tokens (positions st.pos ..
+    // st.pos + st.n - 1), recorded once, one submit per chunk. Its own activation buffers ([T][...] f32 rows); the
+    // weights, the KV caches (RING 0: every slot holds all n_ctx positions, sliding layers too) and the conv states are
+    // the decode step's. Per visit, as the decode step does it but for st.n tokens at once: the per-token kernels' -DPF
+    // variants (the same math per token), pf_mm_zp for the wide linears, split-K pf_mmk / pf_mm_f32 for the small ones,
+    // pf_attn_ink, and the chunk MoE (router_pf -> pf_route -> pf_moe gate / up / down -> pf_moe_combine).
+    // Block states are [n][T][H] (row n of every token contiguous, bound by range as in the decode step). Messages: at
+    // the first visit of a later pass, pf_copy snapshots the previous pass's block states after its first one (the
+    // rows message_input reads, which this pass overwrites); each visit with messages then computes its own 4 messages
+    // from that snapshot and xmsg ([4][T][H]) just before it uses them (the decode step precomputes every loop layer's).
+    std::string no_chunk;  // why there is no chunk program
+    const uint32_t T = std::min<uint32_t>(kChunkInk, uint32_t(align_up(n_ctx, 64)));  // a multiple of 64
+    const uint32_t KV = NKV * HD;
+    const uint32_t NHD = NH * HD;
+    if (chunk_disabled())
+        no_chunk = "OV_VULKAN_CHUNK=0";
+    else if (E > 128 || TOPK > 8)
+        no_chunk = "pf_route.comp takes at most 128 experts and 8 per token";
+    else if (HD % 8 || HD < 8 || HD > 256)
+        no_chunk = "pf_attn.comp needs head_dim % 8 == 0, 8 .. 256";
+    else if (H % 16 || NHD % 16 || I % 16)
+        no_chunk = "the chunk matmuls need hidden, n_head * head_dim and moe_intermediate multiples of 16";
+    for (const LRef& r : lr)
+        for (const Lin* l : {&r.gate, &r.up, &r.down})
+            if (no_chunk.empty() && (l->group == 0 || l->group % 16 || !l->zp))
+                no_chunk = "pf_moe.comp takes asymmetric u4 experts in groups of a multiple of 16";
+    // split-K slice width of a small matmul `rows` x `in` (0: none, pf_mm_zp's 64 x 64 tiles). Measured in Brave at
+    // T = 512 (CHUNK-IFACE-2 "Measured picks"): 24 / 32 rows of 2304 KC 192, 64 rows of 4608 KC 128, 384 rows of 2304
+    // KC 384, the f32 router 128 rows of 2304 KC 384; linears of >= 1024 rows stay on pf_mm_zp. As slice counts (12,
+    // 36, 6) so smaller models split the same way; a multiple of 16.
+    auto kc_for = [&](uint32_t rows, uint32_t in) -> uint32_t {
+        if (rows >= 1024)
+            return 0;
+        const uint32_t ns = in >= 4096 ? 36 : rows <= 64 ? 12 : 6;
+        return ((in + ns - 1) / ns + 15) / 16 * 16;
+    };
+    auto nsplit = [&](uint32_t kc, uint32_t in) { return kc ? (in + kc - 1) / kc : 1u; };
+    // split-K partials: one region per split matmul running side by side (between two flushes), each sized for the
+    // largest; counted per group of matmuls the recording issues together (the projections, 3 message gates, router)
+    uint64_t part_region = 0;
+    uint32_t n_regions = 1;
+    auto split_floats = [&](uint32_t rows, uint32_t in, bool f32) -> uint64_t {
+        if (f32 && in % 16)
+            return 0;  // matvec_f32 fallback
+        const uint32_t kc = f32 ? (rows >= 1024 ? in : kc_for(rows, in)) : kc_for(rows, in);
+        const uint32_t ns = nsplit(kc, in);
+        return ns > 1 ? uint64_t(ns) * T * rows : 0;
+    };
+    for (size_t li = 0; li < P.layers.size(); ++li) {
+        const LRef& r = lr[li];
+        auto group = [&](std::initializer_list<const Lin*> ls) {
+            uint32_t n = 0;
+            for (const Lin* l : ls)
+                if (l->rows && l->zp)
+                    if (const uint64_t f = split_floats(l->rows, l->cols, false)) {
+                        part_region = std::max(part_region, f);
+                        ++n;
+                    }
+            n_regions = std::max(n_regions, n);
+        };
+        group({&r.q, &r.k, &r.v, &r.rel, &r.sink, &r.kdyn, &r.vdyn, &r.og});
+        group({&r.o});
+        if (P.layers[li].loop)
+            for (int g = 0; g < 4; ++g)
+                group({&r.msg_down[g], &r.msg_down[g], &r.msg_down[g]});  // up to 3 gates side by side
+        if (P.layers[li].loop && split_floats(2 * H, R, true))
+            part_region = std::max(part_region, split_floats(2 * H, R, true)), n_regions = std::max(n_regions, 3u);
+        part_region = std::max(part_region, split_floats(E, H, true));
+    }
+    part_region = align_up(part_region, 64);  // 256-byte offsets
+    uint32_t msg_rows = 0;                     // snapshot rows: the previous pass's block states after its first one
+    for (const InkVisit& v : P.visits)
+        if (v.restore_pre_loop)
+            msg_rows = std::max<uint32_t>(msg_rows, uint32_t(v.msg_stack - 1));
+    if (msg_rows > 4 && no_chunk.empty())
+        no_chunk = std::to_string(msg_rows) + " message block states (blockres.comp takes at most 4)";
+    const uint32_t S = (T * TOPK + 31) / 32 + E;  // pf_route tile slots
+    const uint32_t TILE_OFF = E + 1, GATHER_OFF = TILE_OFF + S, WROW_OFF = GATHER_OFF + T * TOPK,
+                   INV_OFF = WROW_OFF + T * TOPK, PLAN_WORDS = INV_OFF + T * TOPK;
+    const VkDeviceSize TH = VkDeviceSize(T) * H;  // floats in one [T][H] block
+    // name, floats
+    const std::vector<std::pair<std::string, VkDeviceSize>> chunk_bufs = {
+        {"pf_block_states", n_bs * TH}, {"pf_xa", TH}, {"pf_xb", TH}, {"pf_xmsg", TH}, {"pf_embed", TH},
+        {"pf_attn_in", 3 * TH}, {"pf_gated_in", 3 * TH}, {"pf_xn3", 3 * TH}, {"pf_gate_in", 3 * 2 * TH},
+        {"pf_gate_z", VkDeviceSize(3) * T * R}, {"pf_gate_fg", 3 * 2 * TH}, {"pf_q", VkDeviceSize(T) * NHD},
+        {"pf_k", VkDeviceSize(T) * KV}, {"pf_v", VkDeviceSize(T) * KV}, {"pf_rel", VkDeviceSize(T) * NH * DR},
+        {"pf_sink", VkDeviceSize(T) * NH}, {"pf_o_gate", VkDeviceSize(T) * NHD}, {"pf_k_dyn", VkDeviceSize(T) * NKV * K},
+        {"pf_v_dyn", VkDeviceSize(T) * NKV * K}, {"pf_rel_bias", VkDeviceSize(T) * NH * REL_MAX},
+        {"pf_att", VkDeviceSize(T) * NHD}, {"pf_attn_branch", TH}, {"pf_mlp_in", TH}, {"pf_xn", TH},
+        {"pf_router_logits", VkDeviceSize(T) * E}, {"pf_router_out", VkDeviceSize(T) * 16}, {"pf_plan", PLAN_WORDS},
+        {"pf_expert_h", VkDeviceSize(T) * TOPK * I}, {"pf_expert_y", VkDeviceSize(T) * TOPK * H},
+        {"pf_msg_snapshot", std::max<uint32_t>(msg_rows, 1) * TH}, {"pf_messages", 4 * TH},
+        {"pf_partials", std::max<uint64_t>(n_regions * part_region, 4)}};
+    VkDeviceSize chunk_bytes = VkDeviceSize(T) * 4;  // + the token ids
+    for (const auto& [name, floats] : chunk_bufs) {
+        chunk_bytes += floats * 4;
+        if (floats * 4 > max_bind && no_chunk.empty())
+            no_chunk = name + " (" + mib(floats * 4) + ") exceeds one storage binding";
+    }
+    if (no_chunk.empty() && need + chunk_bytes > have)
+        no_chunk = "the chunk buffers (" + mib(chunk_bytes) + ") do not fit in device memory";
+    if (no_chunk.empty()) {
+        std::map<std::string, const Buffer*> cb;
+        for (const auto& [name, floats] : chunk_bufs) {
+            cb[name] = make(name, floats * 4);
+            d.fill_zero(*cb[name]);  // rows past a partial chunk are read by some kernels (never used)
+        }
+        const Buffer *cbs = cb["pf_block_states"], *cxa = cb["pf_xa"], *cxb = cb["pf_xb"], *cxmsg = cb["pf_xmsg"],
+                     *cxe = cb["pf_embed"], *cain = cb["pf_attn_in"], *cgin = cb["pf_gated_in"], *cxn3 = cb["pf_xn3"],
+                     *cg2h = cb["pf_gate_in"], *cgz = cb["pf_gate_z"], *cgfg = cb["pf_gate_fg"], *cq = cb["pf_q"],
+                     *ck = cb["pf_k"], *cv = cb["pf_v"], *crel = cb["pf_rel"], *csink = cb["pf_sink"],
+                     *cog = cb["pf_o_gate"], *ckd = cb["pf_k_dyn"], *cvd = cb["pf_v_dyn"], *cbias = cb["pf_rel_bias"],
+                     *catt = cb["pf_att"], *cabr = cb["pf_attn_branch"], *cmlp = cb["pf_mlp_in"], *cxn = cb["pf_xn"],
+                     *crl = cb["pf_router_logits"], *cro = cb["pf_router_out"], *cplan = cb["pf_plan"],
+                     *chg = cb["pf_expert_h"], *cyd = cb["pf_expert_y"], *csnap = cb["pf_msg_snapshot"],
+                     *cmsgs = cb["pf_messages"], *cpart = cb["pf_partials"];
+        m_ids = d.create_buffer("pf_ids", VkDeviceSize(T) * 4, Device::Mem::HostUpload, storage);
+        const vkrt::Kernel& p_mmk = d.kernel("pf_mmk");
+        const vkrt::Kernel& p_sum = d.kernel("pf_mmk_sum");
+        const vkrt::Kernel& p_mmf = d.kernel("pf_mm_f32");
+        const vkrt::Kernel& p_norm = d.kernel("pf_rmsnorm");
+        const vkrt::Kernel& p_bres = d.kernel("blockres_pf");
+        const vkrt::Kernel& p_msg = d.kernel("msg_gate_pf");
+        const vkrt::Kernel& p_sconv = d.kernel("pf_sconv");
+        const vkrt::Kernel& p_moe = d.kernel("pf_moe");
+        const vkrt::Kernel& p_gm = k_gm;  // gate_mul with PREFILL = 1
+
+        auto CBS = [&](int n) { return Loc{cbs, uint32_t(VkDeviceSize(n) * TH)}; };
+        auto crng = [&](Loc l, uint32_t n = 1) { return Range{l.b, VkDeviceSize(l.off) * 4, VkDeviceSize(n) * TH * 4}; };
+        std::vector<Dispatch> pf;
+        auto push = [&](Dispatch z, bool barrier = true) {
+            z.barrier_after = barrier;
+            pf.push_back(z);
+        };
+        // split-K second passes, run after the next flush (their first passes run side by side, each with its own
+        // partials region)
+        std::vector<Dispatch> sums;
+        uint32_t region = 0;  // the next free partials region
+        auto flush = [&]() {
+            region = 0;
+            if (pf.empty() || sums.empty())
+                return;
+            pf.back().barrier_after = true;
+            for (size_t i = 0; i < sums.size(); ++i)
+                push(sums[i], i + 1 == sums.size());
+            sums.clear();
+        };
+        auto part_range = [&](uint32_t reg) {
+            if (reg >= n_regions)
+                throw std::logic_error("VULKAN: chunk split-K partials regions");
+            return Range{cpart, VkDeviceSize(reg) * part_region * 4, VkDeviceSize(part_region) * 4};
+        };
+        // out (=) l(in) for the chunk's rows: in [T][cols], out [T][rows], both bound by range. Wide linears (and
+        // symmetric ones) on pf_mm(_zp), small ones split-K (pf_mmk + pf_mmk_sum at the next flush, partials in the
+        // next free region).
+        auto lin = [&](Range in, const Lin& l, Range out, bool barrier) {
+            const uint32_t kc = l.zp ? kc_for(l.rows, l.cols) : 0, ns = nsplit(kc, l.cols);
+            Dispatch z;
+            z.params.u[0] = l.cols, z.params.u[1] = l.rows, z.params.u[3] = l.scale_off;
+            z.params.u[4] = 0, z.params.u[5] = l.group;
+            if (kc == 0) {
+                z.kernel = &d.kernel(l.zp ? "pf_mm_zp" : "pf_mm");
+                z.storage = {in, W(l.item), {b_scales}, out};
+                if (l.zp)
+                    z.storage.push_back({b_zp});
+                z.groups = (l.rows + 63) / 64 * ((T + 63) / 64);
+                push(z, barrier);
+                return;
+            }
+            z.kernel = &p_mmk;
+            z.params.u[2] = kc, z.params.u[6] = ns;
+            const uint32_t reg = ns > 1 ? region++ : 0;
+            z.storage = {in, W(l.item), {b_scales}, ns > 1 ? part_range(reg) : out, {b_zp}};
+            z.groups = (l.rows + 63) / 64 * ns * ((T + 63) / 64);
+            push(z, barrier);
+            if (ns > 1) {
+                Dispatch s;
+                s.kernel = &p_sum;
+                s.params.u[0] = l.rows, s.params.u[1] = ns, s.params.u[2] = l.scale_off, s.params.u[3] = 1;
+                s.params.u[4] = 0;
+                s.storage = {part_range(reg), {b_scales}, out};
+                s.groups = uint32_t((VkDeviceSize(T) * l.rows + 255) / 256);
+                sums.push_back(s);
+            }
+        };
+        // out = W x for f32 weights [rows][in] at w_off of the constants (router, message gates)
+        auto mmf = [&](Range in, uint32_t w_off, uint32_t rows, uint32_t inn, Range out, bool barrier) {
+            Dispatch z;
+            if (inn % 16) {
+                // pf_mm_f32 needs in % 16 == 0 (a test model's gate rank): matvec_f32 over all T rows (rows past
+                // st.n compute values nothing reads)
+                z.kernel = &k_mvf;
+                z.params.u[0] = inn, z.params.u[1] = rows, z.params.u[2] = 0, z.params.u[3] = w_off;
+                z.params.u[4] = 0, z.params.u[5] = 0, z.params.u[6] = T;
+                z.storage = {in, {b_cn}, out};
+                z.groups = T * ((rows + 7) / 8);
+                push(z, barrier);
+                return;
+            }
+            const uint32_t kc = rows >= 1024 ? inn : kc_for(rows, inn), ns = nsplit(kc, inn);
+            z.kernel = &p_mmf;
+            z.params.u[0] = inn, z.params.u[1] = rows, z.params.u[2] = kc, z.params.u[3] = w_off;
+            z.params.u[4] = 0, z.params.u[5] = 0, z.params.u[6] = ns;
+            const uint32_t reg = ns > 1 ? region++ : 0;
+            z.storage = {in, {b_cn}, ns > 1 ? part_range(reg) : out};
+            z.groups = (rows + 63) / 64 * ns * ((T + 63) / 64);
+            push(z, barrier);
+            if (ns > 1) {
+                Dispatch s;
+                s.kernel = &p_sum;
+                s.params.u[0] = rows, s.params.u[1] = ns, s.params.u[2] = 0, s.params.u[3] = 0, s.params.u[4] = 0;
+                s.storage = {part_range(reg), {b_scales}, out};  // scales not read (SCALED 0)
+                s.groups = uint32_t((VkDeviceSize(T) * rows + 255) / 256);
+                sums.push_back(s);
+            }
+        };
+        auto rms = [&](Range in, uint32_t w_off, Range out, bool barrier = true) {
+            Dispatch z;
+            z.kernel = &p_norm;
+            z.params.u[0] = H, z.params.u[1] = w_off, z.params.u[2] = 0, z.params.f[0] = eps;
+            z.storage = {in, {b_cn}, out};
+            z.groups = T;
+            push(z, barrier);
+        };
+        // blockres_pf: nb block states [nb][T][H] from row sb_off (floats) of `sb`, the partial state `part`, nq queries
+        // at q_off of the constants, out [nq][T][H] at `o`. row: the logits program's ROW mode (token st.row into
+        // output row 0 of a single [H] row). Bound by range like the decode step's bres (rows never overlap; if the
+        // partial is among the rows read, whole buffers with offsets).
+        auto bres = [&](const Buffer* sb, uint32_t sb_off, uint32_t nb, Loc part, uint32_t q_off, uint32_t nq, Loc o,
+                        bool row = false) {
+            Dispatch z;
+            z.kernel = &p_bres;
+            z.params.u[0] = H, z.params.u[1] = nb, z.params.u[2] = nq, z.params.u[3] = sb_off;
+            z.params.u[4] = part.off, z.params.u[5] = q_off, z.params.u[6] = o.off, z.params.u[7] = uint32_t(TH);
+            z.params.u[8] = row ? H : uint32_t(TH), z.params.u[9] = H, z.params.u[10] = row ? 1 : 0;
+            z.params.f[0] = eps, z.params.f[1] = float(1.0 / std::sqrt(double(H)));
+            z.storage = {{sb}, {part.b}, {b_cn}, {o.b}};
+            const bool part_in_read = part.b == sb && part.off >= sb_off && part.off < sb_off + VkDeviceSize(nb) * TH;
+            if (!part_in_read) {
+                z.params.u[3] = 0, z.params.u[4] = 0, z.params.u[6] = 0;
+                z.storage[0] = nb ? Range{sb, VkDeviceSize(sb_off) * 4, VkDeviceSize(nb) * TH * 4} : Range{cro};
+                z.storage[1] = crng(part);
+                z.storage[3] = Range{o.b, VkDeviceSize(o.off) * 4, VkDeviceSize(nq) * (row ? H : TH) * 4};
+            }
+            z.groups = row ? 1 : T;
+            push(z, true);
+        };
+        // pf_sconv in place on x [T][c] (+ r [T][c] when add)
+        auto sconv = [&](Loc x, uint32_t c, uint32_t w_off, uint32_t s_off, bool add, Loc res, bool barrier = true) {
+            Dispatch z;
+            z.kernel = &p_sconv;
+            z.params.u[0] = c, z.params.u[1] = K, z.params.u[2] = w_off, z.params.u[3] = s_off;
+            z.params.u[4] = x.off, z.params.u[5] = add ? 1 : 0, z.params.u[6] = add ? res.off : 0, z.params.u[7] = c;
+            z.params.u[8] = c;
+            z.params.f[0] = float(C.static_conv_div);
+            z.storage = {{x.b}, {b_cn}, {b_conv}, {add ? res.b : cro}};  // r read only when add (as the decode step)
+            z.groups = (c + 63) / 64;
+            push(z, barrier);
+        };
+        // message gates of loop layer `ll` (the messages in cmsgs, this visit's), side by side; slot i's temporaries
+        // at index i of the [3][T][...] buffers
+        struct Gate {
+            Loc h;
+            int g;
+            Loc y;
+        };
+        auto gates = [&](const LRef& r, const std::vector<Gate>& gs) {
+            const VkDeviceSize T2H = 2 * TH, TR = VkDeviceSize(T) * R;
+            for (size_t i = 0; i < gs.size(); ++i) {
+                Dispatch z;
+                z.kernel = &p_msg;
+                z.params.u[0] = H, z.params.u[1] = 0, z.params.u[2] = gs[i].h.off;
+                z.params.u[3] = uint32_t(uint32_t(gs[i].g) * TH), z.params.u[4] = 0;
+                z.params.u[5] = uint32_t(i * T2H), z.params.u[6] = 2 * H, z.params.f[0] = eps;
+                z.storage = {{gs[i].h.b}, {cmsgs}, {cgfg}, {cg2h}};
+                z.groups = T;
+                push(z, i + 1 == gs.size());
+            }
+            for (size_t i = 0; i < gs.size(); ++i)
+                lin(Range{cg2h, i * T2H * 4, T2H * 4}, r.msg_down[gs[i].g], Range{cgz, i * TR * 4, TR * 4},
+                    i + 1 == gs.size());
+            flush();
+            for (size_t i = 0; i < gs.size(); ++i)  // forget then message: [2H][rank]
+                mmf(Range{cgz, i * TR * 4, TR * 4}, r.msg_fg[gs[i].g], 2 * H, R, Range{cgfg, i * T2H * 4, T2H * 4},
+                    i + 1 == gs.size());
+            flush();
+            for (size_t i = 0; i < gs.size(); ++i) {
+                Dispatch z;
+                z.kernel = &p_msg;
+                z.params.u[0] = H, z.params.u[1] = 1, z.params.u[2] = gs[i].h.off;
+                z.params.u[3] = uint32_t(uint32_t(gs[i].g) * TH), z.params.u[4] = uint32_t(i * T2H);
+                z.params.u[5] = gs[i].y.off, z.params.u[6] = 2 * H, z.params.f[0] = eps;
+                z.storage = {{gs[i].h.b}, {cmsgs}, {cgfg}, {gs[i].y.b}};
+                z.groups = uint32_t((TH + 255) / 256);
+                push(z, i + 1 == gs.size());
+            }
+        };
+
+        // embedding (u8 row parts) of the chunk's token ids, then its RMSNorm into the first visit's input
+        for (size_t i = 0; i < embed_parts.size(); ++i) {
+            Dispatch z;
+            z.kernel = &d.kernel(P.embed.zp ? "pf_embed_zp" : "pf_embed");
+            z.params.u[0] = embed_parts[i].row_begin, z.params.u[1] = embed_parts[i].rows, z.params.u[2] = H;
+            z.params.u[3] = embed_soff;
+            z.storage = {W(embed_parts[i].item), {b_scales}, {&m_ids}, {cxe}};
+            if (P.embed.zp)
+                z.storage.push_back({b_zp});
+            z.groups = T;
+            push(z, i + 1 == embed_parts.size());  // parts write disjoint rows
+        }
+        Loc cur = P.visits.front().boundary ? CBS(0) : Loc{cxa, 0};
+        rms({cxe}, off_embed_norm, crng(cur));
+
+        Loc pre{};
+        uint32_t snap = 0;  // rows in the message snapshot
+        for (size_t vi = 0; vi < P.visits.size(); ++vi) {
+            const InkVisit& v = P.visits[vi];
+            const InkLayer& L = P.layers[size_t(v.layer)];
+            const LRef& r = lr[size_t(v.layer)];
+            const uint32_t stored = uint32_t(v.stored_before);
+            if (v.save_pre_loop)
+                pre = cur;
+            Loc in = cur;
+            if (v.restore_pre_loop) {
+                in = pre;
+                // the message source rows this pass will overwrite: the previous pass's block states after its first
+                snap = uint32_t(v.msg_stack - 1);
+                if (snap) {
+                    Dispatch z;
+                    z.kernel = &d.kernel("pf_copy");
+                    z.params.u[0] = uint32_t(snap * TH), z.params.u[1] = 0, z.params.u[2] = 0;
+                    z.storage = {Range{cbs, VkDeviceSize(stored + 1) * TH * 4, snap * TH * 4}, {csnap}};
+                    z.groups = uint32_t((snap * TH + 255) / 256);
+                    push(z);
+                }
+            }
+            const Loc out = out_loc(vi, in, Loc{cxa, 0}, Loc{cxb, 0}, Loc{cxmsg, 0}, CBS);
+            const bool msgs = v.msg_query >= 0;
+            const uint32_t ll = msgs ? uint32_t(v.msg_query) : 0;
+            // this visit's 4 messages (q, k, v, mlp): message_input over the snapshot and the previous pass's output
+            if (msgs)
+                bres(csnap, 0, snap, Loc{cxmsg, 0}, off_msg_q + ll * 4 * H, 4, Loc{cmsgs, 0});
+
+            // -- attention inputs (q, k, v): attention_input, message gates, input RMSNorms
+            Loc src[3] = {in, in, in};
+            if (v.attn_queries > 0) {
+                bres(cbs, 0, stored, in, r.attn_q, uint32_t(v.attn_queries), Loc{cain, 0});
+                for (uint32_t c = 0; c < 3; ++c)
+                    src[c] = Loc{cain, uint32_t((v.attn_queries == 3 ? c : 0) * TH)};
+            }
+            if (msgs) {
+                std::vector<Gate> gs;
+                for (int c = 0; c < 3; ++c)
+                    gs.push_back({src[c], c, Loc{cgin, uint32_t(c * TH)}});
+                gates(r, gs);
+                for (uint32_t c = 0; c < 3; ++c)
+                    src[c] = Loc{cgin, uint32_t(c * TH)};
+            }
+            Range nq, nk, nv;
+            auto X3 = [&](uint32_t c) { return Loc{cxn3, uint32_t(c * TH)}; };
+            if (L.full) {
+                rms(crng(src[0]), r.qn, crng(X3(0)), false);
+                rms(crng(src[1]), r.kn, crng(X3(1)), false);
+                rms(crng(src[2]), r.vn, crng(X3(2)));
+                nq = crng(X3(0)), nk = crng(X3(1)), nv = crng(X3(2));
+            } else if (src[0] == src[1] && src[1] == src[2]) {
+                rms(crng(src[0]), r.input_norm, crng(X3(0)));
+                nq = nk = nv = crng(X3(0));
+            } else {
+                for (uint32_t c = 0; c < 3; ++c)
+                    rms(crng(src[c]), r.input_norm, crng(X3(c)), c == 2);
+                nq = crng(X3(0)), nk = crng(X3(1)), nv = crng(X3(2));
+            }
+            // -- projections (all read the normalised inputs only)
+            lin(nq, r.q, {cq}, false);
+            lin(nk, r.k, {ck}, false);
+            lin(nv, r.v, {cv}, false);
+            lin(nq, r.rel, {crel}, false);
+            lin(nq, r.sink, {csink}, false);
+            if (L.full) {
+                lin(nk, r.kdyn, {ckd}, false);
+                lin(nv, r.vdyn, {cvd}, false);
+            }
+            lin(nq, r.og, {cog}, true);
+            flush();
+            // -- q scale / clip / log scaling; k, v short convs; relative-position bias
+            {
+                Dispatch z;
+                z.kernel = &d.kernel("qprep_pf");
+                z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = r.q_scale, z.params.u[3] = L.full ? 1 : 0;
+                z.params.u[4] = 0, z.params.u[5] = NHD;
+                z.params.f[0] = float(C.qk_clip), z.params.f[1] = float(C.log_alpha);
+                z.params.f[2] = float(C.log_floor), z.params.f[3] = float(C.clip_eps);
+                z.storage = {{cq}, {b_cn}};
+                z.groups = T * NH;
+                push(z, false);
+            }
+            if (L.full) {
+                for (int c = 0; c < 2; ++c) {
+                    Dispatch z;
+                    z.kernel = &d.kernel("pf_dynconv");
+                    z.params.u[0] = KV, z.params.u[1] = K, z.params.u[2] = NKV;
+                    z.params.u[3] = c ? r.v_static : r.k_static, z.params.u[4] = conv_off(v.slot, c);
+                    z.params.u[5] = 0, z.params.u[6] = 0, z.params.u[7] = KV, z.params.u[8] = NKV * K;
+                    z.params.f[0] = float(C.dynamic_conv_div);
+                    z.storage = {{c ? cv : ck}, {b_cn}, {c ? cvd : ckd}, {b_conv}};
+                    z.groups = (KV + 63) / 64;
+                    push(z, false);
+                }
+            } else {
+                sconv(Loc{ck, 0}, KV, r.k_conv, conv_off(v.slot, 0), false, {}, false);
+                sconv(Loc{cv, 0}, KV, r.v_conv, conv_off(v.slot, 1), false, {}, false);
+            }
+            const uint32_t REL = L.full ? REL_FULL : WIN;
+            {
+                Dispatch z;
+                z.kernel = &d.kernel("relbias_pf");
+                z.params.u[0] = NH, z.params.u[1] = DR, z.params.u[2] = REL, z.params.u[3] = NH * DR;
+                z.params.f[0] = float(C.rel_clip), z.params.f[1] = L.full ? float(C.log_alpha) : 0.f;
+                z.params.f[2] = float(C.log_floor);
+                z.storage = {{crel},
+                             {b_cn, VkDeviceSize(r.rel_scale) * 4, VkDeviceSize(NH) * DR * 4},
+                             {b_cn, VkDeviceSize(r.rel_proj) * 4, VkDeviceSize(DR) * REL * 4},
+                             {cbias}};
+                z.groups = T * NH * ((REL + 255) / 256);
+                push(z, true);
+            }
+            // -- k clip, v norm, f16 store of the chunk's K/V at slots st.pos + tok (RING 0)
+            {
+                Dispatch z;
+                z.kernel = &d.kernel("kvstore_pf");
+                z.params.u[0] = HD, z.params.u[1] = NKV, z.params.u[2] = 0, z.params.u[3] = 0, z.params.u[4] = 0;
+                z.params.u[5] = KV, z.params.u[6] = KV;
+                z.params.f[0] = float(C.qk_clip), z.params.f[1] = eps, z.params.f[2] = float(C.clip_eps);
+                z.storage = {{ck}, {cv}, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}};
+                z.groups = T * 2 * NKV;
+                push(z);
+            }
+            // -- attention over the cache (the chunk's own K/V included): window on sliding visits, bias, sink.
+            // relbias_pf writes bias[(tok * NH + h) * REL + d] (d = distance), what pf_attn_ink reads at row tok
+            {
+                Dispatch a;
+                a.kernel = &d.kernel("pf_attn_ink");
+                a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV;
+                a.params.u[5] = L.full ? 0 : WIN, a.params.u[6] = REL, a.params.u[7] = 0;  // RING 0
+                a.params.f[0] = float(C.attn_scale);
+                a.storage = {{cq}, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}, {catt}, {cbias}, {csink}};
+                a.groups = NH * ((T + 2048 / HD - 1) / (2048 / HD));
+                push(a);
+            }
+            // -- sigmoid output gate, o_proj, post-attention conv (+ the block residual unless a boundary)
+            {
+                Dispatch z;
+                z.kernel = &p_gm;
+                z.params.u[0] = NHD, z.params.u[1] = 1;
+                z.storage = {{catt}, {cog}};
+                z.groups = uint32_t((VkDeviceSize(T) * NHD + 255) / 256);
+                push(z);
+            }
+            lin({catt}, r.o, {cabr}, true);
+            flush();
+            sconv(Loc{cabr, 0}, H, r.conv_attn, conv_off(v.slot, 2), !v.boundary, in);
+            // -- mlp_input, message gate (out of place into gated_in's first slot, as the decode step), norm
+            bres(cbs, 0, stored + (v.boundary ? 1 : 0), Loc{cabr, 0}, r.mlp_q, 1, Loc{cmlp, 0});
+            Loc mlp_in{cmlp, 0};
+            if (msgs) {
+                gates(r, {{Loc{cmlp, 0}, 3, Loc{cgin, 0}}});
+                mlp_in = Loc{cgin, 0};
+            }
+            rms(crng(mlp_in), r.post_norm, {cxn});
+            // -- router (f32 logits, split-K), top-k, the routing plan, experts, combine into the visit's output
+            mmf({cxn}, r.router, E, H, {crl}, true);
+            flush();
+            {
+                Dispatch z;
+                z.kernel = &d.kernel("router_pf");
+                z.params.u[0] = E, z.params.u[1] = TOPK, z.params.u[2] = 0, z.params.u[3] = r.router_bias;
+                z.params.u[4] = 0;
+                z.params.f[0] = float(C.router_eps), z.params.f[1] = float(C.route_scale);
+                z.storage = {{crl}, {b_cn}, {cro}};
+                z.groups = T;
+                push(z);
+            }
+            {
+                Dispatch z;
+                z.kernel = &d.kernel("pf_route");
+                z.params.u[0] = E, z.params.u[1] = TOPK, z.params.u[2] = S, z.params.u[3] = 0;
+                z.params.u[4] = TILE_OFF, z.params.u[5] = GATHER_OFF, z.params.u[6] = WROW_OFF, z.params.u[7] = INV_OFF;
+                z.storage = {{cro}, {cplan}};
+                push(z);
+            }
+            auto moe = [&](const Buffer* x, const Lin& l, const Buffer* y, uint32_t cols, uint32_t rows, uint32_t mode,
+                           bool gather) {
+                Dispatch z;
+                z.kernel = &p_moe;
+                z.params.u[0] = cols, z.params.u[1] = rows, z.params.u[2] = TILE_OFF, z.params.u[3] = l.scale_off;
+                z.params.u[4] = mode, z.params.u[5] = l.group, z.params.u[6] = WROW_OFF;
+                z.params.u[7] = gather ? GATHER_OFF : 0, z.params.u[8] = S;
+                z.params.f[0] = float(C.gate_softcap), z.params.f[1] = float(C.up_softcap);
+                z.storage = {{x}, W(l.item), {b_scales}, {y}, {b_zp}, {cplan}};
+                z.groups = (rows + 127) / 128 * S;
+                push(z);
+            };
+            moe(cxn, r.gate, chg, H, I, 0, true);
+            moe(cxn, r.up, chg, H, I, 3, true);  // h = softcapped SwiGLU(gate, up) * routing weight
+            moe(chg, r.down, cyd, I, H, 0, false);
+            {
+                Dispatch z;
+                z.kernel = &d.kernel("pf_moe_combine");
+                z.params.u[0] = H, z.params.u[1] = TOPK, z.params.u[2] = INV_OFF, z.params.u[3] = out.off;
+                z.params.u[4] = 0;
+                z.storage = {{cyd}, {cplan}, {out.b}};
+                z.groups = uint32_t((TH / 4 + 255) / 256);
+                push(z);
+            }
+            // -- post-MLP conv + the residual: the visit's output
+            sconv(out, H, r.conv_mlp, conv_off(v.slot, 3), true, Loc{cabr, 0});
+            cur = out;
+        }
+        if (vkrt::dump_program_wanted())
+            vkrt::dump_program(d, "prefill_chunk", pf);
+        m_pf_chunk = std::make_unique<vkrt::Program>(d, m_step, pf, nullptr);
+
+        // logits for one chunk row (Step.row): final_input over that row's block states (blockres_pf ROW mode, into the
+        // decode step's buffer), then the decode step's own tail (final norm, lm_head, softcap) unchanged
+        uint32_t n_final = 0;
+        for (const InkVisit& v : P.visits)
+            n_final = std::max<uint32_t>(n_final, uint32_t(v.stored_before + (v.boundary ? 1 : 0)));
+        pf.clear();
+        bres(cbs, 0, n_final, cur, off_final_q, 1, Loc{bmlp, 0}, true);
+        std::vector<Dispatch> lg = pf;
+        lg.insert(lg.end(), ds.begin() + n_pre + 1, ds.end());
+        m_pf_logits = std::make_unique<vkrt::Program>(d, m_step, lg, &m_logits);
+        m_chunk = T;
+    }
+    m_min_batched = min_chunk_override() ? min_chunk_override() : kMinBatchedInk;
+    m_min_batched_pos = 0;
 
     VkDeviceSize other = 0;
     for (const Buffer& b : m_buffers)
         other += b.size;
-    other -= weight_bytes + 2 * kv_bytes * slots + conv_bytes;
+    other -= weight_bytes + 2 * kv_bytes * slots + conv_bytes + (m_chunk ? chunk_bytes - VkDeviceSize(T) * 4 : 0);
     const double secs = std::chrono::duration<double>(Clock::now() - t0).count();
     std::ostringstream s;
     s << "on " << d.description() << "; n_ctx=" << n_ctx << "; weights " << mib(weight_bytes) << " in "
@@ -793,7 +1335,14 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
       << mib(conv_bytes) << ", other " << mib(other) << ", logits " << mib(m_logits.size) << "; decode step = 1 command "
       << "buffer, " << m_full->n_dispatches() << " dispatches, " << m_full->n_barriers() << " barriers (prefill variant "
       << m_prefill->n_dispatches() << "; below position " << kSplitFrom << " single-pass attention: "
-      << m_full1->n_dispatches() << " dispatches); prompt tokens one per submit; upload+record " << secs << " s";
+      << m_full1->n_dispatches() << " dispatches); ";
+    if (m_chunk)
+        s << "chunked prompt reading: " << m_chunk << " tokens per chunk (from " << m_min_batched << " tokens), "
+          << m_pf_chunk->n_dispatches() << " dispatches, " << m_pf_chunk->n_barriers() << " barriers, buffers "
+          << mib(chunk_bytes) << "; ";
+    else
+        s << "prompt tokens one per submit (" << no_chunk << "); ";
+    s << "upload+record " << secs << " s";
     m_summary = s.str();
 }
 
