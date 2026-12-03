@@ -1,7 +1,7 @@
 // Model check: the same token ids through the OpenVINO runtime on CPU (f32, no dynamic quantization) as reference
 // and on VULKAN; stateful loop: prefill the templated prompt, then greedy steps.
-//   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long] [kvf32]
-//              [noeos]
+//   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long]
+//              [kvf32 | kvf16] [noeos]
 // "long" runs only the long-prompt check: a fixed public-domain paragraph (the Gettysburg Address) repeated until the
 // chat-templated prompt reaches kLongTokens tokens, then a question about it. It is the playground's slow case
 // (~2,800 prompt tokens), so it exercises attention over long contexts; run it with OV_VULKAN_VERBOSE=1 for the
@@ -10,6 +10,8 @@
 // compute logits for that row only and the prefill time is the playground's.
 // "kvf32" also sets KV_CACHE_PRECISION=f32 on CPU: the f32 hint alone keeps the CPU plugin's u8-compressed KV cache,
 // which on its own flips near-ties in the reference (VULKAN keeps an f16 KV cache).
+// "kvf16" sets KV_CACHE_PRECISION=f16 instead: the same KV rounding as VULKAN's f16 cache, so what remains is the
+// engine's own arithmetic.
 // "noeos" keeps generating through end-of-sequence tokens (a random-weight test model emits them anywhere).
 // Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1 and over every step both devices
 // computed from the same tokens (the greedy common prefix + 1), greedy common prefix, and VULKAN decode ms/token (wall
@@ -159,8 +161,9 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long] "
-                     "[kvf32] [noeos]\n  long: only the ~%zu-token long prompt\n"
+                     "[kvf32 | kvf16] [noeos]\n  long: only the ~%zu-token long prompt\n"
                      "  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n"
+                     "  kvf16: KV_CACHE_PRECISION=f16 on the CPU reference (the precision VULKAN keeps Inkling's K/V in)\n"
                      "  noeos: generate through end-of-sequence tokens\n",
                      argv[0], kLongTokens);
         return 2;
@@ -169,9 +172,10 @@ int main(int argc, char** argv) {
     const int n_steps = argc > 3 ? std::atoi(argv[3]) : 64;
     const bool long_mode = argc > 4 && std::string(argv[4]) == "long";
     const int only = argc > 4 && !long_mode ? std::atoi(argv[4]) : -1;
-    bool kv_f32 = false;
+    bool kv_f32 = false, kv_f16 = false;
     for (int i = 5; i < argc; ++i) {
         kv_f32 |= std::string(argv[i]) == "kvf32";
+        kv_f16 |= std::string(argv[i]) == "kvf16";
         g_noeos |= std::string(argv[i]) == "noeos";
     }
     ov::Core core;
@@ -191,6 +195,8 @@ int main(int argc, char** argv) {
     ov::AnyMap cpu_cfg{{"INFERENCE_PRECISION_HINT", "f32"}, {"DYNAMIC_QUANTIZATION_GROUP_SIZE", "0"}};
     if (kv_f32)
         cpu_cfg["KV_CACHE_PRECISION"] = "f32";
+    else if (kv_f16)
+        cpu_cfg["KV_CACHE_PRECISION"] = "f16";
     auto model = core.read_model(mdir + "/openvino_model.xml");
     if (long_mode)
         slice_last_position(model);
@@ -260,6 +266,16 @@ int main(int argc, char** argv) {
                     ids_eq, ids_eq_all);
         std::printf("  max|logit diff| over %zu steps with the same inputs = %.4g (max|CPU logit| %.4g)\n", n_cmp, maxall,
                     maxabs);
+        if (same < a.gen.size() && same < b.gen.size() && same < a.steps.size() && same < b.steps.size()) {
+            // the first differing step saw the same inputs: how close the two picks were on each device
+            const auto& ca = a.steps[same];
+            const auto& cb = b.steps[same];
+            const int64_t x = a.gen[same], y = b.gen[same];
+            std::printf("  first difference at step %zu: CPU picks %lld (CPU %.6f, VULKAN %.6f), VULKAN picks %lld (CPU "
+                        "%.6f, VULKAN %.6f): CPU margin %.3g, VULKAN margin %.3g\n",
+                        same + 1, (long long)x, ca[x], cb[x], (long long)y, ca[y], cb[y], double(ca[x] - ca[y]),
+                        double(cb[y] - cb[x]));
+        }
         std::printf("  greedy common prefix %zu / %zu (CPU %zu tokens, VULKAN %zu tokens)%s\n", same,
                     std::min(a.gen.size(), b.gen.size()), a.gen.size(), b.gen.size(),
                     a.gen == b.gen ? " IDENTICAL" : "");
