@@ -49,9 +49,10 @@ void main() {
     }
     barrier();
     if (t == 0u) {
-        // every slot below TOPK holds an expert < E here; the min() keeps the shared-memory read in range even so: on
-        // lavapipe (Mesa 25, LLVM 20), with id_s[8] and no clamp, kernel_test crashed in the router cases after the
-        // earlier kernels had run (a wild shared-memory read), while the same cases alone passed
+        // every slot below TOPK holds an expert < E here. The min() is for lavapipe (Mesa 25.2, LLVM 20): it runs this
+        // loop's body once more for the exited lane (s == TOPK) with the result masked off, and with TOPK == 8 that
+        // loads id_s[8], the word past the array, which holds whatever an earlier dispatch left in llvmpipe's reused
+        // shared memory; as an index into score_s it can fault. A GPU never makes that load.
         float sum = 0.0;
         for (uint s = 0u; s < TOPK; ++s)
             sum += score_s[min(id_s[s], 255u)];
