@@ -10,7 +10,10 @@
 // Q_OFF of the constants buffer (attention_input: 1 query on sliding layers, 3 on full layers; mlp_input and
 // final_input: 1; message_input: query[loop_layer] = 4 queries), out[q] at O_OFF + q * H.
 // NB + 1 <= 5 rows (NB <= 4), NQ <= 4. out must not overlap the block states or the partial state.
-// One workgroup: sums of squares and raw dot products in one pass, then one reduction each.
+// One workgroup: sums of squares and raw dot products in one pass, then all N + NQ * N of them reduced together:
+// each value keeps its own 256-wide tree (the same pairs, so the same sums as one reduction at a time), but a tree
+// level adds every value of a batch between two barriers. The first level (s = 128) goes through a 128-wide
+// array: the upper half hands its values over, and the lower half adds its own to them.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer BS { float bs[]; };
@@ -27,25 +30,21 @@ layout(std430, binding = 5) writeonly buffer O { float o[]; };
 #define EPS    p.f0.x
 #define SCALE  p.f0.y
 const uint MAXN = 5u, MAXQ = 4u;
-shared float red[256];
+const uint MAXV = MAXN + MAXQ * MAXN;   // values reduced: N sums of squares, then NQ * N dot products
+#ifndef BATCH
+#define BATCH 5u                        // values per tree level (BATCH * 512 bytes of shared memory)
+#endif
+shared float red[BATCH * 128u];         // red[b * 128 + t]: value b of the batch, thread t (t < 128)
 shared float pr_s[MAXQ * MAXN];     // softmax weights p[q][n] * rn[n]
 
 float row_at(uint n, uint i) {
     return n < NB ? bs[BS_OFF + n * H + i] : part[P_OFF + i];
 }
 
-float reduce(float v) {
-    uint t = gl_LocalInvocationID.x;
-    red[t] = v;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (t < s)
-            red[t] += red[t + s];
-        barrier();
-    }
-    float r = red[0];
-    barrier();   // red is reused by the next reduction
-    return r;
+// value v of this thread: the sum of squares of row v (v < N), else the dot product of query (v - N) / N with row
+// (v - N) % N
+float value(uint v, uint N, float ss[MAXN], float dt[MAXQ * MAXN]) {
+    return v < N ? ss[v] : dt[((v - N) / N) * MAXN + (v - N) % N];
 }
 
 void main() {
@@ -68,13 +67,35 @@ void main() {
                 dt[q * MAXN + n] += qv * xv[n];
         }
     }
+    uint V = N + NQ * N;
+    float sums[MAXV];
+    for (uint v0 = 0u; v0 < V; v0 += BATCH) {
+        uint cnt = min(BATCH, V - v0);
+        if (t >= 128u)
+            for (uint b = 0u; b < cnt; ++b)
+                red[b * 128u + t - 128u] = value(v0 + b, N, ss, dt);
+        barrier();
+        if (t < 128u)
+            for (uint b = 0u; b < cnt; ++b)
+                red[b * 128u + t] = value(v0 + b, N, ss, dt) + red[b * 128u + t];
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (t < s)
+                for (uint b = 0u; b < cnt; ++b)
+                    red[b * 128u + t] += red[b * 128u + t + s];
+            barrier();
+        }
+        for (uint b = 0u; b < cnt; ++b)
+            sums[v0 + b] = red[b * 128u];
+        barrier();   // red is reused by the next batch
+    }
     float rn[MAXN];
     for (uint n = 0u; n < N; ++n)
-        rn[n] = 1.0 / sqrt(reduce(ss[n]) / float(H) + EPS);
+        rn[n] = 1.0 / sqrt(sums[n] / float(H) + EPS);
     float a[MAXQ * MAXN];
     for (uint q = 0u; q < NQ; ++q)
         for (uint n = 0u; n < N; ++n)
-            a[q * MAXN + n] = SCALE * reduce(dt[q * MAXN + n]) * rn[n];
+            a[q * MAXN + n] = SCALE * sums[N + q * N + n] * rn[n];
     if (t == 0u) {
         for (uint q = 0u; q < NQ; ++q) {
             float m = a[q * MAXN];

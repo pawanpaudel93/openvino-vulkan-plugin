@@ -1675,6 +1675,15 @@ void test_blockres(Ctx& c, uint32_t H, uint32_t nb, uint32_t nq, float qmag) {
     report(name, got, want, 1e-5);
     check_kept(name, all, o0, 0, o_off);
     check_kept(name, all, o0, o_off + size_t(nq) * H, all.size());
+    // the output's exact bits (FNV-1a), to compare two builds of the shader bit for bit on the same inputs
+    uint64_t h = 1469598103934665603ull;
+    for (float f : got) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        for (int k = 0; k < 4; ++k)
+            h = (h ^ ((u >> (8 * k)) & 0xffu)) * 1099511628211ull;
+    }
+    std::printf("  bits %016llx %s\n", (unsigned long long)h, name);
 }
 
 // ---- D5 msg_gate: Inkling2LoopMessageGate (HF 79-96) as recorded: msg_gate prep (the two unweighted RMSNorms,
@@ -2378,6 +2387,17 @@ int main() {
         test_blockres(c, 2304, 4, 4, 60.f);  // sharp softmax
         test_blockres(c, 1001, 4, 4, 4.f);
         test_blockres(c, 64, 2, 2, 4.f);
+        // every (rows, queries) the Inkling-2-Mini decode step runs (rows = blocks + 1) not covered above, and edges:
+        // one row (no block state), 4 queries over 5 rows (25 values: two reduction batches), the tiny H 64, odd H
+        const uint32_t shapes[][2] = {{1, 3}, {1, 4}, {2, 1}, {2, 3}, {3, 1}, {0, 4}};
+        for (const auto& sh : shapes)
+            test_blockres(c, 2304, sh[0], sh[1], 4.f);
+        test_blockres(c, 2304, 4, 4, 4.f);
+        test_blockres(c, 64, 0, 1, 4.f);
+        test_blockres(c, 64, 1, 4, 4.f);
+        test_blockres(c, 64, 4, 4, 4.f);
+        test_blockres(c, 777, 2, 3, 4.f);
+        test_blockres(c, 777, 0, 4, 4.f);
         test_msg_gate(c, 2304, 64, false);
         test_msg_gate(c, 2304, 64, true);
         test_msg_gate(c, 1000, 16, false);
