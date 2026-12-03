@@ -380,8 +380,8 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     try {
         k_gu = &d.kernel("moe_gateup");
         k_down = &d.kernel("moe_down");
-    } catch (const std::exception&) {
-        refuse("the expert kernels (moe_gateup, moe_down) are not built into this plugin yet");
+    } catch (const std::exception& e) {
+        refuse(std::string("the expert kernels (moe_gateup, moe_down) are not available: ") + e.what());
     }
 
     // a hidden vector: buffer + offset in floats

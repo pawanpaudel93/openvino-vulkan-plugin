@@ -245,18 +245,21 @@ int main(int argc, char** argv) {
         while (same < a.gen.size() && same < b.gen.size() && a.gen[same] == b.gen[same])
             ++same;
         // steps 0 .. same saw the same tokens on both devices
-        double maxall = 0;
+        double maxall = 0, maxabs = 0;
         const size_t n_cmp = std::min({same + 1, a.steps.size(), b.steps.size()});
         for (size_t s = 0; s < n_cmp; ++s)
-            for (size_t i = 0; i < a.steps[s].size(); ++i)
+            for (size_t i = 0; i < a.steps[s].size(); ++i) {
                 maxall = std::max(maxall, double(std::fabs(a.steps[s][i] - b.steps[s][i])));
+                maxabs = std::max(maxabs, double(std::fabs(a.steps[s][i])));
+            }
         const bool top1 = ta[0].first == tb[0].first;
         fails += !top1 || !ids_eq;
         std::printf("PROMPT %zu %-48.48s n_prompt=%zu\n", pi + 1, ("'" + (long_mode ? std::string("long: ") + kLongQuestion : prompts[pi]) + "'").c_str(), ids.size());
         std::printf("  CPU    top5 %s\n  VULKAN top5 %s\n", fmt(ta).c_str(), fmt(tb).c_str());
         std::printf("  step1 max|logit diff|=%.4g top1_equal=%d top5_ids_equal=%d (all 5 ranks: %d)\n", maxdiff, top1,
                     ids_eq, ids_eq_all);
-        std::printf("  max|logit diff| over %zu steps with the same inputs = %.4g\n", n_cmp, maxall);
+        std::printf("  max|logit diff| over %zu steps with the same inputs = %.4g (max|CPU logit| %.4g)\n", n_cmp, maxall,
+                    maxabs);
         std::printf("  greedy common prefix %zu / %zu (CPU %zu tokens, VULKAN %zu tokens)%s\n", same,
                     std::min(a.gen.size(), b.gen.size()), a.gen.size(), b.gen.size(),
                     a.gen == b.gen ? " IDENTICAL" : "");
