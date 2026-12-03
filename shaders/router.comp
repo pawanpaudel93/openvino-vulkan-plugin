@@ -49,13 +49,16 @@ void main() {
     }
     barrier();
     if (t == 0u) {
+        // every slot below TOPK holds an expert < E here; the min() keeps the shared-memory read in range even so: on
+        // lavapipe (Mesa 25, LLVM 20), with id_s[8] and no clamp, kernel_test crashed in the router cases after the
+        // earlier kernels had run (a wild shared-memory read), while the same cases alone passed
         float sum = 0.0;
         for (uint s = 0u; s < TOPK; ++s)
-            sum += score_s[id_s[s]];
+            sum += score_s[min(id_s[s], 255u)];
         float den = sum + SUM_EPS;
         for (uint s = 0u; s < TOPK; ++s) {
             ro[O_OFF + s] = id_s[s];
-            ro[O_OFF + 8u + s] = floatBitsToUint(score_s[id_s[s]] / den * SCALE);
+            ro[O_OFF + 8u + s] = floatBitsToUint(score_s[min(id_s[s], 255u)] / den * SCALE);
         }
     }
 }
