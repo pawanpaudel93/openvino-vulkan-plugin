@@ -1,0 +1,92 @@
+#version 450
+// Decode MoE, input half (Inkling D21): for each of the K routed experts k (expert e = ids[k]) and each row r < ROWS,
+//   g = gate_e[r] . x,  u = up_e[r] . x                      (u4 asymmetric, (q - zp) * scale per group)
+//   h[k * ROWS + r] = tanh(g / GCAP) * GCAP * sigmoid(g) * tanh(u / UCAP) * UCAP * weight[k]
+// HF modeling_inkling2_loop.py: Softcap 757, SoftcappedSwiGLU 771 (the sigmoid sees the raw gate), gate = first chunk
+// 810. HF scales by the routing weight after down_proj (804); down_proj is linear, so scaling its input here is the
+// same sum and leaves moe_down.comp a plain (unweighted) GEMV.
+// Weights: one layer's whole expert tensor [E][ROWS][IN] (u4 packed two per byte, OpenVINO nibble order, q4.glsl),
+// bound whole (162 MiB on the real model: a wide binding). Scales / zero points: [E][ROWS][IN / GS] at SOFF_G /
+// SOFF_U in the shared f32 scales and u8 zero-point buffers (Inkling: GS = IN, one group per row).
+// Router output (written on the GPU by the router kernel, read here without a host round trip): std430
+// `uint ids[8]; float weights[8];` (ids at byte 0, weights at byte 32); the first K entries are used. An id >= E
+// (HF's skipped `num_experts` slot, 798) gives h = 0 and reads no weights. Repeated ids are summed like any others.
+// Same tiling as matvec_q4.comp: 8 rows per workgroup, 32 invocations per row, one uvec4 (32 weights) per step,
+// IN % 32 == 0 and GS % 32 == 0; grid = ceil(K * ROWS / 8) workgroups.
+#define ZP
+#include "common.glsl"
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };       // [IN]
+layout(std430, binding = 3) readonly buffer WG { uvec4 wg[]; };    // gate_proj [E][ROWS][IN / 2 bytes]
+layout(std430, binding = 4) readonly buffer WU { uvec4 wu[]; };    // up_proj, same layout
+layout(std430, binding = 5) readonly buffer S { float sc[]; };
+layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
+layout(std430, binding = 7) readonly buffer R { uint ids[8]; float rw[8]; };
+layout(std430, binding = 8) writeonly buffer H { float h[]; };     // [K][ROWS]
+#define IN     p.u0.x
+#define ROWS   p.u0.y
+#define SOFF_G p.u0.z
+#define SOFF_U p.u0.w
+#define GS     p.u1.x
+#define NE     p.u1.y   // experts in the tensor (E)
+#define K      p.u1.z   // routed experts per token (<= 8)
+#define GCAP   p.f0.x   // mlp_gate_softcap (4)
+#define UCAP   p.f0.y   // mlp_up_softcap (25)
+const uint TPR = 32u;
+const uint RPW = 8u;
+shared float redg[256];
+shared float redu[256];
+
+float dot32(uvec4 q, uint xi, vec4 z) {
+    return dot(unpack_u4_lo(q.x) - z, x[xi]) + dot(unpack_u4_hi(q.x) - z, x[xi + 1u]) +
+           dot(unpack_u4_lo(q.y) - z, x[xi + 2u]) + dot(unpack_u4_hi(q.y) - z, x[xi + 3u]) +
+           dot(unpack_u4_lo(q.z) - z, x[xi + 4u]) + dot(unpack_u4_hi(q.z) - z, x[xi + 5u]) +
+           dot(unpack_u4_lo(q.w) - z, x[xi + 6u]) + dot(unpack_u4_hi(q.w) - z, x[xi + 7u]);
+}
+
+// tanh(v / cap) * cap. The argument is clamped to +-10 first (tanh(10) rounds to 1.0 in f32, so the result is
+// unchanged) so no tanh implementation built from exp() can overflow into Inf / NaN (kwvk / WebGPU / Metal).
+float softcap(float v, float cap) {
+    return tanh(clamp(v / cap, -10.0, 10.0)) * cap;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % TPR;
+    uint row = wg_index() * RPW + t / TPR;
+    bool live = row < K * ROWS;
+    uint k = live ? row / ROWS : 0u;
+    uint e = live ? ids[k] : NE;
+    float ag = 0.0, au = 0.0;
+    if (live && e < NE) {
+        uint erow = e * ROWS + row % ROWS;  // the row in the whole tensor
+        uint n32 = IN / 32u, per = GS / 32u;
+        uint base = erow * n32, sbase = erow * (IN / GS);
+        for (uint j = lane; j < n32; j += TPR) {
+            uint gi = sbase + j / per;
+            ag += dot32(wg[base + j], 8u * j, vec4(ZP_AT(SOFF_G + gi))) * sc[SOFF_G + gi];
+            au += dot32(wu[base + j], 8u * j, vec4(ZP_AT(SOFF_U + gi))) * sc[SOFF_U + gi];
+        }
+    }
+    redg[t] = ag;
+    redu[t] = au;
+    barrier();
+    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
+        if (lane < s) {
+            redg[t] += redg[t + s];
+            redu[t] += redu[t + s];
+        }
+        barrier();
+    }
+    if (lane == 0u && live) {
+        float o = 0.0;
+        if (e < NE) {
+            float g = redg[t], u = redu[t];
+            // sigmoid on the raw gate; the clamp keeps exp() finite (as gateup.comp)
+            float sig = 1.0 / (1.0 + exp(clamp(-g, -80.0, 80.0)));
+            o = softcap(g, GCAP) * sig * softcap(u, UCAP) * rw[k];
+        }
+        h[row] = o;
+    }
+}

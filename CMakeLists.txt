@@ -50,9 +50,10 @@ if(NOT VULKAN_LIBRARY)
 endif()
 
 # ---- kernels: GLSL -> SPIR-V (Vulkan 1.2) -> C array text, #included by src/vkrt.cpp
-# pf_*: the batched prefill kernels (a chunk of prompt tokens per run); conv, deltanet, gate_mul: hybrid models
+# pf_*: the batched prefill kernels (a chunk of prompt tokens per run); conv, deltanet, gate_mul: hybrid models;
+# moe_*: Inkling's routed experts (u4 asymmetric only: they define ZP themselves)
 set(KERNELS embed rmsnorm matvec gateup qkrope attn attn_split attn_merge matvec_q4 gateup_mix pf_embed pf_rmsnorm pf_mm pf_qkrope
-    pf_attn conv deltanet gate_mul relbias)
+    pf_attn conv deltanet gate_mul relbias moe_gateup moe_down)
 set(SPV_DIR ${CMAKE_BINARY_DIR}/spv)
 file(MAKE_DIRECTORY ${SPV_DIR})
 set(SPV_INCS)

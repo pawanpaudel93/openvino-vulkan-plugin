@@ -123,6 +123,13 @@ const uint32_t kSpvBlockres[] = {
 const uint32_t kSpvMsgGate[] = {
 #include "msg_gate.spv.inc"
 };
+// Inkling's routed experts (u4 asymmetric)
+const uint32_t kSpvMoeGateup[] = {
+#include "moe_gateup.spv.inc"
+};
+const uint32_t kSpvMoeDown[] = {
+#include "moe_down.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -162,6 +169,8 @@ const Embedded kEmbedded[] = {
     {"relbias", kSpvRelbias, sizeof kSpvRelbias, 4},     {"attn_ink", kSpvAttnInk, sizeof kSpvAttnInk, 6},
     {"attn_split_ink", kSpvAttnSplitInk, sizeof kSpvAttnSplitInk, 5},
     {"attn_merge_ink", kSpvAttnMergeInk, sizeof kSpvAttnMergeInk, 3},
+    // Inkling MoE (decode): router buffer `uint ids[8]; float weights[8];`
+    {"moe_gateup", kSpvMoeGateup, sizeof kSpvMoeGateup, 7}, {"moe_down", kSpvMoeDown, sizeof kSpvMoeDown, 6},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

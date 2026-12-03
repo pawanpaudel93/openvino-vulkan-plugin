@@ -1,6 +1,7 @@
 // Kernel unit check: every Vulkan kernel against a CPU reference (double accumulation) on small random tensors.
 //   kernel_test            prints one line per check and "KERNELS PASS" / "KERNELS FAIL"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1957,6 +1958,236 @@ void test_attn_ink(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t slot
     c.release_from(mark);
 }
 
+// ---- Inkling routed experts (moe_gateup.comp = D21, moe_down.comp = D22) against a CPU reference written from HF
+// modeling_inkling2_loop.py: Softcap 757 (tanh(v / cap) * cap), SoftcappedSwiGLU 771 (gate softcap x sigmoid(raw gate)
+// x up softcap; caps 4 and 25 from the config), Experts.forward 795-805 (per routed expert: gate/up, act, down_proj,
+// x routing weight, summed in f32; the `num_experts` slot skipped, 798). Weights as the IR stores them: u4
+// [E][rows][1][cols] packed two per byte, one f16 scale and one u4 zero point per (expert, row, group), group = row.
+struct MoeW {
+    uint32_t E, rows, cols, gs;
+    std::vector<uint8_t> bytes;  // u4 [E][rows][cols], element 2b in the low nibble of byte b
+    std::vector<float> scale;    // [E][rows][cols / gs]
+    std::vector<uint8_t> zp;     // one per scale, 0..15
+    uint32_t ng() const { return cols / gs; }
+    double dot(uint32_t e, uint32_t r, const float* x) const {
+        double acc = 0;
+        const size_t row0 = (size_t(e) * rows + r) * cols;
+        for (uint32_t g = 0; g < ng(); ++g) {
+            const size_t si = (size_t(e) * rows + r) * ng() + g;
+            double part = 0;
+            for (uint32_t c = g * gs; c < (g + 1) * gs; ++c) {
+                const size_t i = row0 + c;
+                const int q = (i & 1) ? bytes[i >> 1] >> 4 : bytes[i >> 1] & 15;
+                part += double(q - int(zp[si])) * x[c];
+            }
+            acc += part * scale[si];
+        }
+        return acc;
+    }
+};
+
+enum class MoeZp { Mixed, AllZero, AllMax };
+
+MoeW make_moew(uint32_t E, uint32_t rows, uint32_t cols, uint32_t gs, MoeZp z) {
+    MoeW w{E, rows, cols, gs ? gs : cols, {}, {}, {}};
+    w.bytes.resize(size_t(E) * rows * cols / 2);
+    for (size_t i = 0; i < w.bytes.size(); i += 4) {
+        const uint32_t v = rng();
+        std::memcpy(&w.bytes[i], &v, std::min<size_t>(4, w.bytes.size() - i));
+    }
+    const size_t ns = size_t(E) * rows * w.ng();
+    w.scale = randf(ns, 0.005f, 0.05f);
+    w.zp.resize(ns);
+    std::uniform_int_distribution<int> dz(0, 15);
+    for (size_t i = 0; i < ns; ++i)
+        w.zp[i] = uint8_t(z == MoeZp::AllZero ? 0 : z == MoeZp::AllMax ? 15
+                          : i % 4 == 0 ? 0 : i % 4 == 1 ? 15 : i % 4 == 2 ? 8 : dz(rng));
+    return w;
+}
+
+// one scale / zero-point slot per scale, after `pad` filler slots (the filler zero point 0xa5 must never be read)
+uint32_t add_moe_sz(ScaleZp& sz, const MoeW& w, uint32_t pad) {
+    sz.sc.resize(sz.sc.size() + pad, 0.f);
+    sz.zp.resize(sz.sc.size(), 0xa5);
+    const uint32_t off = uint32_t(sz.sc.size());
+    sz.sc.insert(sz.sc.end(), w.scale.begin(), w.scale.end());
+    sz.zp.insert(sz.zp.end(), w.zp.begin(), w.zp.end());
+    return off;
+}
+
+// The router's output buffer (std430 `uint ids[8]; float weights[8];`). Slots >= K hold id 0 and weight 1e30: a
+// kernel that read them would blow up the result.
+struct Route {
+    uint32_t ids[8];
+    float w[8];
+};
+
+double ref_softcap(double v, double cap) { return std::tanh(v / cap) * cap; }
+double ref_act(double g, double u) { return ref_softcap(g, 4.0) * (1.0 / (1.0 + std::exp(-g))) * ref_softcap(u, 25.0); }
+
+double ms_per_run(Ctx& c, const std::vector<Dispatch>& ds, int iters) {
+    Program prog(c.dev, c.step, ds, nullptr);
+    for (int i = 0; i < 2; ++i)
+        prog.submit(), prog.wait();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i)
+        prog.submit(), prog.wait();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+}
+
+struct MoeCase {
+    const char* name;
+    uint32_t E, I, H, gs, K;  // gs 0: one group per row (the Inkling export)
+    std::vector<uint32_t> ids;  // empty: K distinct random experts
+    MoeZp zp = MoeZp::Mixed;
+    float xamp = 1.f;
+    uint32_t mode = 0;
+    bool timing = false;
+    // gate, up and down in ONE buffer, each bound by range at a non-zero storage-aligned offset (as the engine binds
+    // an expert tensor placed in its own wide buffer or after other items), with filler bytes between them
+    bool shared = false;
+};
+
+void test_moe(Ctx& c, const MoeCase& mc) {
+    const uint32_t E = mc.E, I = mc.I, H = mc.H, K = mc.K;
+    MoeW gate = make_moew(E, I, H, mc.gs, mc.zp), up = make_moew(E, I, H, mc.gs, mc.zp),
+         down = make_moew(E, H, I, mc.gs, mc.zp);
+    const VkDeviceSize tensor = gate.bytes.size();
+    const std::string tag = std::string(mc.name) + " E" + std::to_string(E) + " I" + std::to_string(I) + " H" +
+                            std::to_string(H) + " K" + std::to_string(K);
+    if (tensor > c.dev.max_binding()) {
+        std::printf("SKIP %s: one expert tensor is %.1f MiB, the device binds at most %.1f MiB\n", tag.c_str(),
+                    tensor / 1048576.0, c.dev.max_binding() / 1048576.0);
+        return;
+    }
+    if (tensor > kMaxBinding)
+        std::printf("%s: expert tensors %.1f MiB each, bound whole (wide binding; slab %.0f MiB, device max %.0f MiB)\n",
+                    tag.c_str(), tensor / 1048576.0, kMaxBinding / 1048576.0, c.dev.max_binding() / 1048576.0);
+    Route rt{};
+    std::vector<uint32_t> ids = mc.ids;
+    if (ids.empty()) {
+        std::vector<uint32_t> all(E);
+        for (uint32_t e = 0; e < E; ++e)
+            all[e] = e;
+        std::shuffle(all.begin(), all.end(), rng);
+        ids.assign(all.begin(), all.begin() + K);
+    }
+    auto rw = randf(K, 0.05f, 2.f);
+    for (uint32_t k = 0; k < 8; ++k)
+        rt.ids[k] = k < K ? ids[k] : 0u, rt.w[k] = k < K ? rw[k] : 1e30f;
+    ScaleZp sz;
+    const uint32_t soff_g = add_moe_sz(sz, gate, 5), soff_u = add_moe_sz(sz, up, 3), soff_d = add_moe_sz(sz, down, 7);
+    auto x = randf(H, -mc.xamp, mc.xamp);
+    auto hin = randf(size_t(K) * I);  // moe_down's input when tested alone
+    const uint32_t out_off = 3;
+    auto y0 = randf(H + out_off);
+    Range rwg, rwu, rwd;
+    if (mc.shared) {
+        // [filler a][gate][filler][up][filler][down]: offsets a, b, d all non-zero multiples of storage_align()
+        const VkDeviceSize al = c.dev.storage_align(), a = 3 * al;
+        const VkDeviceSize b = (a + tensor + al) / al * al + al, dd = (b + tensor + al) / al * al;
+        std::vector<uint8_t> all(dd + down.bytes.size(), 0x5a);  // filler 0x5a: read by mistake, it shows
+        std::memcpy(&all[a], gate.bytes.data(), tensor);
+        std::memcpy(&all[b], up.bytes.data(), tensor);
+        std::memcpy(&all[dd], down.bytes.data(), down.bytes.size());
+        const Buffer* bw = c.buf("experts", all);
+        rwg = {bw, a, tensor}, rwu = {bw, b, tensor}, rwd = {bw, dd, down.bytes.size()};
+        std::printf("%s: one buffer of %zu bytes, gate / up / down at offsets %llu / %llu / %llu (align %llu)\n",
+                    tag.c_str(), all.size(), (unsigned long long)a, (unsigned long long)b, (unsigned long long)dd,
+                    (unsigned long long)al);
+    } else {
+        rwg = {c.buf("wg", gate.bytes)}, rwu = {c.buf("wu", up.bytes)}, rwd = {c.buf("wd", down.bytes)};
+    }
+    const Buffer *bx = c.buf("x", x), *bs = c.buf("s", sz.sc), *bz = c.buf("z", sz.zp_words()),
+                 *br = c.buf("route", &rt, sizeof rt), *bh = c.buf("h", randf(size_t(K) * I)),
+                 *bhin = c.buf("hin", hin), *by = c.buf("y", y0);
+    Dispatch gu;
+    gu.kernel = &c.dev.kernel("moe_gateup");
+    gu.params.u[0] = H, gu.params.u[1] = I, gu.params.u[2] = soff_g, gu.params.u[3] = soff_u;
+    gu.params.u[4] = gate.gs, gu.params.u[5] = E, gu.params.u[6] = K;
+    gu.params.f[0] = 4.f, gu.params.f[1] = 25.f;
+    gu.storage = {{bx}, rwg, rwu, {bs}, {bz}, {br}, {bh}};
+    gu.groups = (K * I + 7) / 8;
+    Dispatch dn;
+    dn.kernel = &c.dev.kernel("moe_down");
+    dn.params.u[0] = I, dn.params.u[1] = H, dn.params.u[2] = out_off, dn.params.u[3] = soff_d;
+    dn.params.u[4] = mc.mode, dn.params.u[5] = down.gs, dn.params.u[6] = E, dn.params.u[7] = K;
+    dn.storage = {{bhin}, rwd, {bs}, {bz}, {br}, {by}};
+    dn.groups = (H + 7) / 8;
+
+    // D21 alone
+    c.run({gu}, 0, 0);
+    std::vector<double> want_h(size_t(K) * I, 0.0);
+    std::vector<double> act(size_t(K) * I, 0.0);  // HF's activation, before the routing weight
+    size_t sat_g = 0, sat_u = 0, neg_g = 0, live = 0;
+    for (uint32_t k = 0; k < K; ++k) {
+        if (ids[k] >= E)
+            continue;
+        for (uint32_t r = 0; r < I; ++r) {
+            const double g = gate.dot(ids[k], r, x.data()), u = up.dot(ids[k], r, x.data());
+            sat_g += std::fabs(g / 4.0) > 10.0, sat_u += std::fabs(u / 25.0) > 10.0, neg_g += g < 0, ++live;
+            act[size_t(k) * I + r] = ref_act(g, u);
+            want_h[size_t(k) * I + r] = act[size_t(k) * I + r] * rw[k];
+        }
+    }
+    report(("moe_gateup " + tag).c_str(), c.get<float>(bh, size_t(K) * I), want_h, 1e-5);
+    if (mc.xamp > 10.f) {
+        std::printf("  saturation: |g/4| > 10 in %zu, |u/25| > 10 in %zu, g < 0 in %zu of %zu rows\n", sat_g, sat_u,
+                    neg_g, live);
+        if (sat_g == 0 || sat_u == 0 || neg_g == 0 || neg_g == live) {
+            std::printf("  the saturation case did not saturate both softcaps with both gate signs\n");
+            ++failures;
+        }
+    }
+
+    // D22 alone, on a random h
+    c.run({dn}, 0, 0);
+    std::vector<double> want_y(H);
+    for (uint32_t r = 0; r < H; ++r) {
+        double acc = mc.mode ? y0[out_off + r] : 0.0;
+        for (uint32_t k = 0; k < K; ++k)
+            if (ids[k] < E)
+                acc += down.dot(ids[k], r, hin.data() + size_t(k) * I);
+        want_y[r] = acc;
+    }
+    report(("moe_down " + tag + (mc.mode ? " +=" : "")).c_str(), c.get<float>(by, H, out_off), want_y, 1e-5);
+
+    // D21 -> D22 against HF's order: down_proj of the activation, then x routing weight, summed over the experts
+    dn.storage[0] = {bh};
+    c.dev.upload(*by, 0, y0.data(), y0.size() * 4);
+    c.run({gu, dn}, 0, 0);
+    std::vector<float> a32(I);
+    for (uint32_t r = 0; r < H; ++r) {
+        double acc = mc.mode ? y0[out_off + r] : 0.0;
+        for (uint32_t k = 0; k < K; ++k) {
+            if (ids[k] >= E)
+                continue;
+            for (uint32_t i = 0; i < I; ++i)
+                a32[i] = float(act[size_t(k) * I + i]);
+            acc += down.dot(ids[k], r, a32.data()) * rw[k];
+        }
+        want_y[r] = acc;
+    }
+    report(("moe chain " + tag + (mc.mode ? " +=" : "")).c_str(), c.get<float>(by, H, out_off), want_y, 1e-5);
+    auto before = c.get<float>(by, out_off);
+    for (uint32_t i = 0; i < out_off; ++i)
+        if (before[i] != y0[i]) {
+            std::printf("  %s: moe_down wrote outside its output range\n", tag.c_str());
+            ++failures;
+            break;
+        }
+
+    if (mc.timing) {
+        const int iters = 20;
+        const double mg = ms_per_run(c, {gu}, iters), md = ms_per_run(c, {dn}, iters);
+        const double bytes_gu = 2.0 * K * I * H / 2, bytes_dn = double(K) * H * I / 2;  // the K experts' u4 weights
+        std::printf("timing moe_gateup %s: %.3f ms/run (%.2f GB/s of expert weights)\n", tag.c_str(), mg,
+                    bytes_gu / (mg * 1e6));
+        std::printf("timing moe_down   %s: %.3f ms/run (%.2f GB/s of expert weights)\n", tag.c_str(), md,
+                    bytes_dn / (md * 1e6));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2188,6 +2419,23 @@ int main() {
                 test_attn_ink(c, 16, 4, 2, 128, pos, 0, 8, 4, false, single, 0, 0, 4.f);
                 test_attn_ink(c, 16, 4, 2, 6, pos, 6, 6, 4, true, single, 0, 0, 4.f);
             }
+        // Inkling routed experts (D21 moe_gateup, D22 moe_down): u4 asymmetric, one group per row
+        test_moe(c, {"moe tiny-model shape", 8, 32, 64, 0, 2, {3, 6}});
+        test_moe(c, {"moe random experts", 16, 96, 256, 0, 8, {}, MoeZp::Mixed, 1.f, 1});
+        test_moe(c, {"moe repeated ids", 16, 96, 256, 0, 8, {5, 5, 5, 5, 2, 2, 9, 5}});
+        test_moe(c, {"moe all ids equal", 16, 96, 256, 0, 8, {15, 15, 15, 15, 15, 15, 15, 15}, MoeZp::Mixed, 1.f, 1});
+        test_moe(c, {"moe skipped id (=E)", 16, 96, 256, 0, 8, {1, 16, 3, 16, 0, 15, 16, 7}});
+        test_moe(c, {"moe zero points 0", 16, 96, 256, 0, 8, {}, MoeZp::AllZero});
+        test_moe(c, {"moe zero points 15", 16, 96, 256, 0, 8, {}, MoeZp::AllMax});
+        test_moe(c, {"moe softcap saturation", 16, 96, 256, 0, 8, {}, MoeZp::Mixed, 300.f});
+        test_moe(c, {"moe groups of 32", 16, 96, 256, 32, 8, {}, MoeZp::Mixed, 1.f, 1});
+        test_moe(c, {"moe shared buffer offsets", 16, 96, 256, 0, 8, {}, MoeZp::Mixed, 1.f, 1, false, true});
+        test_moe(c, {"moe shared buffer tiny", 8, 32, 64, 0, 2, {7, 0}, MoeZp::Mixed, 1.f, 0, false, true});
+        // the real Inkling-2-Mini layer: 128 experts, 1152 x 2304, each tensor 162 MiB (a wide binding; SKIPs where
+        // the device binds at most 128 MiB, as lavapipe does), then the real row sizes with the most experts that fit
+        // in 128 MiB (96: 121.5 MiB per tensor), timed
+        test_moe(c, {"moe full size", 128, 1152, 2304, 0, 8, {}, MoeZp::Mixed, 1.f, 1, true});
+        test_moe(c, {"moe real rows", 96, 1152, 2304, 0, 8, {}, MoeZp::Mixed, 1.f, 1, true});
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

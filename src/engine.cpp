@@ -119,9 +119,12 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         norm_at.push_back({&v, off});
         return uint32_t(off);
     };
-    auto add_lin = [&](const Linear& l) -> Lin {
+    // wide: a weight one kernel must bind whole (a layer's MoE expert tensor [E][rows][cols], 162 MiB on
+    // Inkling-2-Mini) may exceed the 128 MiB slab; it then gets a buffer of its own, bound whole up to the device's
+    // wide limit (kMaxWideBinding). Every other weight keeps the slab limit.
+    auto add_lin = [&](const Linear& l, bool wide = false) -> Lin {
         const VkDeviceSize bytes = l.bytes();  // int4 stays packed two per byte
-        if (bytes > max_bind)
+        if (bytes > (wide ? wide_bind : max_bind))
             throw std::runtime_error("VULKAN: " + l.module + " (" + mib(bytes) + ") exceeds one storage binding");
         items.push_back({&l, 0, l.rows, bytes});
         return {items.size() - 1, add_scales(l), l.rows, l.cols, l.group, l.zp != nullptr};
@@ -184,6 +187,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     std::vector<VkDeviceSize> slab_size;
     for (Item& it : items) {
         VkDeviceSize off = slab_size.empty() ? 0 : align_up(slab_size.back(), align);
+        // a wide weight (above max_bind) fails this test, so it gets a slab of its own, and so does the next item
         if (slab_size.empty() || off + it.bytes > max_bind) {
             slab_size.push_back(0);
             off = 0;

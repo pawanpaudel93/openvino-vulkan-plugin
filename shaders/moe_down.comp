@@ -1,0 +1,70 @@
+#version 450
+// Decode MoE, output half (Inkling D22): the down projection of the K routed experts and their sum,
+//   y[OUT_OFF + r] (=|+=) sum_k down_{ids[k]}[r] . h[k]      (u4 asymmetric, (q - zp) * scale per group)
+// h = moe_gateup.comp's output [K][IN], already scaled by the routing weights (HF modeling_inkling2_loop.py 803-805:
+// down_proj, x weight, index_add over the experts; f32 accumulation). Each output row is one workgroup row of 32
+// invocations: every invocation sums its share of all K experts' steps in a register, then one shared-memory
+// reduction per row. No atomics; the order of the sum is fixed, so runs are bit-identical.
+// Weights: one layer's whole down_proj [E][ROWS][IN] (u4, bound whole: a wide binding on the real model); scales /
+// zero points [E][ROWS][IN / GS] at SOFF. Router buffer as in moe_gateup.comp (`uint ids[8]; float weights[8];`):
+// an id >= E contributes nothing and reads no weights.
+// 8 rows per workgroup, IN % 32 == 0, GS % 32 == 0; grid = ceil(ROWS / 8) workgroups.
+#define ZP
+#include "common.glsl"
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };       // h [K][IN]
+layout(std430, binding = 3) readonly buffer W { uvec4 w[]; };      // down_proj [E][ROWS][IN / 2 bytes]
+layout(std430, binding = 4) readonly buffer S { float sc[]; };
+layout(std430, binding = 5) readonly buffer Z { uint zpb[]; };
+layout(std430, binding = 6) readonly buffer R { uint ids[8]; float rw[8]; };
+layout(std430, binding = 7) buffer Y { float y[]; };
+#define IN      p.u0.x
+#define ROWS    p.u0.y
+#define OUT_OFF p.u0.z
+#define SOFF    p.u0.w
+#define MODE    p.u1.x  // 0: y = sum; 1: y += sum
+#define GS      p.u1.y
+#define NE      p.u1.z  // experts in the tensor (E)
+#define K       p.u1.w  // routed experts per token (<= 8)
+const uint TPR = 32u;
+const uint RPW = 8u;
+shared float red[256];
+
+float dot32(uvec4 q, uint xi, vec4 z) {
+    return dot(unpack_u4_lo(q.x) - z, x[xi]) + dot(unpack_u4_hi(q.x) - z, x[xi + 1u]) +
+           dot(unpack_u4_lo(q.y) - z, x[xi + 2u]) + dot(unpack_u4_hi(q.y) - z, x[xi + 3u]) +
+           dot(unpack_u4_lo(q.z) - z, x[xi + 4u]) + dot(unpack_u4_hi(q.z) - z, x[xi + 5u]) +
+           dot(unpack_u4_lo(q.w) - z, x[xi + 6u]) + dot(unpack_u4_hi(q.w) - z, x[xi + 7u]);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % TPR;
+    uint row = wg_index() * RPW + t / TPR;
+    float acc = 0.0;
+    if (row < ROWS) {
+        uint n32 = IN / 32u, per = GS / 32u, ng = IN / GS;
+        // the K experts' steps as one range, so the 32 invocations share K * IN / 32 steps evenly (1152: 288 = 9 each)
+        for (uint s = lane; s < K * n32; s += TPR) {
+            uint k = s / n32, j = s % n32;
+            uint e = ids[k];
+            if (e >= NE)
+                continue;
+            uint erow = e * ROWS + row;
+            uint gi = SOFF + erow * ng + j / per;
+            acc += dot32(w[erow * n32 + j], k * (IN / 4u) + 8u * j, vec4(ZP_AT(gi))) * sc[gi];
+        }
+    }
+    red[t] = acc;
+    barrier();
+    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
+        if (lane < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    if (lane == 0u && row < ROWS) {
+        uint o = OUT_OFF + row;
+        y[o] = MODE == 1u ? y[o] + red[t] : red[t];
+    }
+}
