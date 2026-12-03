@@ -19,12 +19,16 @@
 #include "openvino/core/except.hpp"
 #include "openvino/core/type/float16.hpp"
 #include "openvino/core/validation_util.hpp"  // dev API: ov::util::get_constant_from_source
+#include "openvino/op/clamp.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/util/gather_base.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/matmul.hpp"
+#include "openvino/op/scaled_dot_product_attention.hpp"
+#include "openvino/op/util/assign_base.hpp"
 #include "openvino/op/util/read_value_base.hpp"
+#include "openvino/op/util/topk_base.hpp"
 #include "transformations/rt_info/decompression.hpp"  // ov::is_decompression
 
 namespace ovvk {
@@ -1470,6 +1474,12 @@ void Linear::read_zero_points(uint64_t first, uint64_t count, uint8_t* dst) cons
 }
 
 Lowered lower(const ov::Model& model) {
+    if (is_inkling(model)) {
+        // recognised (lower_inkling refuses anything else with "cannot lower"), but there is no engine for it yet
+        const InklingPlan plan = lower_inkling(model);
+        OPENVINO_THROW("VULKAN: cannot run this model yet: ", plan.summary,
+                       "; the engine does not execute the Inkling plan yet");
+    }
     Lowered L;
     const auto ops = model.get_ordered_ops();
     L.n_graph_ops = ops.size();
@@ -2073,6 +2083,1459 @@ Lowered lower(const ov::Model& model) {
       << 4 * hp.layers + 1 << " norms, " << hp.layers << " SDPA, " << L.n_variables << " KV variables";
     L.summary = s.str();
     return L;
+}
+
+
+// ---------------------------------------------------------------- Inkling-2-Mini lowering
+//
+// The reference is HF transformers' modeling_inkling2_loop.py (5.24.0) and the exporter's --attention sdpa form
+// (tools/inkling2_ov/export_ir.py). The graph is not matched op by op: every weight is found by name, the 48 SDPA ops
+// anchor the layer visits, and short breadth-first searches from each anchor find the visit's own instances (the
+// projections' MatMuls, the router, the experts, the residual softmaxes) and the scalar constants between them. Every
+// state variable is tied to the visit whose instances read and write it. Op types outside the export's set, unknown
+// weight names, and any scalar that differs from HF's value refuse the model.
+
+namespace {
+
+// The sizes whose every hyperparameter is known (HF config.json): the real model and the exporter's tiny test model
+// (same structure, small dims, random weights). The graph must match one of them exactly.
+struct InkSize {
+    const char* name;
+    int64_t hidden, layers, n_head, n_kv, head_dim, d_rel, conv_k, experts, top_k, moe_inter, gate_rank, vocab,
+        embed_rows, window, rel_extent, log_floor, loop_start, loop_end, passes, block;
+};
+const InkSize kInkSizes[] = {
+    {"Inkling-2-Mini", 2304, 24, 24, 8, 128, 16, 4, 128, 8, 1152, 64, 200058, 201024, 1024, 1024, 8192, 6, 18, 3, 6},
+    {"Inkling tiny test model", 64, 24, 4, 2, 16, 4, 4, 8, 2, 32, 8, 200058, 201024, 6, 8, 4, 6, 18, 3, 6},
+};
+// HF values shared by every size (config.json; Inkling2LoopL2Clip; Inkling2LoopRMSNorm eps)
+constexpr double kInkQkClip = 22.627416997969522, kInkRelClip = 8.0, kInkEps = 1e-6, kInkRouteScale = 8.0,
+                 kInkGateCap = 4.0, kInkUpCap = 25.0, kInkLogitCap = 30.0, kInkLogAlpha = 0.1, kInkRouterEps = 1e-20;
+
+// the op types of the --attention sdpa export (and GenAI's Slice before the lm_head)
+const char* const kInkOps[] = {
+    "Add",       "Assign",  "BitwiseAnd", "BitwiseOr", "Broadcast", "Clamp",     "Concat",          "Constant", "Convert",
+    "CumSum",    "Divide",  "Equal",      "Floor",     "Gather",    "GatherElements",  "Greater",  "GreaterEqual",
+    "GroupConvolution",     "GroupedMatMul",           "Less",      "Log",             "MatMul",   "Maximum",
+    "Minimum",   "Multiply", "Parameter", "Power",     "Range",     "ReadValue",       "ReduceL2", "ReduceMean",
+    "ReduceSum", "Reshape", "Result",     "ScaledDotProductAttention", "ScatterElementsUpdate", "Select", "ShapeOf",
+    "Sigmoid",   "Slice",   "Softmax",    "Split",     "Sqrt",      "Squeeze",         "Subtract", "Tanh",
+    "TopK",      "Transpose", "Unsqueeze"};
+
+std::string fmt(double v) {
+    std::ostringstream s;
+    s.precision(10);
+    s << v;
+    return s.str();
+}
+
+bool same_value(double got, double want) {
+    return want == 0 ? got == 0 : std::fabs(got - want) <= 1e-6 * std::fabs(want);
+}
+
+void ink_expect(const std::string& what, double got, double want) {
+    if (std::isnan(got))
+        fail(what + ": not a scalar constant where HF has " + fmt(want));
+    if (!same_value(got, want))
+        fail(what + " is " + fmt(got) + " in the graph, HF's value is " + fmt(want));
+}
+
+// the value of a one-element constant (a Constant, or a Convert of a real one); NaN otherwise
+double scalar_of(const Node* n) {
+    auto c = const_value(n);
+    if (!c || ov::shape_size(c->get_shape()) != 1)
+        return std::nan("");
+    return c->cast_vector<double>()[0];
+}
+
+// The scalar operand of a two-input op and the other input: returns the scalar (NaN when neither is one).
+double scalar_operand(Node* op, Node** other = nullptr, size_t* at = nullptr) {
+    for (size_t i = 0; i < 2 && i < op->get_input_size(); ++i) {
+        const double v = scalar_of(op->get_input_node_ptr(i));
+        if (!std::isnan(v)) {
+            if (other)
+                *other = op->get_input_node_ptr(1 - i);
+            if (at)
+                *at = i;
+            return v;
+        }
+    }
+    return std::nan("");
+}
+
+std::string describe(const Node* n) {
+    return std::string(n->get_type_name()) + " '" + n->get_friendly_name() + "'";
+}
+
+struct Hit {
+    Node* node = nullptr;
+    int port = -1;  // back searches: the output port of `node` the path came through (-1: several or forward)
+    int depth = 0;
+};
+
+// Breadth-first from `start` (excluded) over producers (back) or consumers, at most `depth` steps: the node `match`
+// accepts at the smallest distance. Two different nodes at that distance refuse the model (`what` names the search);
+// none gives an empty Hit. Matched nodes are not searched through.
+Hit ink_find(Node* start, bool back, int depth, const std::function<bool(Node*)>& match, const std::string& what) {
+    std::vector<Node*> frontier{start};
+    std::unordered_set<Node*> seen{start};
+    for (int d = 1; d <= depth && !frontier.empty(); ++d) {
+        std::vector<Node*> next;
+        Hit hit;
+        std::set<int> ports;
+        auto step = [&](Node* y, int port) {
+            if (match(y)) {
+                if (hit.node && hit.node != y)
+                    fail(what + ": two candidates at the same distance from " + describe(start) + ": " +
+                         describe(hit.node) + " and " + describe(y));
+                hit.node = y;
+                ports.insert(port);
+            } else if (seen.insert(y).second) {
+                next.push_back(y);
+            }
+        };
+        for (Node* x : frontier) {
+            if (back) {
+                for (size_t i = 0; i < x->get_input_size(); ++i)
+                    step(x->get_input_node_ptr(i), int(x->input_value(i).get_index()));
+            } else {
+                for (Node* y : consumers(x))
+                    step(y, -1);
+            }
+        }
+        if (hit.node) {
+            hit.depth = d;
+            hit.port = ports.size() == 1 ? *ports.begin() : -1;
+            return hit;
+        }
+        frontier = std::move(next);
+    }
+    return {};
+}
+
+Node* ink_need(Node* start, bool back, int depth, const std::function<bool(Node*)>& match, const std::string& what) {
+    Hit h = ink_find(start, back, depth, match, what);
+    if (!h.node)
+        fail(what + ": not found within " + std::to_string(depth) + " ops " + (back ? "before " : "after ") +
+             describe(start));
+    return h.node;
+}
+
+// The parsed weights, by base name (the constant's name without "/copyN").
+struct InkWeights {
+    std::map<std::string, Linear> quant;                // u8 per row / u4 per group linears (2D or 3D)
+    std::map<std::string, ExpertTensor> experts;        // u4 [E, rows, groups, group_size]
+    std::map<std::string, F32Tensor> f32;
+    std::unordered_map<const Node*, std::string> out;   // a weight's value as the graph reads it -> base name
+    std::set<std::string> claimed;                      // base names the plan uses
+};
+
+// the base name of the weight an op reads directly ("" if none)
+std::string weight_in(const InkWeights& w, const Node* op) {
+    for (size_t i = 0; i < op->get_input_size(); ++i)
+        if (auto it = w.out.find(op->get_input_node_ptr(i)); it != w.out.end())
+            return it->second;
+    return "";
+}
+
+// maps a weight's value node, and the single-consumer layout/decompression chain after it, to its base name
+void map_chain(InkWeights& w, Node* n, const std::string& base, bool quantized) {
+    for (int i = 0; i < 8; ++i) {
+        w.out[n] = base;
+        const auto cs = consumers(n);
+        if (cs.size() != 1)
+            return;
+        Node* c = cs[0];
+        const bool layout = is(c, "Convert") || is(c, "Reshape") || is(c, "Transpose") || is(c, "Unsqueeze");
+        if (!(layout || (quantized && (is(c, "Subtract") || is(c, "Multiply")))))
+            return;
+        // a Multiply/Subtract is part of the chain only while it decompresses this weight
+        if (!layout && w.out.count(c))
+            return;
+        n = c;
+    }
+}
+
+F32Tensor make_f32(const std::string& base, const Constant* c) {
+    F32Tensor t;
+    t.name = base;
+    t.shape = c->get_shape();
+    if (c->get_element_type() == ov::element::f32) {
+        t.data = c->get_data_ptr<float>();
+    } else {
+        auto v = std::make_shared<std::vector<float>>(c->cast_vector<float>());
+        t.data = v->data();
+        t.owned = v;
+    }
+    return t;
+}
+
+// Collects every "w:" constant. Quantized ones need "/scale" and "/zero_point" companions and the decompression
+// (Convert(w) - Convert(zero_point)) * scale; float ones may have "/copyN" duplicates, which must hold the same values.
+InkWeights ink_weights(const std::vector<std::shared_ptr<Node>>& ops) {
+    InkWeights W;
+    std::map<std::string, const Constant*> byname;
+    for (const auto& op : ops)
+        if (auto c = ov::as_type<const Constant>(op.get()); c && op->get_friendly_name().rfind("w:", 0) == 0)
+            byname[op->get_friendly_name()] = c;
+    auto ends = [](const std::string& s, const std::string& suf) {
+        return s.size() > suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    auto copy_base = [](const std::string& s) -> std::string {  // "x/copy<n>" -> "x"; "" otherwise
+        const size_t at = s.rfind("/copy");
+        if (at == std::string::npos || at + 5 >= s.size())
+            return "";
+        for (size_t i = at + 5; i < s.size(); ++i)
+            if (!std::isdigit(static_cast<unsigned char>(s[i])))
+                return "";
+        return s.substr(0, at);
+    };
+    std::vector<std::pair<std::string, const Constant*>> copies;
+    for (const auto& [name, c] : byname) {
+        if (ends(name, "/scale") || ends(name, "/zero_point")) {
+            const std::string w = name.substr(0, name.rfind('/'));
+            if (!byname.count(w))
+                fail(name + " has no weight '" + w + "'");
+            continue;
+        }
+        if (!copy_base(name).empty()) {
+            copies.push_back({name, c});
+            continue;
+        }
+        const auto et = c->get_element_type();
+        if (et == ov::element::f32 || et == ov::element::f16 || et == ov::element::bf16) {
+            if (byname.count(name + "/scale") || byname.count(name + "/zero_point"))
+                fail(name + ": a float weight with a scale or zero point");
+            W.f32[name] = make_f32(name, c);
+            Node* n = const_cast<Constant*>(c);
+            map_chain(W, n, name, false);
+            continue;
+        }
+        if (et != ov::element::u8 && et != ov::element::u4)
+            fail(name + ": weight is " + et.get_type_name() + "; the Inkling export has u8 per-row and u4 per-group "
+                 "weights with zero points, and f32 ones");
+        auto s = byname.find(name + "/scale");
+        auto z = byname.find(name + "/zero_point");
+        if (s == byname.end() || z == byname.end())
+            fail(name + ": " + et.get_type_name() + " weight without its '/scale' and '/zero_point' constants");
+        const auto ws = c->get_shape(), ss = s->second->get_shape();
+        const Constant* zc = z->second;
+        if (zc->get_element_type() != et || zc->get_shape() != ss)
+            fail(name + ": zero point " + zc->get_element_type().get_type_name() + " " + zc->get_shape().to_string() +
+                 " for a " + et.get_type_name() + " weight " + ws.to_string() + " with scale " + ss.to_string() +
+                 " (expected one per scale, of the weight's type)");
+        const auto st = s->second->get_element_type();
+        if (st != ov::element::f16 && st != ov::element::bf16 && st != ov::element::f32)
+            fail(name + ": scale is " + st.get_type_name() + ", expected f16, bf16 or f32");
+        Linear l;
+        l.module = name;
+        l.w = static_cast<const int8_t*>(c->get_data_ptr());
+        l.scale = s->second->get_data_ptr();
+        l.scale_type = st;
+        l.zp = static_cast<const uint8_t*>(zc->get_data_ptr());
+        bool expert = false;
+        uint32_t n_exp = 0, exp_rows = 0;
+        if (et == ov::element::u8) {
+            if (ws.size() != 2 || ss != ov::Shape{ws[0], 1} || ws[1] % 16)
+                fail(name + ": u8 weight " + ws.to_string() + " / scale " + ss.to_string() +
+                     " is not per-row with a row length that is a multiple of 16");
+            l.rows = uint32_t(ws[0]);
+            l.cols = uint32_t(ws[1]);
+        } else if (ws.size() == 3) {
+            if (ss != ov::Shape{ws[0], ws[1], 1} || ws[2] % 32)
+                fail(name + ": u4 weight " + ws.to_string() + " / scale " + ss.to_string() +
+                     " is not [out, groups, group_size] with a group size that is a multiple of 32");
+            l.rows = uint32_t(ws[0]);
+            l.group = uint32_t(ws[2]);
+            l.cols = uint32_t(ws[1] * ws[2]);
+        } else if (ws.size() == 4) {
+            if (ss != ov::Shape{ws[0], ws[1], ws[2], 1} || ws[3] % 32)
+                fail(name + ": u4 expert weight " + ws.to_string() + " / scale " + ss.to_string() +
+                     " is not [experts, rows, groups, group_size] with a group size that is a multiple of 32");
+            if (ws[0] * ws[1] > std::numeric_limits<uint32_t>::max())
+                fail(name + ": too many rows");
+            expert = true;
+            n_exp = uint32_t(ws[0]);
+            exp_rows = uint32_t(ws[1]);
+            l.rows = uint32_t(ws[0] * ws[1]);
+            l.group = uint32_t(ws[3]);
+            l.cols = uint32_t(ws[2] * ws[3]);
+        } else {
+            fail(name + ": u4 weight of rank " + std::to_string(ws.size()));
+        }
+        if (l.rows == 0 || l.cols == 0)
+            fail(name + ": weight " + ws.to_string() + " has an empty dimension");
+        Node* sub = zero_point_subtract(const_cast<Constant*>(c), zc, s->second);
+        if (!sub)
+            fail(name + ": the zero point is not applied as (Convert(weight) - zero point) * scale");
+        map_chain(W, const_cast<Constant*>(c), name, true);
+        if (expert)
+            W.experts[name] = ExpertTensor{l, n_exp, exp_rows};
+        else
+            W.quant[name] = l;
+    }
+    // "/copyN": the exporter copies float weights read by several MatMuls (once per loop pass); same values, one
+    // upload. Each copy is checked value by value against its original.
+    for (const auto& [name, c] : copies) {
+        const std::string base = copy_base(name);
+        auto it = W.f32.find(base);
+        if (it == W.f32.end())
+            fail(name + ": a copy of '" + base + "', which is not a float weight of the graph");
+        F32Tensor& t = it->second;
+        if (c->get_shape() != ov::Shape(t.shape))
+            fail(name + ": shape " + c->get_shape().to_string() + " differs from '" + base + "' " +
+                 ov::Shape(t.shape).to_string());
+        const F32Tensor cp = make_f32(name, c);
+        size_t differ = 0;
+        for (size_t i = 0; i < t.size(); ++i)
+            differ += std::memcmp(&cp.data[i], &t.data[i], 4) != 0;
+        if (differ)
+            fail(name + ": " + std::to_string(differ) + " of " + std::to_string(t.size()) +
+                 " values differ from '" + base + "' (a copy must be identical to be folded)");
+        ++t.copies;
+        map_chain(W, const_cast<Constant*>(c), base, false);
+    }
+    return W;
+}
+
+const char* kind_name(InkStateKind k) {
+    switch (k) {
+    case InkStateKind::Key: return "key";
+    case InkStateKind::Value: return "value";
+    case InkStateKind::ConvK: return "conv_k";
+    case InkStateKind::ConvV: return "conv_v";
+    case InkStateKind::ConvAttn: return "conv_attn";
+    case InkStateKind::ConvMlp: return "conv_mlp";
+    }
+    return "?";
+}
+
+// A block attention residual: Softmax(Multiply(MatMul(query, stack^T), Power(H, -0.5))). Returns the query's
+// constant node (through Broadcast/Reshape/Gather) and, for a Gather of message_input.query, the row it takes.
+struct Residual {
+    Node* softmax = nullptr;
+    std::string query;  // base name of the query weight
+    int64_t row = -1;   // message_input.query row
+    int64_t queries = 0, stack = 0;
+};
+
+bool residual_of(Node* sm, const InkWeights& W, Residual& r) {
+    if (!is(sm, "Softmax"))
+        return false;
+    Node* mul = sm->get_input_node_ptr(0);
+    if (!is(mul, "Multiply"))
+        return false;
+    Node* mm = nullptr;
+    Node* pw = nullptr;
+    for (size_t i = 0; i < 2; ++i) {
+        Node* x = mul->get_input_node_ptr(i);
+        if (is(x, "MatMul"))
+            mm = x;
+        else if (is(x, "Power"))
+            pw = x;
+    }
+    if (!mm || !pw)
+        return false;
+    Node* x = mm->get_input_node_ptr(0);
+    int64_t row = -1;
+    for (int i = 0; i < 6 && !W.out.count(x); ++i) {
+        if (is(x, "Gather")) {
+            const double r = scalar_of(x->get_input_node_ptr(1));
+            if (std::isnan(r))
+                return false;
+            row = int64_t(r);
+        } else if (!(is(x, "Broadcast") || is(x, "Reshape") || is(x, "Unsqueeze") || is(x, "Squeeze") ||
+                     is(x, "Convert"))) {
+            return false;
+        }
+        if (x->get_input_size() == 0)
+            return false;
+        x = x->get_input_node_ptr(0);
+    }
+    auto it = W.out.find(x);
+    if (it == W.out.end())
+        return false;
+    const auto& ps = sm->get_output_partial_shape(0);
+    if (ps.rank().is_dynamic() || ps.size() < 2 || ps[ps.size() - 1].is_dynamic() || ps[ps.size() - 2].is_dynamic())
+        fail("residual softmax " + describe(sm) + " has dynamic query/stack dimensions " + ps.to_string());
+    // the scale H^-0.5 is computed from the stack's shape
+    if (scalar_of(pw->get_input_node_ptr(1)) != -0.5 || !ink_find(pw, true, 4, [](Node* n) { return is(n, "ShapeOf"); },
+                                                                   "residual scale").node)
+        fail("residual softmax " + describe(sm) + ": its scale is not Power(hidden, -0.5) of the stacked states' shape");
+    r.softmax = sm;
+    r.query = it->second;
+    r.row = row;
+    r.queries = ps[ps.size() - 2].get_length();
+    r.stack = ps[ps.size() - 1].get_length();
+    return true;
+}
+
+// The L2 clip `x * min(threshold / (||x|| + eps), 1)` behind a Minimum: returns the threshold, checks eps and the 1.
+double clip_threshold(Node* mn, const std::string& what) {
+    Node* div = nullptr;
+    if (scalar_operand(mn, &div) != 1.0 || !is(div, "Divide"))
+        fail(what + ": " + describe(mn) + " is not min(threshold / (norm + eps), 1)");
+    const double thr = scalar_of(div->get_input_node_ptr(0));
+    Node* add = div->get_input_node_ptr(1);
+    Node* l2 = nullptr;
+    if (!is(add, "Add") || std::isnan(scalar_operand(add, &l2)) || !is(l2, "ReduceL2"))
+        fail(what + ": the clip's divisor is not ReduceL2(x) + eps");
+    ink_expect(what + " eps", scalar_operand(add), kInkEps);
+    return thr;
+}
+
+bool is_f32_minimum(Node* n) {
+    return is(n, "Minimum") && n->get_output_element_type(0) == ov::element::f32;
+}
+
+// the Divide by a scalar constant (input 1) nearest to `start`
+double divisor_near(Node* start, bool back, int depth, const std::string& what) {
+    Node* d = ink_need(start, back, depth, [](Node* n) {
+        return is(n, "Divide") && !std::isnan(scalar_of(n->get_input_node_ptr(1)));
+    }, what);
+    return scalar_of(d->get_input_node_ptr(1));
+}
+
+// softcap tanh(x / c) * c after `start`: returns c (checked equal on both sides)
+double softcap_after(Node* start, const std::string& what) {
+    Node* th = ink_need(start, false, 4, [](Node* n) { return is(n, "Tanh"); }, what);
+    Node* div = th->get_input_node_ptr(0);
+    if (!is(div, "Divide"))
+        fail(what + ": the Tanh's input is not x / cap");
+    const double in = scalar_of(div->get_input_node_ptr(1));
+    const auto cs = consumers(th);
+    if (cs.size() != 1 || !is(cs[0], "Multiply"))
+        fail(what + ": the Tanh's output is not multiplied by the cap");
+    const double out = scalar_operand(cs[0]);
+    ink_expect(what + " (input divisor)", in, out);
+    return out;
+}
+
+}  // namespace
+
+size_t F32Tensor::size() const {
+    size_t n = 1;
+    for (size_t d : shape)
+        n *= d;
+    return n;
+}
+
+bool is_inkling(const ov::Model& model) {
+    for (const auto& op : model.get_ordered_ops())
+        if (op->get_friendly_name() == "w:tm.embed_tokens.weight" && ov::as_type<const Constant>(op.get()))
+            return true;
+    return false;
+}
+
+InklingPlan lower_inkling(const ov::Model& model) {
+    InklingPlan P;
+    const auto ops = model.get_ordered_ops();
+    P.n_graph_ops = ops.size();
+    P.n_variables = model.get_variables().size();
+
+    // 1. form: one SDPA per visit, the export's op types only
+    std::map<std::string, size_t> type_count;
+    std::map<std::string, const Node*> type_example;
+    for (const auto& op : ops) {
+        ++type_count[op->get_type_name()];
+        type_example.emplace(op->get_type_name(), op.get());
+    }
+    if (!type_count.count("ScaledDotProductAttention"))
+        fail("Inkling IR without ScaledDotProductAttention ops: this is the sparse export (hand-written attention with "
+             "MatMul/Softmax); the VULKAN plugin takes only `export_ir.py --attention sdpa`");
+    {
+        std::set<std::string> allowed(std::begin(kInkOps), std::end(kInkOps));
+        for (const auto& [t, n] : type_count)
+            if (!allowed.count(t))
+                fail("op type " + t + " (" + std::to_string(n) + "x, e.g. '" + type_example[t]->get_friendly_name() +
+                     "') is not part of the Inkling --attention sdpa export (re-export with --attention sdpa and the "
+                     "default MoE, without --prefill-buckets)");
+    }
+
+    // 2. inputs and output, as GenAI passes them
+    std::map<std::string, Node*> param;
+    for (const auto& p : model.get_parameters()) {
+        const auto names = p->output(0).get_names();
+        if (names.size() != 1)
+            fail("input '" + p->get_friendly_name() + "' has " + std::to_string(names.size()) + " names");
+        param[*names.begin()] = p.get();
+    }
+    const std::pair<const char*, std::pair<ov::element::Type_t, size_t>> kInputs[] = {
+        {"input_ids", {ov::element::i64, 2}}, {"attention_mask", {ov::element::i64, 2}},
+        {"position_ids", {ov::element::i64, 2}}, {"beam_idx", {ov::element::i32, 1}}};
+    if (param.size() != 4)
+        fail("expected the inputs input_ids, attention_mask, position_ids, beam_idx; the model has " +
+             std::to_string(param.size()));
+    for (const auto& [name, tr] : kInputs) {
+        auto it = param.find(name);
+        if (it == param.end())
+            fail(std::string("no '") + name + "' input");
+        const auto& ps = it->second->get_output_partial_shape(0);
+        if (it->second->get_output_element_type(0) != tr.first || ps.rank().is_dynamic() || ps.size() != tr.second)
+            fail(std::string("input '") + name + "' is " + it->second->get_output_element_type(0).get_type_name() +
+                 " " + ps.to_string());
+    }
+    if (model.get_results().size() != 1)
+        fail("expected one output (logits)");
+    Node* result = model.get_results()[0].get();
+    if (!model.get_results()[0]->output(0).get_names().count("logits") &&
+        !result->input_value(0).get_names().count("logits"))
+        fail("the output is not named 'logits'");
+
+    // 3. weights by name
+    InkWeights W = ink_weights(ops);
+    auto take_q = [&](const std::string& name) -> Linear {
+        auto it = W.quant.find(name);
+        if (it == W.quant.end())
+            fail("no quantized weight '" + name + "'" + (W.f32.count(name) ? " (it is a float constant)" : ""));
+        W.claimed.insert(name);
+        return it->second;
+    };
+    auto take_f = [&](const std::string& name) -> F32Tensor {
+        auto it = W.f32.find(name);
+        if (it == W.f32.end())
+            fail("no float weight '" + name + "'");
+        W.claimed.insert(name);
+        return it->second;
+    };
+    auto take_e = [&](const std::string& name) -> ExpertTensor {
+        auto it = W.experts.find(name);
+        if (it == W.experts.end())
+            fail("no u4 expert weight '" + name + "'");
+        W.claimed.insert(name);
+        return it->second;
+    };
+    auto has = [&](const std::string& name) { return W.quant.count(name) || W.f32.count(name) || W.experts.count(name); };
+
+    P.embed = take_q("w:tm.embed_tokens.weight");
+    P.embed_norm = take_f("w:tm.embed_tokens.embed_norm.weight");
+    P.final_norm = take_f("w:tm.norm.weight");
+    P.final_query = take_f("w:tm.final_input.query");
+    P.message_query = take_f("w:tm.message_input.query");
+    P.lm_head = take_q("w:lm_head.weight");
+    if (P.embed.group || P.lm_head.group)
+        fail("the embedding / lm_head are u4; the Inkling export keeps them u8 per row");
+    P.hidden = P.embed.cols;
+    P.embed_rows = P.embed.rows;
+    P.vocab = P.lm_head.rows;
+    const int64_t H = P.hidden;
+
+    // layers: "w:tm.layers.<N>.<suffix>"
+    int max_layer = -1;
+    auto layer_index = [](const std::string& name) -> int {
+        const std::string pre = "w:tm.layers.";
+        if (name.rfind(pre, 0) != 0)
+            return -1;
+        size_t e = pre.size();
+        while (e < name.size() && std::isdigit(static_cast<unsigned char>(name[e])))
+            ++e;
+        if (e == pre.size() || e >= name.size() || name[e] != '.')
+            return -1;
+        return std::stoi(name.substr(pre.size(), e - pre.size()));
+    };
+    std::vector<std::string> all_names;
+    for (const auto& [n, l] : W.quant)
+        all_names.push_back(n);
+    for (const auto& [n, l] : W.f32)
+        all_names.push_back(n);
+    for (const auto& [n, l] : W.experts)
+        all_names.push_back(n);
+    for (const auto& n : all_names)
+        max_layer = std::max(max_layer, layer_index(n));
+    if (max_layer < 0)
+        fail("no 'w:tm.layers.N...' weights");
+    P.n_layers = max_layer + 1;
+    P.layers.resize(size_t(P.n_layers));
+    auto ln = [](int L, const std::string& suffix) { return "w:tm.layers." + std::to_string(L) + "." + suffix; };
+    static const char* const kGate[4] = {"q", "k", "v", "mlp"};
+    for (int L = 0; L < int(P.n_layers); ++L) {
+        InkLayer& l = P.layers[size_t(L)];
+        l.index = L;
+        const bool full = has(ln(L, "q_input_layernorm.weight"));
+        const bool sliding = has(ln(L, "input_layernorm.weight"));
+        if (full == sliding)
+            fail("layer " + std::to_string(L) + " has " + (full ? "both" : "neither") +
+                 " input_layernorm and q_input_layernorm (sliding vs full attention)");
+        l.full = full;
+        l.loop = has(ln(L, "q_message_gate.down_proj.weight"));
+        l.q = take_q(ln(L, "self_attn.q_proj.linear.weight"));
+        l.q_scale = take_f(ln(L, "self_attn.q_proj.norm.scale"));
+        l.k = take_q(ln(L, "self_attn.k_proj.linear.weight"));
+        l.v = take_q(ln(L, "self_attn.v_proj.linear.weight"));
+        l.rel = take_q(ln(L, "self_attn.relative_position_bias.linear.weight"));
+        l.rel_scale = take_f(ln(L, "self_attn.relative_position_bias.norm.scale"));
+        l.rel_proj = take_f(ln(L, "self_attn.relative_position_bias.proj"));
+        l.sink = take_q(ln(L, "self_attn.sink_proj.weight"));
+        l.o_gate = take_q(ln(L, "self_attn.o_proj.gate_proj.weight"));
+        l.o = take_q(ln(L, "self_attn.o_proj.linear.weight"));
+        l.conv_attn = take_f(ln(L, "post_attention_convolution.conv1d.weight"));
+        l.conv_mlp = take_f(ln(L, "post_mlp_convolution.conv1d.weight"));
+        l.post_attn_norm = take_f(ln(L, "post_attention_layernorm.weight"));
+        l.mlp_query = take_f(ln(L, "mlp_input.query"));
+        l.router = take_f(ln(L, "mlp.gate.weight"));
+        l.router_bias = take_f(ln(L, "mlp.gate.e_score_correction_bias"));
+        l.gate = take_e(ln(L, "mlp.experts.gate_proj"));
+        l.up = take_e(ln(L, "mlp.experts.up_proj"));
+        l.down = take_e(ln(L, "mlp.experts.down_proj"));
+        if (L > 0)
+            l.attn_query = take_f(ln(L, "attention_input.query"));
+        if (full) {
+            l.q_norm = take_f(ln(L, "q_input_layernorm.weight"));
+            l.k_norm = take_f(ln(L, "k_input_layernorm.weight"));
+            l.v_norm = take_f(ln(L, "v_input_layernorm.weight"));
+            l.k_static = take_f(ln(L, "self_attn.k_proj.sconv.static_weight"));
+            l.v_static = take_f(ln(L, "self_attn.v_proj.sconv.static_weight"));
+            l.k_dyn = take_q(ln(L, "self_attn.k_proj.sconv.weight_proj.weight"));
+            l.v_dyn = take_q(ln(L, "self_attn.v_proj.sconv.weight_proj.weight"));
+        } else {
+            l.input_norm = take_f(ln(L, "input_layernorm.weight"));
+            l.k_conv = take_f(ln(L, "self_attn.k_proj.sconv.conv1d.weight"));
+            l.v_conv = take_f(ln(L, "self_attn.v_proj.sconv.conv1d.weight"));
+        }
+        if (l.loop)
+            for (int g = 0; g < 4; ++g) {
+                const std::string m = std::string(kGate[g]) + "_message_gate.";
+                l.msg[g].down = take_q(ln(L, m + "down_proj.weight"));
+                l.msg[g].forget = take_f(ln(L, m + "forget_gate_proj.weight"));
+                l.msg[g].message = take_f(ln(L, m + "message_gate_proj.weight"));
+            }
+    }
+    for (const auto& n : all_names)
+        if (!W.claimed.count(n))
+            fail("unknown weight '" + n + "' (not part of the Inkling-2-Mini structure this plugin knows)");
+
+    // 4. sizes from the shapes, matched against a known configuration
+    {
+        const InkLayer& l0 = P.layers[0];
+        if (l0.q_scale.shape.size() != 2 || l0.rel_scale.shape.size() != 2 || l0.conv_attn.shape.size() != 3 ||
+            l0.router.shape.size() != 2)
+            fail("unexpected ranks of layer 0's q scale / rel scale / conv / router");
+        P.n_head = int64_t(l0.q_scale.shape[0]);
+        P.head_dim = int64_t(l0.q_scale.shape[1]);
+        P.n_kv = int64_t(l0.k.rows) / std::max<int64_t>(P.head_dim, 1);
+        P.d_rel = int64_t(l0.rel_scale.shape[1]);
+        P.conv_k = int64_t(l0.conv_attn.shape[2]);
+        P.experts = int64_t(l0.router.shape[0]);
+        P.moe_inter = l0.gate.rows;
+        const InkLayer* lp = nullptr;
+        for (const auto& l : P.layers)
+            if (l.loop && !lp)
+                lp = &l;
+        if (!lp)
+            fail("no loop layers (message gates)");
+        P.gate_rank = lp->msg[0].down.rows;
+        int first = -1, last = -1;
+        for (const auto& l : P.layers)
+            if (l.loop) {
+                if (first < 0)
+                    first = l.index;
+                if (last >= 0 && l.index != last + 1)
+                    fail("the loop layers are not consecutive");
+                last = l.index;
+            }
+        P.loop_start = first;
+        P.loop_end = last + 1;
+    }
+    const InkSize* size = nullptr;
+    std::string mismatch;
+    for (const InkSize& z : kInkSizes) {
+        if (z.hidden != H)
+            continue;
+        std::ostringstream m;
+        auto cmp = [&](const char* what, int64_t got, int64_t want) {
+            if (got != want)
+                m << " " << what << "=" << got << " (expected " << want << ")";
+        };
+        cmp("layers", P.n_layers, z.layers);
+        cmp("heads", P.n_head, z.n_head);
+        cmp("kv_heads", P.n_kv, z.n_kv);
+        cmp("head_dim", P.head_dim, z.head_dim);
+        cmp("d_rel", P.d_rel, z.d_rel);
+        cmp("conv_k", P.conv_k, z.conv_k);
+        cmp("experts", P.experts, z.experts);
+        cmp("moe_inter", P.moe_inter, z.moe_inter);
+        cmp("gate_rank", P.gate_rank, z.gate_rank);
+        cmp("vocab", P.vocab, z.vocab);
+        cmp("embed_rows", P.embed_rows, z.embed_rows);
+        cmp("loop_start", P.loop_start, z.loop_start);
+        cmp("loop_end", P.loop_end, z.loop_end);
+        if (m.str().empty()) {
+            size = &z;
+            break;
+        }
+        mismatch += std::string(" vs ") + z.name + ":" + m.str();
+    }
+    if (!size)
+        fail("hidden size " + std::to_string(H) + ": not a known Inkling configuration" +
+             (mismatch.empty() ? std::string(" (known: 2304 Inkling-2-Mini, 64 tiny test model)") : mismatch));
+    P.size_name = size->name;
+    P.block = size->block;
+    P.passes = size->passes;
+    P.c.top_k = size->top_k;
+    const int64_t loop_len = P.loop_end - P.loop_start;
+    P.slots = P.n_layers + (P.passes - 1) * loop_len;
+    const int64_t HD = P.head_dim, NH = P.n_head, NKV = P.n_kv, K = P.conv_k, E = P.experts, I = P.moe_inter;
+
+    // every weight's shape
+    auto need_shape = [&](const F32Tensor& t, std::vector<size_t> s) {
+        if (t.shape != s)
+            fail(t.name + " is " + ov::Shape(t.shape).to_string() + ", expected " + ov::Shape(s).to_string());
+    };
+    auto need_lin = [&](const Linear& l, int64_t rows, int64_t cols) {
+        if (int64_t(l.rows) != rows || int64_t(l.cols) != cols)
+            fail(l.module + " is [" + std::to_string(l.rows) + ", " + std::to_string(l.cols) + "], expected [" +
+                 std::to_string(rows) + ", " + std::to_string(cols) + "]");
+    };
+    auto need_exp = [&](const ExpertTensor& e, int64_t rows, int64_t cols) {
+        if (int64_t(e.experts) != E || int64_t(e.rows) != rows || int64_t(e.w.cols) != cols)
+            fail(e.w.module + " is " + std::to_string(e.experts) + " experts x [" + std::to_string(e.rows) + ", " +
+                 std::to_string(e.w.cols) + "], expected " + std::to_string(E) + " x [" + std::to_string(rows) + ", " +
+                 std::to_string(cols) + "]");
+    };
+    const size_t h = size_t(H);
+    need_lin(P.embed, P.embed_rows, H);
+    need_lin(P.lm_head, P.vocab, H);
+    need_shape(P.embed_norm, {h});
+    need_shape(P.final_norm, {h});
+    need_shape(P.final_query, {h});
+    need_shape(P.message_query, {size_t(loop_len), 4, h});
+    for (InkLayer& l : P.layers) {
+        const int L = l.index;
+        if (l.full != (L % P.block == P.block - 1))
+            fail("layer " + std::to_string(L) + " is " + (l.full ? "full" : "sliding") +
+                 " attention; the known configurations have full attention on every " + std::to_string(P.block) +
+                 "th layer (" + std::to_string(P.block - 1) + ", " + std::to_string(2 * P.block - 1) + ", ...)");
+        if (l.loop != (L >= P.loop_start && L < P.loop_end))
+            fail("layer " + std::to_string(L) + " loop membership");
+        l.boundary = L % P.block == 0;
+        need_lin(l.q, NH * HD, H);
+        need_shape(l.q_scale, {size_t(NH), size_t(HD)});
+        need_lin(l.k, NKV * HD, H);
+        need_lin(l.v, NKV * HD, H);
+        need_lin(l.rel, NH * P.d_rel, H);
+        need_shape(l.rel_scale, {size_t(NH), size_t(P.d_rel)});
+        need_shape(l.rel_proj, {size_t(P.d_rel), size_t(l.full ? size->rel_extent : size->window)});
+        need_lin(l.sink, NH, H);
+        need_lin(l.o_gate, NH * HD, H);
+        need_lin(l.o, H, NH * HD);
+        need_shape(l.conv_attn, {h, 1, size_t(K)});
+        need_shape(l.conv_mlp, {h, 1, size_t(K)});
+        need_shape(l.post_attn_norm, {h});
+        need_shape(l.mlp_query, {h});
+        need_shape(l.router, {size_t(E), h});
+        need_shape(l.router_bias, {size_t(E)});
+        need_exp(l.gate, I, H);
+        need_exp(l.up, I, H);
+        need_exp(l.down, H, I);
+        if (L > 0)
+            need_shape(l.attn_query, l.full ? std::vector<size_t>{3, h} : std::vector<size_t>{h});
+        if (l.full) {
+            for (const F32Tensor* t : {&l.q_norm, &l.k_norm, &l.v_norm})
+                need_shape(*t, {h});
+            need_shape(l.k_static, {size_t(K), size_t(NKV * HD)});
+            need_shape(l.v_static, {size_t(K), size_t(NKV * HD)});
+            need_lin(l.k_dyn, NKV * K, H);
+            need_lin(l.v_dyn, NKV * K, H);
+        } else {
+            need_shape(l.input_norm, {h});
+            need_shape(l.k_conv, {size_t(NKV * HD), 1, size_t(K)});
+            need_shape(l.v_conv, {size_t(NKV * HD), 1, size_t(K)});
+        }
+        if (l.loop)
+            for (const auto& g : l.msg) {
+                need_lin(g.down, P.gate_rank, 2 * H);
+                need_shape(g.forget, {h, size_t(P.gate_rank)});
+                need_shape(g.message, {h, size_t(P.gate_rank)});
+            }
+    }
+    for (const auto& [n, t] : W.f32) {
+        P.f32_bytes += uint64_t(t.size()) * 4;
+        P.f32_copy_bytes_dropped += uint64_t(t.size()) * 4 * t.copies;
+    }
+
+    // 5. the visits HF makes (Inkling2LoopTextModel.forward), with their block-state bookkeeping
+    {
+        int stored = 0, pre_stored = 0;
+        auto visit = [&](int L, int p) {
+            InkVisit v;
+            v.layer = L;
+            v.pass = p;
+            v.slot = p == 0 ? L : int(P.n_layers + (p - 1) * loop_len + L - P.loop_start);
+            v.full = P.layers[size_t(L)].full;
+            v.stored_before = stored;
+            v.attn_queries = L == 0 ? 0 : (v.full ? 3 : 1);
+            v.attn_stack = L == 0 ? 0 : stored + 1;
+            v.boundary = P.layers[size_t(L)].boundary;
+            v.mlp_stack = stored + 1 + (v.boundary ? 1 : 0);
+            stored += v.boundary ? 1 : 0;
+            P.visits.push_back(v);
+        };
+        for (int L = 0; L < int(P.loop_end); ++L) {
+            if (L == P.loop_start)
+                pre_stored = stored;
+            visit(L, 0);
+            P.visits.back().save_pre_loop = L == P.loop_start;
+        }
+        for (int p = 1; p < int(P.passes); ++p) {
+            P.visits.back().msg_source = true;  // the previous pass's last visit
+            const int msg_stack = stored - pre_stored - 1 + 1;
+            stored = pre_stored;
+            for (int L = int(P.loop_start); L < int(P.loop_end); ++L) {
+                visit(L, p);
+                InkVisit& v = P.visits.back();
+                v.restore_pre_loop = L == P.loop_start;
+                v.msg_query = L - int(P.loop_start);
+                v.msg_stack = msg_stack;
+            }
+        }
+        for (int L = int(P.loop_end); L < int(P.n_layers); ++L)
+            visit(L, 0);
+        P.c.window = size->window;
+        P.c.rel_extent = size->rel_extent;
+    }
+
+    // 6. state variables: past.<slot>.<kind>present.<slot>.<kind>
+    std::map<std::string, std::pair<int, InkStateKind>> var_of;
+    {
+        static const std::pair<const char*, InkStateKind> kKinds[] = {
+            {"key", InkStateKind::Key},         {"value", InkStateKind::Value},
+            {"conv_k", InkStateKind::ConvK},    {"conv_v", InkStateKind::ConvV},
+            {"conv_attn", InkStateKind::ConvAttn}, {"conv_mlp", InkStateKind::ConvMlp}};
+        std::set<std::pair<int, int>> seen;
+        for (const auto& var : model.get_variables()) {
+            const auto& info = var->get_info();
+            const std::string& id = info.variable_id;
+            int slot = -1;
+            int kind = -1;
+            for (int k = 0; k < 6 && kind < 0; ++k)
+                for (int s = 0; s < int(P.slots) && kind < 0; ++s) {
+                    const std::string part = std::to_string(s) + "." + kKinds[k].first;
+                    if (id == "past." + part + "present." + part)
+                        slot = s, kind = k;
+                }
+            if (kind < 0)
+                fail("state variable '" + id + "' is not past.<slot>.<kind>present.<slot>.<kind> with a slot below " +
+                     std::to_string(P.slots) + " and a kind of key, value, conv_k, conv_v, conv_attn, conv_mlp");
+            if (!seen.insert({slot, kind}).second)
+                fail("state variable '" + id + "' twice");
+            if (info.data_type != ov::element::f32)
+                fail("state variable '" + id + "' is " + info.data_type.get_type_name() + ", expected f32");
+            const InkStateKind sk = kKinds[kind].second;
+            const auto& ps = info.data_shape;
+            std::vector<int64_t> want;
+            const InkVisit* v = nullptr;
+            for (const auto& x : P.visits)
+                if (x.slot == slot)
+                    v = &x;
+            switch (sk) {
+            case InkStateKind::Key:
+            case InkStateKind::Value: want = {-1, NKV, -1, HD}; break;
+            case InkStateKind::ConvK:
+            case InkStateKind::ConvV: want = {-1, NKV * HD, K - 1}; break;
+            default: want = {-1, H, K - 1}; break;
+            }
+            bool ok = ps.rank().is_static() && ps.size() == want.size();
+            for (size_t i = 0; ok && i < want.size(); ++i)
+                ok = want[i] < 0 ? ps[i].is_dynamic() || ps[i].get_length() >= 0
+                                 : ps[i].is_static() && ps[i].get_length() == want[i];
+            if (!ok)
+                fail("state variable '" + id + "' is declared " + ps.to_string() + "; expected " +
+                     ov::PartialShape(std::vector<ov::Dimension>(want.begin(), want.end())).to_string() +
+                     " (slot " + std::to_string(slot) + " = layer " + std::to_string(v ? v->layer : -1) + ")");
+            P.states.push_back(InkState{id, slot, sk, want});
+            var_of[id] = {slot, sk};
+        }
+        if (seen.size() != size_t(P.slots) * 6)
+            fail(std::to_string(seen.size()) + " state variables; expected 6 for each of the " +
+                 std::to_string(P.slots) + " slots");
+        std::sort(P.states.begin(), P.states.end(), [](const InkState& a, const InkState& b) {
+            return a.slot != b.slot ? a.slot < b.slot : int(a.kind) < int(b.kind);
+        });
+    }
+    std::map<std::pair<int, InkStateKind>, Node*> read_of, assign_of;
+    for (const auto& op : ops) {
+        if (auto rv = ov::as_type<const ov::op::util::ReadValueBase>(op.get())) {
+            const auto& k = var_of.at(rv->get_variable_id());
+            read_of[k] = op.get();
+            // every state is reordered by beam_idx before use
+            bool gathered = false;
+            for (Node* c : consumers(op.get()))
+                if (is(c, "Gather") && c->get_input_node_ptr(1) == param.at("beam_idx") &&
+                    scalar_of(c->get_input_node_ptr(2)) == 0)
+                    gathered = true;
+            if (!gathered)
+                fail("state '" + rv->get_variable_id() + "' is not reordered by Gather(state, beam_idx, 0)");
+        } else if (auto as = ov::as_type<const ov::op::util::AssignBase>(op.get())) {
+            assign_of[var_of.at(as->get_variable_id())] = op.get();
+        }
+    }
+    if (read_of.size() != P.states.size() || assign_of.size() != P.states.size())
+        fail("every state variable needs one ReadValue and one Assign");
+    auto slot_of_read = [&](Node* rv) -> std::pair<int, InkStateKind> {
+        auto r = ov::as_type<const ov::op::util::ReadValueBase>(rv);
+        return var_of.at(r->get_variable_id());
+    };
+
+    // 7. each SDPA is a visit: its key/value states give the slot, its q projection the layer
+    auto mod_is = [&](const char* type, const std::string& base) {
+        return [&W, type, base](Node* n) { return is(n, type) && weight_in(W, n) == base; };
+    };
+    std::vector<Node*> sdpas;
+    for (const auto& op : ops)
+        if (is(op.get(), "ScaledDotProductAttention"))
+            sdpas.push_back(op.get());
+    if (sdpas.size() != P.visits.size())
+        fail(std::to_string(sdpas.size()) + " ScaledDotProductAttention ops; " + P.size_name + " makes " +
+             std::to_string(P.visits.size()) + " layer visits per token");
+    struct Inst {
+        Node *sdpa = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *router = nullptr,
+             *gate = nullptr, *up = nullptr, *down = nullptr, *conv_k = nullptr, *conv_v = nullptr,
+             *conv_attn = nullptr, *conv_mlp = nullptr, *attn_sm = nullptr, *mlp_sm = nullptr;
+    };
+    std::vector<Inst> inst(P.visits.size());
+    std::map<int, size_t> visit_of_slot;
+    for (size_t i = 0; i < P.visits.size(); ++i)
+        visit_of_slot[P.visits[i].slot] = i;
+    Node* dist = nullptr;  // the relative distance (shared by every visit)
+    Node* log_node = nullptr;
+    for (const auto& op : ops)
+        if (is(op.get(), "Log")) {
+            if (log_node)
+                fail("more than one Log op (the log scaling is computed once)");
+            log_node = op.get();
+        }
+    if (!log_node)
+        fail("no Log op (the full layers' log scaling)");
+    std::set<Node*> clips_seen;
+    double static_div = std::nan(""), dyn_div = std::nan("");
+
+    for (Node* s : sdpas) {
+        const std::string sn = describe(s);
+        auto rd = [&](size_t in, const char* what) {
+            Node* rv = ink_need(s->get_input_node_ptr(in), true, 8, [](Node* n) { return is(n, "ReadValue"); },
+                                sn + ": the " + what + " cache state");
+            return slot_of_read(rv);
+        };
+        const auto [kslot, kkind] = rd(1, "key");
+        const auto [vslot, vkind] = rd(2, "value");
+        if (kkind != InkStateKind::Key || vkind != InkStateKind::Value || kslot != vslot)
+            fail(sn + " reads " + kind_name(kkind) + " state of slot " + std::to_string(kslot) + " as keys and " +
+                 kind_name(vkind) + " state of slot " + std::to_string(vslot) + " as values");
+        auto vit = visit_of_slot.find(kslot);
+        if (vit == visit_of_slot.end())
+            fail(sn + ": slot " + std::to_string(kslot) + " is no visit");
+        const size_t vi = vit->second;
+        InkVisit& V = P.visits[vi];
+        Inst& X = inst[vi];
+        if (X.sdpa)
+            fail("two SDPA ops read the KV states of slot " + std::to_string(kslot));
+        X.sdpa = s;
+        const int L = V.layer;
+        const InkLayer& l = P.layers[size_t(L)];
+        const std::string at = "layer " + std::to_string(L) + " pass " + std::to_string(V.pass) + " (slot " +
+                               std::to_string(V.slot) + ")";
+        // the layer of the q projection must be the slot's layer
+        Node* q = ink_need(s->get_input_node_ptr(0), true, 12, [&](Node* n) {
+            return is(n, "MatMul") && weight_in(W, n).find(".self_attn.q_proj.linear.weight") != std::string::npos;
+        }, sn + ": the q projection");
+        if (weight_in(W, q) != l.q.module)
+            fail(sn + " (KV slot " + std::to_string(kslot) + " = " + at + ") takes its queries from '" +
+                 weight_in(W, q) + "'");
+        X.q = q;
+        X.k = ink_need(s->get_input_node_ptr(1), true, 16, mod_is("MatMul", l.k.module), at + ": the k projection");
+        X.v = ink_need(s->get_input_node_ptr(2), true, 16, mod_is("MatMul", l.v.module), at + ": the v projection");
+        ink_need(s->get_input_node_ptr(5), true, 6, mod_is("MatMul", l.sink.module), at + ": the sink projection");
+        ink_need(s->get_input_node_ptr(3), true, 10, mod_is("MatMul", l.rel_proj.name), at + ": the rel bias proj");
+        ink_need(s->get_input_node_ptr(3), true, 14, mod_is("MatMul", l.rel.module), at + ": the rel bias linear");
+        X.o = ink_need(s, false, 8, mod_is("MatMul", l.o.module), at + ": the o projection");
+        ink_need(X.o, true, 8, mod_is("MatMul", l.o_gate.module), at + ": the output gate");
+        X.router = ink_need(s, false, 60, mod_is("MatMul", l.router.name), at + ": the router");
+        X.gate = ink_need(X.router, false, 40, mod_is("GroupedMatMul", l.gate.w.module), at + ": the expert gate");
+        X.up = ink_need(X.router, false, 40, mod_is("GroupedMatMul", l.up.w.module), at + ": the expert up");
+        X.down = ink_need(X.gate, false, 20, mod_is("GroupedMatMul", l.down.w.module), at + ": the expert down");
+
+        // SDPA: 6 inputs, not causal (masks are explicit), scale 1/sqrt(head_dim)
+        if (s->get_input_size() != 6)
+            fail(sn + " has " + std::to_string(s->get_input_size()) + " inputs; expected q, k, v, mask, scale, sink");
+        auto sd = ov::as_type<const ov::op::v13::ScaledDotProductAttention>(s);
+        if (!sd || sd->get_causal())
+            fail(sn + " is causal or not opset13 SDPA (the export passes explicit masks)");
+        P.c.attn_scale = scalar_of(s->get_input_node_ptr(4));
+        ink_expect(at + " attention scale", P.c.attn_scale, 1.0 / std::sqrt(double(HD)));
+
+        // q, k and rel clips; v norm (its eps is in the global RMSNorm check)
+        Node* qmin = ink_need(s->get_input_node_ptr(0), true, 4, is_f32_minimum, at + ": the q L2 clip");
+        P.c.qk_clip = clip_threshold(qmin, at + " q clip");
+        ink_expect(at + " q L2 clip threshold", P.c.qk_clip, kInkQkClip);
+        ink_need(qmin, true, 4, mod_is("Multiply", l.q_scale.name), at + ": the q learned scale");
+        Node* kmin = ink_need(s->get_input_node_ptr(1), true, 8, is_f32_minimum, at + ": the k L2 clip");
+        ink_expect(at + " k L2 clip threshold", clip_threshold(kmin, at + " k clip"), kInkQkClip);
+        Node* rmin = ink_need(s->get_input_node_ptr(3), true, 10, is_f32_minimum, at + ": the rel L2 clip");
+        P.c.rel_clip = clip_threshold(rmin, at + " rel clip");
+        ink_expect(at + " rel L2 clip threshold", P.c.rel_clip, kInkRelClip);
+        ink_need(rmin, true, 4, mod_is("Multiply", l.rel_scale.name), at + ": the rel learned scale");
+        P.c.clip_eps = kInkEps;
+        for (Node* m : {qmin, kmin, rmin})
+            if (!clips_seen.insert(m).second)
+                fail(at + ": an L2 clip shared with another visit");
+        // v: unweighted RMSNorm right before the cache (no clip)
+        if (ink_find(s->get_input_node_ptr(2), true, 8, is_f32_minimum, at + ": v").node)
+            fail(at + ": the values are clipped; HF normalises them (unweighted RMSNorm)");
+        ink_need(s->get_input_node_ptr(2), true, 9, [](Node* n) { return is(n, "Sqrt"); }, at + ": the value norm");
+
+        // log scaling: full visits only (q and rel states)
+        const bool q_log = ink_find(s->get_input_node_ptr(0), true, 8, [&](Node* n) { return n == log_node; },
+                                    at + ": q log scaling").node != nullptr;
+        const bool r_log = ink_find(s->get_input_node_ptr(3), true, 16, [&](Node* n) { return n == log_node; },
+                                    at + ": rel log scaling").node != nullptr;
+        if (q_log != V.full || r_log != V.full)
+            fail(at + (V.full ? " (full attention) lacks" : " (sliding attention) has") +
+                 " the log scaling of its " + (q_log != V.full ? "queries" : "relative states"));
+
+        // the mask and rel bias: Add(Select(dist < 0 | dist >= extent, 0, gather(rel_logits, clamp(dist))),
+        //                           Select(dist >= 0 & mask > 0 [& dist < window], 0, -inf))
+        {
+            Node* add = s->get_input_node_ptr(3);
+            if (!is(add, "Add"))
+                fail(at + ": the SDPA mask input is not Add(rel bias, mask)");
+            Node* bias = nullptr;
+            Node* mask = nullptr;
+            for (size_t i = 0; i < 2; ++i) {
+                Node* x = add->get_input_node_ptr(i);
+                while (is(x, "Unsqueeze") || is(x, "Reshape"))
+                    x = x->get_input_node_ptr(0);
+                if (is(x, "Select") && is(x->get_input_node_ptr(2), "GatherElements"))
+                    bias = x;
+                else if (is(x, "Select"))
+                    mask = x;
+            }
+            if (!bias || !mask)
+                fail(at + ": the SDPA mask input is not Add(rel bias, mask)");
+            // rel bias outside [0, extent): 0
+            Node* orr = bias->get_input_node_ptr(0);
+            if (!is(orr, "BitwiseOr") || scalar_of(bias->get_input_node_ptr(1)) != 0.0)
+                fail(at + ": the rel bias is not zeroed outside its extent");
+            int64_t extent = -1;
+            bool neg = false;
+            for (size_t i = 0; i < 2; ++i) {
+                Node* c = orr->get_input_node_ptr(i);
+                Node* d = c->get_input_node_ptr(0);
+                if (dist && d != dist)
+                    fail(at + ": the rel bias uses another relative distance than the other visits");
+                dist = d;
+                if (is(c, "Less") && scalar_of(c->get_input_node_ptr(1)) == 0)
+                    neg = true;
+                else if (is(c, "GreaterEqual"))
+                    extent = int64_t(scalar_of(c->get_input_node_ptr(1)));
+                else
+                    fail(at + ": the rel bias range test " + describe(c));
+            }
+            const int64_t want_extent = V.full ? size->rel_extent : size->window;
+            if (!neg || extent != want_extent)
+                fail(at + ": the rel bias covers distance 0 .. " + std::to_string(extent) + "-1; HF uses " +
+                     std::to_string(want_extent) + (V.full ? " (rel_extent)" : " (the window)"));
+            // the gather index clamp(dist, 0, extent - 1): Minimum(Maximum(dist, 0), extent - 1), or one Clamp when
+            // OpenVINO folded the two (the real model: window == rel_extent == 1024)
+            Node* idx = bias->get_input_node_ptr(2)->get_input_node_ptr(1);
+            Node* mn = ink_need(idx, true, 3, [](Node* n) { return is(n, "Minimum") || is(n, "Clamp"); },
+                                at + ": the rel bias index");
+            bool clamp_ok = false;
+            if (auto cl = ov::as_type<const ov::op::v0::Clamp>(mn)) {
+                clamp_ok = cl->get_min() == 0 && cl->get_max() == double(extent - 1) && mn->get_input_node_ptr(0) == dist;
+            } else {
+                Node* mx = nullptr;
+                clamp_ok = scalar_operand(mn, &mx) == double(extent - 1) && is(mx, "Maximum") &&
+                           scalar_operand(mx) == 0 && mx->get_input_node_ptr(0) == dist;
+            }
+            if (!clamp_ok)
+                fail(at + ": the rel bias index is not clamp(distance, 0, " + std::to_string(extent - 1) + ")");
+            // the mask: causal, attention_mask, and the window on sliding visits
+            if (scalar_of(mask->get_input_node_ptr(1)) != 0 ||
+                !(scalar_of(mask->get_input_node_ptr(2)) <= -1e38))
+                fail(at + ": the mask is not where(allowed, 0, -inf)");
+            bool causal = false, padding = false;
+            int64_t window = 0;
+            std::vector<Node*> todo{mask->get_input_node_ptr(0)};
+            for (int guard = 0; !todo.empty() && guard < 16; ++guard) {
+                Node* x = todo.back();
+                todo.pop_back();
+                if (is(x, "BitwiseAnd")) {
+                    todo.push_back(x->get_input_node_ptr(0));
+                    todo.push_back(x->get_input_node_ptr(1));
+                } else if (is(x, "Unsqueeze")) {
+                    todo.push_back(x->get_input_node_ptr(0));
+                } else if (is(x, "GreaterEqual") && x->get_input_node_ptr(0) == dist &&
+                           scalar_of(x->get_input_node_ptr(1)) == 0) {
+                    causal = true;
+                } else if (is(x, "Less") && x->get_input_node_ptr(0) == dist) {
+                    window = int64_t(scalar_of(x->get_input_node_ptr(1)));
+                } else if (is(x, "Greater") && scalar_of(x->get_input_node_ptr(1)) == 0 &&
+                           ink_find(x, true, 2, [&](Node* n) { return n == param.at("attention_mask"); },
+                                    "mask").node) {
+                    padding = true;
+                } else {
+                    fail(at + ": unexpected mask term " + describe(x));
+                }
+            }
+            if (!causal || !padding)
+                fail(at + ": the mask is not causal (distance >= 0) and attention_mask > 0");
+            if (V.full ? window != 0 : window != size->window)
+                fail(at + (V.full ? ": a full attention visit with a window of " + std::to_string(window)
+                                  : ": the window is " + std::to_string(window) + " keys; HF uses " +
+                                        std::to_string(size->window)));
+        }
+
+        // k/v convolutions: static (sliding) or dynamic (full), their residual and divisor
+        for (int kv = 0; kv < 2; ++kv) {
+            Node* mm = kv ? X.v : X.k;
+            const char* nm = kv ? "v" : "k";
+            const double div = divisor_near(s->get_input_node_ptr(1 + kv), true, 10, at + " " + nm + " conv divisor");
+            if (V.full) {
+                ink_expect(at + " " + nm + " dynamic conv divisor (sqrt(2K+1))", div, std::sqrt(2.0 * K + 1));
+                dyn_div = div;
+                const Linear& dyn = kv ? l.v_dyn : l.k_dyn;
+                const F32Tensor& st = kv ? l.v_static : l.k_static;
+                Node* d = ink_need(s->get_input_node_ptr(1 + kv), true, 10, [](Node* n) {
+                    return is(n, "Divide") && !std::isnan(scalar_of(n->get_input_node_ptr(1)));
+                }, at + " conv");
+                ink_need(d, true, 14, mod_is("MatMul", dyn.module), at + ": the " + nm + " dynamic conv weights");
+                ink_need(d, true, 14, [&](Node* n) { return weight_in(W, n) == st.name; },
+                         at + ": the " + nm + " conv static taps");
+            } else {
+                ink_expect(at + " " + nm + " conv divisor (sqrt(K+1))", div, std::sqrt(K + 1.0));
+                static_div = div;
+                Node* gc = ink_need(mm, false, 6, mod_is("GroupConvolution", (kv ? l.v_conv : l.k_conv).name),
+                                    at + ": the " + nm + " conv");
+                (kv ? X.conv_v : X.conv_k) = gc;
+                ink_expect(at + " " + nm + " conv divisor after the conv", divisor_near(gc, false, 4, at + " conv"),
+                           std::sqrt(K + 1.0));
+            }
+        }
+        // post-attention and post-MLP convs
+        X.conv_attn = ink_need(X.o, false, 6, mod_is("GroupConvolution", l.conv_attn.name), at + ": the post-attention conv");
+        ink_expect(at + " post-attention conv divisor (sqrt(K+1))", divisor_near(X.conv_attn, false, 4, at),
+                   std::sqrt(K + 1.0));
+        X.conv_mlp = ink_need(X.down, false, 24, mod_is("GroupConvolution", l.conv_mlp.name), at + ": the post-MLP conv");
+        ink_expect(at + " post-MLP conv divisor (sqrt(K+1))", divisor_near(X.conv_mlp, false, 4, at),
+                   std::sqrt(K + 1.0));
+
+        // router: f32 logits, sigmoid, + bias for the ranking, top-k, / (sum + eps) * route_scale
+        {
+            ink_need(X.router, false, 1, [](Node* n) { return is(n, "Sigmoid"); }, at + ": the router sigmoid");
+            ink_need(X.router, false, 3, mod_is("Add", l.router_bias.name), at + ": the router bias");
+            Node* tk = ink_need(X.router, false, 4, [](Node* n) { return is(n, "TopK"); }, at + ": the router top-k");
+            auto tkb = ov::as_type<const ov::op::util::TopKBase>(tk);
+            if (!tkb || tkb->get_mode() != ov::op::TopKMode::MAX)
+                fail(at + ": the router top-k does not take the largest scores");
+            P.c.top_k = int64_t(scalar_of(tk->get_input_node_ptr(1)));
+            if (P.c.top_k != size->top_k)
+                fail(at + ": the router keeps " + std::to_string(P.c.top_k) + " experts; HF " +
+                     std::to_string(size->top_k));
+            Node* sc = ink_need(X.router, false, 12, [](Node* n) {
+                return is(n, "Multiply") && n->get_output_element_type(0) == ov::element::f32 &&
+                       !std::isnan(scalar_operand(n));
+            }, at + ": the route scale");
+            P.c.route_scale = scalar_operand(sc);
+            ink_expect(at + " route scale", P.c.route_scale, kInkRouteScale);
+            Node* ep = ink_need(X.router, false, 12, [](Node* n) {
+                return is(n, "Add") && n->get_output_element_type(0) == ov::element::f32 &&
+                       !std::isnan(scalar_operand(n));
+            }, at + ": the router eps");
+            P.c.router_eps = scalar_operand(ep);
+            // HF adds 1e-20 to a sum of sigmoids (always > 0); the export stores 0 (an f32 1e-20 lost on the way)
+            if (P.c.router_eps != 0 && !same_value(P.c.router_eps, kInkRouterEps))
+                fail(at + ": the router normalisation eps is " + fmt(P.c.router_eps) + "; HF adds 1e-20 (0 accepted)");
+        }
+        // SwiGLU softcaps: tanh(g/4)*4 * sigmoid(g) * tanh(u/25)*25
+        P.c.gate_softcap = softcap_after(X.gate, at + " gate softcap");
+        ink_expect(at + " gate softcap", P.c.gate_softcap, kInkGateCap);
+        ink_need(X.gate, false, 3, [](Node* n) { return is(n, "Sigmoid"); }, at + ": sigmoid(gate)");
+        P.c.up_softcap = softcap_after(X.up, at + " up softcap");
+        ink_expect(at + " up softcap", P.c.up_softcap, kInkUpCap);
+
+        // block attention residuals
+        auto residual = [&](Node* from, bool back, int depth, const std::string& query, const std::string& what) {
+            Residual r;
+            ink_need(from, back, depth, [&](Node* n) {
+                Residual t;
+                if (!residual_of(n, W, t) || t.query != query)
+                    return false;
+                r = t;
+                return true;
+            }, at + ": " + what);
+            return r;
+        };
+        if (L > 0) {
+            Residual r = residual(X.q, true, 40, l.attn_query.name, "attention_input");
+            X.attn_sm = r.softmax;
+            if (r.queries != V.attn_queries || r.stack != V.attn_stack)
+                fail(at + ": attention_input mixes " + std::to_string(r.stack) + " states with " +
+                     std::to_string(r.queries) + " queries; HF " + std::to_string(V.attn_stack) + " with " +
+                     std::to_string(V.attn_queries) + " (block states " + std::to_string(V.stored_before) + " + input)");
+            if (V.full) {  // q, k, v take outputs 0, 1, 2 of its Split
+                Node* mm2 = consumers(r.softmax).size() == 1 ? consumers(r.softmax)[0] : nullptr;
+                for (int j = 0; j < 3; ++j) {
+                    Node* proj = j == 0 ? X.q : j == 1 ? X.k : X.v;
+                    Hit sp = ink_find(proj, true, 40, [&](Node* n) {
+                        return is(n, "Split") && n->get_input_node_ptr(0) == mm2;
+                    }, at + ": attention_input split");
+                    if (!sp.node || sp.port != j)
+                        fail(at + ": the " + std::string("qkv").substr(size_t(j), 1) +
+                             " input is not attention_input's output " + std::to_string(j));
+                }
+            }
+        } else if (ink_find(X.q, true, 40, [&](Node* n) { Residual t; return residual_of(n, W, t); },
+                            at + ": attention_input").node) {
+            fail(at + ": layer 0 mixes block states before attention; HF uses its input as is");
+        }
+        {
+            Residual r = residual(s, false, 40, l.mlp_query.name, "mlp_input");
+            X.mlp_sm = r.softmax;
+            if (r.queries != 1 || r.stack != V.mlp_stack)
+                fail(at + ": mlp_input mixes " + std::to_string(r.stack) + " states; HF " +
+                     std::to_string(V.mlp_stack) + (V.boundary ? " (a block boundary: its input is kept)" : ""));
+            if (!ink_find(X.conv_attn, false, 10, [&](Node* n) { return n == r.softmax; }, at + ": mlp_input").node)
+                fail(at + ": the post-attention conv does not reach mlp_input");
+        }
+        // message gates (passes after the first): q/k/v from the projections' inputs, mlp before the router
+        Node* msg_down[4] = {};
+        for (int g = 0; g < 4; ++g) {
+            Node* from = g == 0 ? X.q : g == 1 ? X.k : g == 2 ? X.v : X.router;
+            if (!l.loop)
+                break;
+            msg_down[g] = ink_find(from, true, 14, mod_is("MatMul", l.msg[g].down.module),
+                                   at + ": the " + kGate[g] + " message gate").node;
+            if ((msg_down[g] != nullptr) != (V.pass > 0))
+                fail(at + (V.pass > 0 ? ": no " : ": a ") + kGate[g] + " message gate" +
+                     (V.pass > 0 ? " (HF gates every pass after the first)" : " in the first pass"));
+            if (msg_down[g]) {
+                ink_need(msg_down[g], false, 2, mod_is("MatMul", l.msg[g].forget.name), at + ": forget gate");
+                ink_need(msg_down[g], false, 2, mod_is("MatMul", l.msg[g].message.name), at + ": message gate");
+            }
+        }
+        if (V.pass > 0) {
+            Residual r = residual(msg_down[0], true, 16, P.message_query.name, "message_input");
+            if (r.row != V.msg_query || r.queries != 4 || r.stack != V.msg_stack)
+                fail(at + ": message_input uses query row " + std::to_string(r.row) + " over " +
+                     std::to_string(r.stack) + " states; HF row " + std::to_string(V.msg_query) + " over " +
+                     std::to_string(V.msg_stack));
+        }
+    }
+    // attention_input shared between passes: only for the first loop layer (identical inputs after the restart)
+    for (size_t i = 0; i < P.visits.size(); ++i) {
+        InkVisit& V = P.visits[i];
+        if (V.pass == 0 || !inst[i].attn_sm)
+            continue;
+        const Node* first = inst[visit_of_slot.at(V.layer)].attn_sm;
+        V.shares_attn_input = inst[i].attn_sm == first;
+        if (V.shares_attn_input && V.layer != P.loop_start)
+            fail("layer " + std::to_string(V.layer) + " pass " + std::to_string(V.pass) +
+                 " shares its attention_input with pass 0; HF's passes differ after the first loop layer");
+    }
+
+    // 8. every state variable is read and written by its own visit
+    for (const InkState& st : P.states) {
+        const size_t vi = visit_of_slot.at(st.slot);
+        const InkVisit& V = P.visits[vi];
+        const Inst& X = inst[vi];
+        const InkLayer& l = P.layers[size_t(V.layer)];
+        const std::string at = "state '" + st.id + "' (layer " + std::to_string(V.layer) + " pass " +
+                               std::to_string(V.pass) + ")";
+        Node* want = nullptr;
+        std::string module;
+        const char* type = "MatMul";
+        switch (st.kind) {
+        case InkStateKind::Key:
+        case InkStateKind::ConvK: want = X.k; module = l.k.module; break;
+        case InkStateKind::Value:
+        case InkStateKind::ConvV: want = X.v; module = l.v.module; break;
+        case InkStateKind::ConvAttn: want = X.o; module = l.o.module; break;
+        case InkStateKind::ConvMlp: want = X.down; module = l.down.w.module; type = "GroupedMatMul"; break;
+        }
+        Node* as = assign_of.at({st.slot, st.kind});
+        Node* got = ink_need(as, true, 24, mod_is(type, module), at + ": what its Assign stores");
+        if (got != want)
+            fail(at + " stores the output of another visit's " + module);
+        Node* rv = read_of.at({st.slot, st.kind});
+        Node* reader = nullptr;
+        Node* expect = nullptr;
+        switch (st.kind) {
+        case InkStateKind::Key:
+        case InkStateKind::Value:
+            continue;  // the SDPA was found through them
+        case InkStateKind::ConvK:
+        case InkStateKind::ConvV:
+            if (V.full) {
+                reader = ink_need(rv, false, 24, [](Node* n) { return is(n, "ScaledDotProductAttention"); }, at);
+                expect = X.sdpa;
+            } else {
+                reader = ink_need(rv, false, 4, [](Node* n) { return is(n, "GroupConvolution"); }, at);
+                expect = st.kind == InkStateKind::ConvK ? X.conv_k : X.conv_v;
+            }
+            break;
+        case InkStateKind::ConvAttn:
+            reader = ink_need(rv, false, 4, [](Node* n) { return is(n, "GroupConvolution"); }, at);
+            expect = X.conv_attn;
+            break;
+        case InkStateKind::ConvMlp:
+            reader = ink_need(rv, false, 4, [](Node* n) { return is(n, "GroupConvolution"); }, at);
+            expect = X.conv_mlp;
+            break;
+        }
+        if (reader != expect)
+            fail(at + " is read by " + describe(reader) + ", not by its visit's " + kind_name(st.kind) + " op");
+    }
+
+    // 9. graph-wide: counts per visit, every RMSNorm and clip eps, the log scaling, the relative distance source
+    {
+        const size_t nv = P.visits.size();
+        auto need_count = [&](const char* t, size_t want) {
+            const size_t got = type_count.count(t) ? type_count.at(t) : 0;
+            if (got != want)
+                fail(std::to_string(got) + " " + t + " ops; the " + P.size_name + " structure has " +
+                     std::to_string(want));
+        };
+        need_count("GroupedMatMul", 3 * nv);  // gate, up, down
+        need_count("TopK", 2 * nv);           // routing + the token grouping's sort (dropped: one token per step)
+        need_count("CumSum", nv);
+        need_count("ScatterElementsUpdate", nv);
+        size_t n_minimum_f32 = 0;
+        for (const auto& op : ops) {
+            Node* n = op.get();
+            if (is_f32_minimum(n))
+                ++n_minimum_f32;
+            if (is(n, "Sqrt")) {  // every RMSNorm (weighted or not): rsqrt(mean(x^2) + eps)
+                Node* other = nullptr;
+                const double eps = is(n->get_input_node_ptr(0), "Add")
+                                       ? scalar_operand(n->get_input_node_ptr(0), &other) : std::nan("");
+                if (!other || !is(other, "ReduceMean"))
+                    fail(describe(n) + " is not sqrt(mean(x^2) + eps)");
+                ink_expect("RMSNorm eps at " + describe(n), eps, kInkEps);
+                P.c.norm_eps = eps;
+            }
+        }
+        if (n_minimum_f32 != clips_seen.size())
+            fail(std::to_string(n_minimum_f32) + " float Minimum ops, of which " + std::to_string(clips_seen.size()) +
+                 " are the q/k/rel L2 clips; the others are unknown");
+        // log scaling: 1 + alpha * log(max((position_ids + 1) / floor, 1))
+        Node* mx = log_node->get_input_node_ptr(0);
+        Node* dv = nullptr;
+        if (!is(mx, "Maximum") || scalar_operand(mx, &dv) != 1.0 || !is(dv, "Divide"))
+            fail("the log scaling is not log(max(x / floor, 1))");
+        P.c.log_floor = scalar_of(dv->get_input_node_ptr(1));
+        ink_expect("log scaling floor (log_scaling_n_floor)", P.c.log_floor, double(size->log_floor));
+        Node* pos = ink_need(dv->get_input_node_ptr(0), true, 3, [](Node* n) { return is(n, "Add"); }, "log scaling");
+        Node* pin = nullptr;
+        if (scalar_operand(pos, &pin) != 1.0 || pin != param.at("position_ids"))
+            fail("the log scaling does not read position_ids + 1");
+        const auto lc = consumers(log_node);
+        if (lc.size() != 1 || !is(lc[0], "Multiply"))
+            fail("the log is not multiplied by alpha");
+        P.c.log_alpha = scalar_operand(lc[0]);
+        ink_expect("log scaling alpha", P.c.log_alpha, kInkLogAlpha);
+        const auto ac = consumers(lc[0]);
+        if (ac.size() != 1 || !is(ac[0], "Add") || scalar_operand(ac[0]) != 1.0)
+            fail("the log scaling is not 1 + alpha * log(...)");
+        // position_ids feed nothing else
+        if (consumers(param.at("position_ids")).size() != 1)
+            fail("position_ids is used beyond the log scaling");
+        // relative distance: the cached length of a key state + i
+        if (!dist || !is(dist, "Subtract"))
+            fail("the relative distance is not q_position - k_position");
+        Node* rv = ink_need(dist, true, 8, [](Node* n) { return is(n, "ReadValue"); }, "relative distance");
+        P.distance_state = ov::as_type<const ov::op::util::ReadValueBase>(rv)->get_variable_id();
+        if (var_of.at(P.distance_state).second != InkStateKind::Key)
+            fail("the relative distance counts from '" + P.distance_state + "', not a key cache");
+        P.c.static_conv_div = static_div;
+        P.c.dynamic_conv_div = dyn_div;
+    }
+
+    // 10. embedding, final residual, head and the logit softcap; GenAI's slice
+    {
+        Node* emb = nullptr;
+        for (const auto& op : ops)
+            if (is(op.get(), "Gather") && weight_in(W, op.get()) == P.embed.module)
+                emb = op.get();
+        if (!emb || ink_find(emb, true, 3, [&](Node* n) { return n == param.at("input_ids"); }, "embedding").node ==
+                        nullptr)
+            fail("the embedding is not a Gather of input_ids rows");
+        ink_need(emb, false, 8, mod_is("Multiply", P.embed_norm.name), "the embedding norm");
+        // logits = tanh(head(x) / cap) * cap
+        Node* mul = result->get_input_node_ptr(0);
+        Node* th = nullptr;
+        const double cap_out = is(mul, "Multiply") ? scalar_operand(mul, &th) : std::nan("");
+        if (!th || !is(th, "Tanh") || !is(th->get_input_node_ptr(0), "Divide"))
+            fail("the logits are not tanh(head(x) / cap) * cap");
+        Node* div = th->get_input_node_ptr(0);
+        P.c.logit_softcap = cap_out;
+        ink_expect("logit softcap", cap_out, kInkLogitCap);
+        ink_expect("logit softcap divisor", scalar_of(div->get_input_node_ptr(1)), kInkLogitCap);
+        Node* head = div->get_input_node_ptr(0);
+        if (!is(head, "MatMul") || weight_in(W, head) != P.lm_head.module)
+            fail("the logit softcap does not read the lm_head MatMul");
+        const auto& ops0 = result->get_output_partial_shape(0);
+        if (!(ops0.rank().is_static() && ops0.size() == 3 && ops0[2].is_static() && ops0[2].get_length() == P.vocab))
+            fail("logits shape " + ops0.to_string() + " is not [batch, seq, " + std::to_string(P.vocab) + "]");
+        // the head's input: the final norm, optionally behind GenAI's Slice of the last position. A Gather there is
+        // the bucketed export's index_select of the real positions (--prefill-buckets), which this plugin does not take.
+        Node* x = head->get_input_node_ptr(0);
+        for (int i = 0; i < 4; ++i) {
+            if (is(x, "Gather"))
+                fail("a Gather (" + x->get_friendly_name() + ") feeds the lm_head: the bucketed export "
+                     "(--prefill-buckets index_select of the real positions); export with --attention sdpa and "
+                     "without --prefill-buckets");
+            if (is(x, "Slice") || is(x, "StridedSlice")) {
+                P.last_only = true;
+                x = x->get_input_node_ptr(0);
+                continue;
+            }
+            if (is(x, "Convert") || is(x, "Reshape") || is(x, "Squeeze") || is(x, "Unsqueeze")) {
+                x = x->get_input_node_ptr(0);
+                continue;
+            }
+            break;
+        }
+        if (!is(x, "Multiply") || weight_in(W, x) != P.final_norm.name)
+            fail("the lm_head input is not the final RMSNorm (found " + describe(x) + ")");
+        Residual r;
+        int stored_end = 0;
+        for (const auto& v : P.visits)
+            stored_end = v.stored_before + (v.boundary ? 1 : 0);
+        Hit fh = ink_find(x, true, 12, [&](Node* n) {
+            Residual t;
+            if (!residual_of(n, W, t) || t.query != P.final_query.name)
+                return false;
+            r = t;
+            return true;
+        }, "final_input");
+        if (!fh.node || r.queries != 1 || r.stack != stored_end + 1)
+            fail("final_input mixes " + std::to_string(r.stack) + " states; HF " + std::to_string(stored_end + 1));
+    }
+
+    // summary
+    size_t n_u8 = 0, n_exp = 0, n_f32 = 0, n_copies = 0;
+    n_u8 = W.quant.size();
+    n_exp = W.experts.size();
+    n_f32 = W.f32.size();
+    for (const auto& [n, t] : W.f32)
+        n_copies += t.copies;
+    uint64_t exp_max = 0;
+    for (const auto& [n, e] : W.experts)
+        exp_max = std::max<uint64_t>(exp_max, e.w.bytes());
+    size_t n_full = 0;
+    for (const auto& v : P.visits)
+        n_full += v.full;
+    std::ostringstream s;
+    s << "Inkling (" << P.size_name << "): hidden=" << H << " layers=" << P.n_layers << " heads=" << NH << "/" << NKV
+      << " head_dim=" << HD << " d_rel=" << P.d_rel << " conv_k=" << K << " experts=" << E << " top_k=" << P.c.top_k
+      << " moe_inter=" << I << " gate_rank=" << P.gate_rank << " vocab=" << P.vocab << "/" << P.embed_rows
+      << " loop=" << P.loop_start << ".." << P.loop_end - 1 << "x" << P.passes << " window=" << P.c.window
+      << " rel_extent=" << P.c.rel_extent << "; " << P.visits.size() << " visits (" << n_full << " full), "
+      << P.slots << " slots, " << P.states.size() << " states; weights: " << n_u8 << " u8, " << n_exp
+      << " u4 expert tensors (largest " << exp_max << " B), " << n_f32 << " f32 (" << n_copies
+      << " /copyN folded, " << P.f32_copy_bytes_dropped << " B); matched " << P.n_graph_ops << " graph ops";
+    P.summary = s.str();
+    return P;
 }
 
 }  // namespace ovvk

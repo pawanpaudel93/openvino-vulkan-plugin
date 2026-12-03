@@ -128,7 +128,13 @@ if(VULKAN_PLUGIN_TESTS)
         target_link_options(${t} PRIVATE -Wl,-rpath-link,${OV_ROOT}/3rdparty/tbb/lib)
     endforeach()
     # lowering checks: supported model accepted, miscomputable variants rejected (OpenVINO runtime only)
-    add_executable(lower_test test/lower_test.cpp)
+    # --plan mode: the Inkling plan built in-process by src/lower.cpp (the same dev API headers as the plugin)
+    add_executable(lower_test test/lower_test.cpp src/lower.cpp)
+    target_include_directories(lower_test PRIVATE src
+        ${OV_DEV_API_DIR}/src/inference/dev_api ${OV_DEV_API_DIR}/src/core/dev_api
+        ${OV_DEV_API_DIR}/src/common/util/include ${OV_DEV_API_DIR}/src/common/itt/include
+        ${OV_DEV_API_DIR}/src/common/conditional_compilation/include
+        ${OV_DEV_API_DIR}/src/common/transformations/include)
     target_link_libraries(lower_test PRIVATE openvino::runtime)
     target_link_options(lower_test PRIVATE -Wl,-rpath-link,${OV_ROOT}/3rdparty/tbb/lib)
 endif()
