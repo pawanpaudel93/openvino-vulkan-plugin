@@ -95,6 +95,9 @@ const uint32_t kSpvSconv[] = {
 const uint32_t kSpvKvstore[] = {
 #include "kvstore.spv.inc"
 };
+const uint32_t kSpvRouter[] = {
+#include "router.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -125,6 +128,7 @@ const Embedded kEmbedded[] = {
     {"qprep", kSpvQprep, sizeof kSpvQprep, 2},
     {"sconv", kSpvSconv, sizeof kSpvSconv, 4},
     {"kvstore", kSpvKvstore, sizeof kSpvKvstore, 4},
+    {"router", kSpvRouter, sizeof kSpvRouter, 3},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

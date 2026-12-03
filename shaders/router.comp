@@ -1,0 +1,60 @@
+#version 450
+// Inkling-2 MoE router, one decode token, f32 throughout (HF Inkling2LoopTopKRouter.forward,
+// modeling_inkling2_loop.py 1163-1172); the logits come from matvec_f32 (router weight [E][H]):
+//   score[e] = sigmoid(logit[e])
+//   rank[e]  = score[e] + bias[e]                    e_score_correction_bias: ranking only
+//   top TOPK experts by rank, by rank counting:      e is picked when fewer than TOPK experts beat it, where
+//            j beats e  <=>  rank[j] > rank[e]  or  (rank[j] == rank[e] and j < e)
+//            (ties go to the lower expert index); its slot = the number of experts that beat it, so the slots run
+//            in falling rank order
+//   weight[s] = score[id[s]] / (sum_s' score[id[s']] + SUM_EPS) * SCALE    sum over slots 0..TOPK-1 in order;
+//            SUM_EPS = 1e-20, SCALE = routed_scaling_factor (8.0) in HF
+// Output (uint buffer, at O_OFF): out[O_OFF + s] = id[s], out[O_OFF + TOPK + s] = floatBitsToUint(weight[s]).
+// One workgroup; E <= 256, TOPK <= 32. logits at L_OFF of their buffer, bias at B_OFF of the constants buffer.
+#include "common.glsl"
+#include "ink.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer L { float logit[]; };
+layout(std430, binding = 3) readonly buffer N { float cn[]; };
+layout(std430, binding = 4) writeonly buffer O { uint ro[]; };
+#define E       p.u0.x
+#define TOPK    p.u0.y
+#define L_OFF   p.u0.z
+#define B_OFF   p.u0.w
+#define O_OFF   p.u1.x
+#define SUM_EPS p.f0.x
+#define SCALE   p.f0.y
+shared float rank_s[256];
+shared float score_s[256];
+shared uint id_s[32];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    float score = 0.0, rank = 0.0;
+    if (t < E) {
+        score = ink_sigmoid(logit[L_OFF + t]);
+        rank = score + cn[B_OFF + t];
+    }
+    rank_s[t] = rank;
+    score_s[t] = score;
+    barrier();
+    if (t < E) {
+        uint beat = 0u;
+        for (uint j = 0u; j < E; ++j) {
+            float r = rank_s[j];
+            beat += (r > rank || (r == rank && j < t)) ? 1u : 0u;
+        }
+        if (beat < TOPK)
+            id_s[beat] = t;
+    }
+    barrier();
+    if (t == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < TOPK; ++s)
+            sum += score_s[id_s[s]];
+        float den = sum + SUM_EPS;
+        for (uint s = 0u; s < TOPK; ++s) {
+            ro[O_OFF + s] = id_s[s];
+            ro[O_OFF + TOPK + s] = floatBitsToUint(score_s[id_s[s]] / den * SCALE);
+        }
+    }
+}

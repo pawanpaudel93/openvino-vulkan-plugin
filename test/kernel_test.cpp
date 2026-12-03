@@ -1268,6 +1268,251 @@ void test_kvstore(Ctx& c, uint32_t hd, uint32_t nkv, uint32_t slots, uint32_t po
     }
 }
 
+// ---- D19 router: Inkling2LoopTopKRouter.forward (HF 1163-1172): scores = sigmoid(logits) (f32), topk of
+// scores + e_score_correction_bias (sorted=False), weights = gathered scores / (sum + 1e-20) * route_scale.
+// The kernel orders the picks by falling rank, ties to the lower expert index (see the report for how this compares
+// with OpenVINO CPU TopK and torch.topk).
+struct RouterOut {
+    std::vector<uint32_t> ids;
+    std::vector<float> w;
+};
+
+RouterOut run_router(Ctx& c, const std::vector<float>& logits, const std::vector<float>& bias, uint32_t topk) {
+    const uint32_t E = uint32_t(logits.size()), l_off = 3, b_off = 2, o_off = 4;
+    std::vector<float> lb(l_off, 9.f), nb(b_off, 9.f);
+    lb.insert(lb.end(), logits.begin(), logits.end());
+    nb.insert(nb.end(), bias.begin(), bias.end());
+    const Buffer *bl = c.buf("l", lb), *bn = c.buf("n", nb), *bo = c.buf("o", nullptr, (o_off + 2 * topk + 2) * 4);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("router");
+    d.params.u[0] = E, d.params.u[1] = topk, d.params.u[2] = l_off, d.params.u[3] = b_off, d.params.u[4] = o_off;
+    d.params.f[0] = 1e-20f, d.params.f[1] = 8.0f;
+    d.storage = {{bl}, {bn}, {bo}};
+    c.run({d}, 0, 0);
+    auto u = c.get<uint32_t>(bo, o_off + 2 * topk + 2);
+    RouterOut r;
+    for (uint32_t s = 0; s < topk; ++s) {
+        r.ids.push_back(u[o_off + s]);
+        float f;
+        std::memcpy(&f, &u[o_off + topk + s], 4);
+        r.w.push_back(f);
+    }
+    bool kept = true;
+    for (uint32_t i = 0; i < o_off; ++i)
+        kept &= u[i] == 0;
+    kept &= u[o_off + 2 * topk] == 0 && u[o_off + 2 * topk + 1] == 0;
+    if (!kept) {
+        std::printf("  router wrote outside its output range\n");
+        ++failures;
+    }
+    return r;
+}
+
+// top-k ids by rank, falling, ties to the lower index; `f32`: scores and ranks rounded to f32 as the IR computes them
+// on the CPU plugin, else in double
+std::vector<uint32_t> ref_topk(const std::vector<float>& logits, const std::vector<float>& bias, uint32_t topk,
+                               bool f32) {
+    const size_t E = logits.size();
+    std::vector<double> rank(E);
+    for (size_t e = 0; e < E; ++e) {
+        if (f32) {
+            const float s = 1.f / (1.f + std::exp(-logits[e]));
+            rank[e] = double(s + bias[e]);
+        } else {
+            rank[e] = 1.0 / (1.0 + std::exp(-double(logits[e]))) + double(bias[e]);
+        }
+    }
+    std::vector<uint32_t> ids(E);
+    for (size_t e = 0; e < E; ++e)
+        ids[e] = uint32_t(e);
+    std::stable_sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) { return rank[a] > rank[b]; });
+    ids.resize(topk);
+    return ids;
+}
+
+std::vector<double> ref_route_w(const std::vector<float>& logits, const std::vector<uint32_t>& ids) {
+    std::vector<double> w;
+    double sum = 0;
+    for (uint32_t id : ids)
+        sum += 1.0 / (1.0 + std::exp(-double(logits[id])));
+    for (uint32_t id : ids)
+        w.push_back(1.0 / (1.0 + std::exp(-double(logits[id]))) / (sum + 1e-20) * 8.0);
+    return w;
+}
+
+std::string ids_str(const std::vector<uint32_t>& ids) {
+    std::string s;
+    for (uint32_t i : ids)
+        s += (s.empty() ? "" : ",") + std::to_string(i);
+    return s;
+}
+
+// one router case: ids must equal `want` exactly (order included), weights within 1e-6 of the double reference
+void router_case(Ctx& c, const std::string& name, const std::vector<float>& logits, const std::vector<float>& bias,
+                 const std::vector<uint32_t>& want) {
+    RouterOut r = run_router(c, logits, bias, uint32_t(want.size()));
+    const bool same = r.ids == want;
+    check_exact(same, "router " + name, "ids " + ids_str(r.ids) + (same ? "" : " want " + ids_str(want)));
+    if (same)
+        report(("router " + name + " weights").c_str(), r.w, ref_route_w(logits, r.ids), 1e-6);
+}
+
+void test_router(Ctx& c) {
+    const uint32_t E = 128, K = 8;
+    // random logits and biases (no near ties): the double and the f32 reference agree
+    for (int trial = 0; trial < 3; ++trial) {
+        auto l = randf(E, -4, 4), b = randf(E, -0.1f, 0.1f);
+        auto want = ref_topk(l, b, K, false);
+        check_exact(want == ref_topk(l, b, K, true), "router ref", "(double and f32 references agree)");
+        router_case(c, "random " + std::to_string(trial), l, b, want);
+    }
+    // exact ties across the 8th place: 6 clear winners, then 4 tied experts for 2 places -> the lower indices
+    {
+        std::vector<float> l(E, -3.f), b(E, 0.f);
+        for (uint32_t e : {120u, 121u, 122u, 123u, 124u, 125u})
+            l[e] = 5.f;
+        for (uint32_t e : {99u, 7u, 41u, 40u})
+            l[e] = 1.f;
+        router_case(c, "exact ties at 8th", l, b, {120, 121, 122, 123, 124, 125, 7, 40});
+    }
+    // all experts equal: the first 8, weights 1.0 each
+    router_case(c, "all equal", std::vector<float>(E, 0.25f), std::vector<float>(E, 0.f), {0, 1, 2, 3, 4, 5, 6, 7});
+    // ties made by the bias: equal ranks from different scores pick by index; the weights still use the scores
+    {
+        std::vector<float> l(E, -3.f), b(E, 0.f);
+        for (uint32_t e = 0; e < 7; ++e)
+            l[60 + e] = 4.f;
+        l[90] = -2.f, b[90] = 0.5f;  // rank sigmoid(-2) + 0.5 = 0.6192
+        l[10] = 1.f, b[10] = -0.1f;  // rank 0.6311: above 90
+        l[30] = -1.f, b[30] = 0.f;   // rank 0.2689: below both
+        router_case(c, "bias ranks", l, b, {60, 61, 62, 63, 64, 65, 66, 10});
+        b[90] = 0.6f;  // now 0.7192: 90 beats 10, and its weight uses sigmoid(-2) only
+        router_case(c, "bias ranks 2", l, b, {60, 61, 62, 63, 64, 65, 66, 90});
+    }
+    // near tie decided by the bias: experts 30 and 50 have the same logit; 50's bias is 2e-7 higher (about 3 ulps of
+    // the rank), so 50 wins the 8th place although its index is higher
+    {
+        std::vector<float> l(E, -3.f), b(E, 0.f);
+        for (uint32_t e = 0; e < 7; ++e)
+            l[100 + e] = 4.f;
+        l[30] = l[50] = 0.7f;
+        b[50] = 2e-7f;
+        auto want = ref_topk(l, b, K, true);
+        check_exact(want == ref_topk(l, b, K, false) && want.back() == 50, "router ref", "(near tie by bias: 50)");
+        router_case(c, "near tie by bias", l, b, want);
+    }
+    // Near ties below f32 resolution: which of two experts whose f32 ranks are within a few ulps gets picked depends
+    // on the last bit of each implementation's sigmoid (GPU exp, OpenVINO CPU's vectorized exp, std::exp all
+    // differ), so no implementation can match another there. The kernel must still pick a valid top 8: every picked
+    // expert's exact (double) rank at least every unpicked one's minus a few f32 ulps, in falling order within that
+    // tolerance. The counts of exact agreement with an f32 std::exp reference are printed (risk 3, measured).
+    // Case: 50's logit is one f32 ulp above 30's, both competing for the 8th place.
+    {
+        std::vector<float> l(E, -3.f), b(E, 0.f);
+        for (uint32_t e = 0; e < 7; ++e)
+            l[100 + e] = 4.f;
+        l[30] = 0.7f;
+        l[50] = std::nextafter(0.7f, 1.f);
+        auto d = ref_topk(l, b, K, false), f = ref_topk(l, b, K, true);
+        RouterOut r = run_router(c, l, b, K);
+        const uint32_t last = r.ids.back();
+        std::vector<uint32_t> first7(r.ids.begin(), r.ids.end() - 1);
+        check_exact(first7 == std::vector<uint32_t>(d.begin(), d.end() - 1) && (last == 30 || last == 50),
+                    "router near tie by logit",
+                    "8th = " + std::to_string(last) + " (double ref " + std::to_string(d.back()) + ", f32 std::exp ref " +
+                        std::to_string(f.back()) + ")");
+    }
+    // many random near-tie draws: 16 experts share 3 logit values (+ 0..2 ulps), biases 0 or 1-2e-7
+    {
+        int invalid = 0, same_f32 = 0, f32_vs_double = 0;
+        const int trials = 300;
+        for (int t = 0; t < trials; ++t) {
+            auto l = randf(E, -6, -2), b = std::vector<float>(E, 0.f);
+            std::uniform_int_distribution<int> de(0, E - 1), dv(0, 2), du(0, 2);
+            const float base[3] = {0.3f, 0.31f, 1.2f};
+            for (int j = 0; j < 16; ++j) {
+                const int e = de(rng);
+                float v = base[dv(rng)];
+                for (int u = du(rng); u > 0; --u)
+                    v = std::nextafter(v, 2.f);
+                l[e] = v;
+                if (t % 2)
+                    b[e] = float(du(rng)) * 1e-7f;
+            }
+            auto f = ref_topk(l, b, K, true);
+            f32_vs_double += f != ref_topk(l, b, K, false);
+            RouterOut r = run_router(c, l, b, K);
+            same_f32 += r.ids == f;
+            std::vector<double> rank(E);
+            for (uint32_t e = 0; e < E; ++e)
+                rank[e] = 1.0 / (1.0 + std::exp(-double(l[e]))) + double(b[e]);
+            const double tol = 8 * 1.2e-7;  // 8 ulps of a rank in [1, 2)
+            std::vector<bool> picked(E, false);
+            bool ok = true;
+            for (uint32_t s = 0; s < K; ++s) {
+                ok &= r.ids[s] < E && !picked[r.ids[s]];
+                if (r.ids[s] < E)
+                    picked[r.ids[s]] = true;
+                if (s && r.ids[s] < E && r.ids[s - 1] < E)
+                    ok &= rank[r.ids[s]] <= rank[r.ids[s - 1]] + tol;
+            }
+            double min_in = 1e300, max_out = -1e300;
+            for (uint32_t e = 0; e < E; ++e) {
+                if (picked[e])
+                    min_in = std::min(min_in, rank[e]);
+                else
+                    max_out = std::max(max_out, rank[e]);
+            }
+            ok &= max_out <= min_in + tol;
+            if (!ok) {
+                if (invalid < 3)
+                    std::printf("  near-tie draw %d: got %s (f32 ref %s)\n", t, ids_str(r.ids).c_str(), ids_str(f).c_str());
+                ++invalid;
+            }
+        }
+        check_exact(invalid == 0, "router near-tie draws",
+                    std::to_string(trials) + " draws: " + std::to_string(invalid) + " invalid, " +
+                        std::to_string(same_f32) + " identical to the f32 std::exp ref (which differs from double in " +
+                        std::to_string(f32_vs_double) + ")");
+    }
+    // the router as recorded: matvec_f32 logits (router weight [128][2304]) then router, against a double reference
+    {
+        const uint32_t H = 2304;
+        auto x = randf(H, -2, 2), w = randf(size_t(E) * H, -0.05f, 0.05f), b = randf(E, -0.05f, 0.05f);
+        std::vector<float> cn(b);  // bias at 0, router weight at E
+        cn.insert(cn.end(), w.begin(), w.end());
+        const Buffer *bx = c.buf("x", x), *bn = c.buf("n", cn), *bl = c.buf("l", nullptr, E * 4);
+        const Buffer* bo = c.buf("o", nullptr, 2 * K * 4);
+        Dispatch m;
+        m.kernel = &c.dev.kernel("matvec_f32");
+        m.params.u[0] = H, m.params.u[1] = E, m.params.u[2] = 0, m.params.u[3] = E, m.params.u[4] = 0;
+        m.params.u[5] = 0, m.params.u[6] = 1;
+        m.storage = {{bx}, {bn}, {bl}};
+        m.groups = E / 8;
+        Dispatch r;
+        r.kernel = &c.dev.kernel("router");
+        r.params.u[0] = E, r.params.u[1] = K, r.params.u[2] = 0, r.params.u[3] = 0, r.params.u[4] = 0;
+        r.params.f[0] = 1e-20f, r.params.f[1] = 8.0f;
+        r.storage = {{bl}, {bn}, {bo}};
+        c.run({m, r}, 0, 0);
+        std::vector<double> ld(E);
+        std::vector<float> lf(E);
+        for (uint32_t e = 0; e < E; ++e) {
+            double acc = 0;
+            for (uint32_t i = 0; i < H; ++i)
+                acc += double(w[size_t(e) * H + i]) * x[i];
+            ld[e] = acc, lf[e] = float(acc);
+        }
+        auto want = ref_topk(lf, b, K, false);
+        auto u = c.get<uint32_t>(bo, 2 * K);
+        std::vector<uint32_t> ids(u.begin(), u.begin() + K);
+        std::vector<float> wt(K);
+        std::memcpy(wt.data(), u.data() + K, K * 4);
+        check_exact(ids == want, "router after matvec_f32", "ids " + ids_str(ids));
+        report("router after matvec_f32 weights", wt, ref_route_w(lf, want), 1e-5);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1434,6 +1679,8 @@ int main() {
         test_kvstore(c, 128, 8, 1024, 1500, 1024);
         test_kvstore(c, 128, 8, 1024, 1023, 1024);
         test_kvstore(c, 64, 4, 16, 5, 0);
+        // D19 router (f32, top 8 of 128)
+        test_router(c);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;
