@@ -1,7 +1,7 @@
 // Model check: the same token ids through the OpenVINO runtime on CPU (f32, no dynamic quantization) as reference
 // and on VULKAN; stateful loop: prefill the templated prompt, then greedy steps.
 //   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long]
-//              [kvf32 | kvf16] [noeos] [forced] [vscpu=f16|f32] [prompts=<file>]
+//              [kvf32 | kvf16] [noeos] [forced] [vscpu=f16|f32] [prompts=<file>] [stepdiff]
 // "long" runs only the long-prompt check: a fixed public-domain paragraph (the Gettysburg Address) repeated until the
 // chat-templated prompt reaches kLongTokens tokens, then a question about it. It is the playground's slow case
 // (~2,800 prompt tokens), so it exercises attention over long contexts; run it with OV_VULKAN_VERBOSE=1 for the
@@ -16,6 +16,8 @@
 // "vscpu=f16|f32" compares the CPU reference with a second CPU run whose KV_CACHE_PRECISION is f16 or f32 instead of
 // VULKAN (the CPU's own disagreement baseline); the output still labels that second run "VULKAN".
 // "prompts=<file>" takes the prompts from a file, one per line, instead of the four built-in ones.
+// "stepdiff" prints every compared step's max |logit diff| with the position whose logits it is (decode attention
+// switches to the split path from kSplitFrom = 256).
 // Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1 and over every step both devices
 // computed from the same tokens (the greedy common prefix + 1), greedy common prefix, and VULKAN decode ms/token (wall
 // time around infer()).
@@ -175,7 +177,8 @@ int main(int argc, char** argv) {
                      "  noeos: generate through end-of-sequence tokens\n"
                      "  forced: VULKAN is fed the CPU's tokens; compare logits and top-1 at every step\n"
                      "  vscpu=f16|f32: a second CPU run with that KV_CACHE_PRECISION replaces VULKAN (labelled VULKAN)\n"
-                     "  prompts=<file>: one prompt per line instead of the built-in four\n",
+                     "  prompts=<file>: one prompt per line instead of the built-in four\n"
+                     "  stepdiff: print each compared step's max |logit diff| and position\n",
                      argv[0], kLongTokens);
         return 2;
     }
@@ -183,7 +186,7 @@ int main(int argc, char** argv) {
     const int n_steps = argc > 3 ? std::atoi(argv[3]) : 64;
     const bool long_mode = argc > 4 && std::string(argv[4]) == "long";
     const int only = argc > 4 && !long_mode ? std::atoi(argv[4]) : -1;
-    bool kv_f32 = false, kv_f16 = false, forced = false;
+    bool kv_f32 = false, kv_f16 = false, forced = false, stepdiff = false;
     std::string vscpu, prompts_file;
     for (int i = 5; i < argc; ++i) {
         const std::string a = argv[i];
@@ -194,6 +197,7 @@ int main(int argc, char** argv) {
         kv_f32 |= std::string(argv[i]) == "kvf32";
         kv_f16 |= std::string(argv[i]) == "kvf16";
         forced |= std::string(argv[i]) == "forced";
+        stepdiff |= std::string(argv[i]) == "stepdiff";
         g_noeos |= std::string(argv[i]) == "noeos";
     }
     ov::Core core;
@@ -318,11 +322,22 @@ int main(int argc, char** argv) {
         // steps 0 .. same saw the same tokens on both devices
         double maxall = 0, maxabs = 0;
         const size_t n_cmp = std::min({same + 1, a.steps.size(), b.steps.size()});
-        for (size_t s = 0; s < n_cmp; ++s)
+        std::string step_report;
+        for (size_t s = 0; s < n_cmp; ++s) {
+            double d = 0;
             for (size_t i = 0; i < a.steps[s].size(); ++i) {
-                maxall = std::max(maxall, double(std::fabs(a.steps[s][i] - b.steps[s][i])));
+                d = std::max(d, double(std::fabs(a.steps[s][i] - b.steps[s][i])));
                 maxabs = std::max(maxabs, double(std::fabs(a.steps[s][i])));
             }
+            maxall = std::max(maxall, d);
+            if (stepdiff) {
+                // step s's logits are those of position n_prompt - 1 + s
+                char line[160];
+                std::snprintf(line, sizeof line, "  stepdiff step %zu pos %zu max|logit diff| %.4g top1 %lld/%lld\n",
+                              s + 1, ids.size() - 1 + s, d, (long long)a.gen[s], (long long)b.gen[s]);
+                step_report += line;
+            }
+        }
         const bool top1 = ta[0].first == tb[0].first;
         fails += !top1 || !ids_eq;
         std::printf("PROMPT %zu %-48.48s n_prompt=%zu\n", pi + 1, ("'" + (long_mode ? std::string("long: ") + kLongQuestion : prompts[pi]) + "'").c_str(), ids.size());
@@ -332,6 +347,7 @@ int main(int argc, char** argv) {
         std::printf("  max|logit diff| over %zu steps with the same inputs = %.4g (max|CPU logit| %.4g)\n", n_cmp, maxall,
                     maxabs);
         std::fputs(forced_report.c_str(), stdout);
+        std::fputs(step_report.c_str(), stdout);
         if (same < a.gen.size() && same < b.gen.size() && same < a.steps.size() && same < b.steps.size()) {
             // the first differing step saw the same inputs: how close the two picks were on each device
             const auto& ca = a.steps[same];
