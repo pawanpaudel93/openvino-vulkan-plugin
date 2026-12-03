@@ -652,6 +652,19 @@ void test_pf_embed_zp(Ctx& c, uint32_t rows, uint32_t cols, uint32_t T, const st
     check_untouched("pf_embed_zp", all, x0, cnt, T, cols);
 }
 
+// the exact bits of a kernel's output (FNV-1a), printed as "  bits <hash> <name>", to compare two builds of a shader bit
+// for bit on the same inputs
+void print_bits(const char* name, const std::vector<float>& v) {
+    uint64_t h = 1469598103934665603ull;
+    for (float f : v) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        for (int k = 0; k < 4; ++k)
+            h = (h ^ ((u >> (8 * k)) & 0xffu)) * 1099511628211ull;
+    }
+    std::printf("  bits %016llx %s\n", (unsigned long long)h, name);
+}
+
 void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group, uint32_t mode) {
     ZWeight w = make_zweight(rows, in, group);
     ScaleZp sz;
@@ -679,6 +692,7 @@ void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt,
                              std::to_string(cnt) + (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
     report(name.c_str(), got, want, 1e-5);
     check_untouched(name.c_str(), all, y0, cnt, T, rows);
+    print_bits(name.c_str(), all);
 }
 
 // ---- batched prefill kernels (pf_*.comp): a chunk buffer of T rows of which the first cnt are live
@@ -722,6 +736,7 @@ void test_pf_mm(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, ui
                              std::to_string(cnt) + (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
     report(name.c_str(), got, want, 1e-5);
     check_untouched(name.c_str(), all, y0, cnt, T, rows);
+    print_bits(name.c_str(), all);
 }
 
 void test_pf_rmsnorm(Ctx& c, uint32_t n, uint32_t T, uint32_t cnt) {
