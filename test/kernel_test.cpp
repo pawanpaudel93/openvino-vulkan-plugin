@@ -2569,6 +2569,444 @@ void test_chunk_moe(Ctx& c, const ChunkMoeCase& mc) {
     c.release_from(mark);
 }
 
+// ---- Inkling-2 prefill chunk kernels (Stage 1a): each <k>_pf / pf_sconv / pf_dynconv run once over a chunk of n
+// tokens from position p0 must give the same bits as its decode kernel stepped token by token (st.pos = p0 + tok),
+// over the whole output buffers (the rows past n, the padding between rows and the other cache slots included).
+int pf_cases = 0, pf_diffs = 0;
+
+void bits_same(const std::string& name, const std::vector<uint32_t>& got, const std::vector<uint32_t>& want) {
+    ++pf_cases;
+    size_t diff = 0, first = 0;
+    for (size_t i = 0; i < want.size(); ++i)
+        if (got[i] != want[i] && diff++ == 0)
+            first = i;
+    if (got.size() != want.size() || diff) {
+        std::printf("%-72s BITS-DIFF (%zu of %zu words; first at %zu: %08x vs %08x)\n", name.c_str(), diff,
+                    want.size(), first, got.empty() ? 0u : got[first], want.empty() ? 0u : want[first]);
+        ++failures, ++pf_diffs;
+    } else {
+        std::printf("%-72s BITS-SAME (%zu words)\n", name.c_str(), want.size());
+    }
+}
+
+std::string pf_tag(const char* k, uint32_t T, uint32_t n, uint32_t p0) {
+    return std::string(k) + " T" + std::to_string(T) + " n" + std::to_string(n) + " p0 " + std::to_string(p0);
+}
+
+// D9 qprep_pf: x rows of x_ts floats (padding after the heads); heads alternate small / large norms, so the clip is
+// both hit and not hit; with LOGSC the chunk may cross the log-scaling floor (pos + 1 = NFLOOR)
+void test_qprep_pf(Ctx& c, uint32_t hd, uint32_t nh, uint32_t T, uint32_t n, uint32_t p0, bool logsc, float nfloor) {
+    const size_t mark = c.owned.size();
+    const uint32_t s_off = 6, x_off = 4, x_ts = nh * hd + 3;
+    const float thr = 22.627416997969522f, alpha = 0.1f;
+    std::vector<float> x = randf(x_off + size_t(T) * x_ts + 2, -0.5f, 0.5f);
+    for (uint32_t tok = 0; tok < T; ++tok)
+        for (uint32_t h = 1; h < nh; h += 2)
+            for (uint32_t i = 0; i < hd; ++i)
+                x[x_off + size_t(tok) * x_ts + h * hd + i] *= 8.f;
+    auto cn = randf(s_off + size_t(nh) * hd, 0.5f, 1.5f);
+    const Buffer *ba = c.buf("xa", x), *bb = c.buf("xb", x), *bn = c.buf("n", cn);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("qprep");
+    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = s_off, d.params.u[3] = logsc ? 1 : 0;
+    d.params.f[0] = thr, d.params.f[1] = alpha, d.params.f[2] = nfloor, d.params.f[3] = 1e-6f;
+    d.storage = {{ba}, {bn}};
+    d.groups = nh;
+    for (uint32_t tok = 0; tok < n; ++tok) {
+        d.params.u[4] = x_off + tok * x_ts;
+        c.run({d}, 0, p0 + tok);
+    }
+    d.kernel = &c.dev.kernel("qprep_pf");
+    d.params.u[4] = x_off, d.params.u[5] = x_ts;
+    d.storage = {{bb}, {bn}};
+    d.groups = T * nh;
+    c.run({d}, 0, p0, n);
+    bits_same(pf_tag("qprep_pf", T, n, p0) + " hd" + std::to_string(hd) + "x" + std::to_string(nh) +
+                  (logsc ? " log floor " + std::to_string(int(nfloor)) : ""),
+              c.get<uint32_t>(bb, x.size()), c.get<uint32_t>(ba, x.size()));
+    c.release_from(mark);
+}
+
+// D13 relbias_pf: relative states [T][r_ts]; output bias[tok][h][d]. The decode kernel runs per token on that
+// token's states copied out; the rows past n must stay as they were (the buffer starts with random bits).
+void test_relbias_pf(Ctx& c, uint32_t nh, uint32_t dr, uint32_t rel, uint32_t T, uint32_t n, uint32_t p0, float alpha,
+                     float nfloor) {
+    const size_t mark = c.owned.size();
+    const float clip = 8.f;
+    const uint32_t r_ts = nh * dr + 2;
+    auto r = randf(size_t(T) * r_ts, -0.3f, 0.3f);
+    for (uint32_t tok = 0; tok < T; ++tok)  // every other head far above the clip
+        for (uint32_t h = 0; h < nh; h += 2)
+            for (uint32_t k = 0; k < dr; ++k)
+                r[size_t(tok) * r_ts + h * dr + k] *= 40.f;
+    auto scale = randf(size_t(nh) * dr, 0.5f, 1.5f);
+    auto proj = randf(size_t(dr) * rel, -1.f, 1.f);
+    const size_t per = size_t(nh) * rel;
+    auto b0 = randf(size_t(T) * per);
+    std::vector<uint32_t> want(b0.size());
+    std::memcpy(want.data(), b0.data(), b0.size() * 4);
+    const Buffer *bs = c.buf("rs", scale), *bp = c.buf("proj", proj);
+    const Buffer *bt = c.buf("bias1", nullptr, per * 4);
+    for (uint32_t tok = 0; tok < n; ++tok) {
+        std::vector<float> rt(r.begin() + size_t(tok) * r_ts, r.begin() + size_t(tok) * r_ts + size_t(nh) * dr);
+        const Buffer* br = c.buf("r1", rt);
+        c.run({relbias_dispatch(c, br, bs, bp, bt, nh, dr, rel, clip, alpha, nfloor)}, 0, p0 + tok);
+        auto got = c.get<uint32_t>(bt, per);
+        std::copy(got.begin(), got.end(), want.begin() + tok * per);
+    }
+    const Buffer *br = c.buf("r", r), *bb = c.buf("bias", b0);
+    Dispatch d = relbias_dispatch(c, br, bs, bp, bb, nh, dr, rel, clip, alpha, nfloor);
+    d.kernel = &c.dev.kernel("relbias_pf");
+    d.params.u[3] = r_ts;
+    d.groups = T * nh * ((rel + 255) / 256);
+    c.run({d}, 0, p0, n);
+    bits_same(pf_tag("relbias_pf", T, n, p0) + " " + std::to_string(nh) + "x" + std::to_string(dr) + " rel " +
+                  std::to_string(rel) + (alpha != 0 ? " log floor " + std::to_string(int(nfloor)) : ""),
+              c.get<uint32_t>(bb, b0.size()), want);
+    c.release_from(mark);
+}
+
+// D12 kvstore_pf: k [T][k_ts], v [T][v_ts]; both caches compared whole (slots outside the chunk stay zero); with a
+// RING the chunk may cross the ring's wrap
+void test_kvstore_pf(Ctx& c, uint32_t hd, uint32_t nkv, uint32_t slots, uint32_t ring, uint32_t T, uint32_t n,
+                     uint32_t p0) {
+    const size_t mark = c.owned.size();
+    const uint32_t k_off = 3, v_off = 5, k_ts = nkv * hd + 1, v_ts = nkv * hd + 4;
+    auto k = randf(k_off + size_t(T) * k_ts, -1, 1), v = randf(v_off + size_t(T) * v_ts, -0.05f, 0.05f);
+    for (uint32_t tok = 0; tok < T; ++tok)
+        for (uint32_t h = 1; h < nkv; h += 2)
+            for (uint32_t i = 0; i < hd; ++i)
+                k[k_off + size_t(tok) * k_ts + h * hd + i] *= 8.f;
+    const size_t words = size_t(slots) * nkv * hd / 2;
+    const Buffer *bk = c.buf("k", k), *bv = c.buf("v", v);
+    const Buffer *ka = c.buf("kca", nullptr, words * 4), *va = c.buf("vca", nullptr, words * 4);
+    const Buffer *kb = c.buf("kcb", nullptr, words * 4), *vb = c.buf("vcb", nullptr, words * 4);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("kvstore");
+    d.params.u[0] = hd, d.params.u[1] = nkv, d.params.u[2] = ring;
+    d.params.f[0] = 22.627416997969522f, d.params.f[1] = 1e-6f, d.params.f[2] = 1e-6f;
+    d.storage = {{bk}, {bv}, {ka}, {va}};
+    d.groups = 2 * nkv;
+    for (uint32_t tok = 0; tok < n; ++tok) {
+        d.params.u[3] = k_off + tok * k_ts, d.params.u[4] = v_off + tok * v_ts;
+        c.run({d}, 0, p0 + tok);
+    }
+    d.kernel = &c.dev.kernel("kvstore_pf");
+    d.params.u[3] = k_off, d.params.u[4] = v_off, d.params.u[5] = k_ts, d.params.u[6] = v_ts;
+    d.storage = {{bk}, {bv}, {kb}, {vb}};
+    d.groups = T * 2 * nkv;
+    c.run({d}, 0, p0, n);
+    const std::string tag = pf_tag("kvstore_pf", T, n, p0) + " hd" + std::to_string(hd) + " kv" + std::to_string(nkv) +
+                            (ring ? " ring " + std::to_string(ring) : " slots " + std::to_string(slots));
+    bits_same(tag + " K", c.get<uint32_t>(kb, words), c.get<uint32_t>(ka, words));
+    bits_same(tag + " V", c.get<uint32_t>(vb, words), c.get<uint32_t>(va, words));
+    c.release_from(mark);
+}
+
+// D19 router_pf: logits [T][E]; per token one `uint ids[8]; float weights[8];` record. Rows: random, exact ties at
+// the 8th place, all equal, bias-made ties; the output starts with random bits (untouched slots must stay)
+void test_router_pf(Ctx& c, uint32_t E, uint32_t topk, uint32_t T, uint32_t n) {
+    const size_t mark = c.owned.size();
+    const uint32_t l_off = 3, b_off = 2, o_off = 4;
+    auto bias = randf(E, -0.1f, 0.1f);
+    const uint32_t tie0 = E / 2;  // experts tie0 .. tie0 + 3 have bias 0: equal logits there are exact rank ties
+    for (uint32_t e = tie0; e < tie0 + 4 && e < E; ++e)
+        bias[e] = 0.f;
+    std::vector<float> nb(b_off, 9.f);
+    nb.insert(nb.end(), bias.begin(), bias.end());
+    std::vector<float> lg = randf(l_off + size_t(T) * E, -4, 4);
+    for (uint32_t tok = 0; tok < T; ++tok) {
+        float* l = &lg[l_off + size_t(tok) * E];
+        if (tok % 4 == 1 && E >= 16) {  // topk - 2 clear winners, then 4 exactly tied experts for the last 2 places
+            for (uint32_t e = 0; e < E; ++e)
+                l[e] = -3.f;
+            for (uint32_t e = 0; e + 2 < topk; ++e)
+                l[(e * 5 + tok) % tie0] = 5.f;
+            for (uint32_t e = tie0; e < tie0 + 4; ++e)
+                l[e] = 1.f;
+        } else if (tok % 4 == 2) {  // all equal
+            for (uint32_t e = 0; e < E; ++e)
+                l[e] = 0.25f;
+        }
+    }
+    auto o0 = randi8(4 * (o_off + size_t(T) * 16 + 2));
+    std::vector<uint32_t> ow(o0.size() / 4);
+    std::memcpy(ow.data(), o0.data(), o0.size());
+    const Buffer *bl = c.buf("l", lg), *bn = c.buf("n", nb), *ba = c.buf("oa", ow), *bb = c.buf("ob", ow);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("router");
+    d.params.u[0] = E, d.params.u[1] = topk, d.params.u[3] = b_off;
+    d.params.f[0] = 1e-20f, d.params.f[1] = 8.0f;
+    d.storage = {{bl}, {bn}, {ba}};
+    for (uint32_t tok = 0; tok < n; ++tok) {
+        d.params.u[2] = l_off + tok * E, d.params.u[4] = o_off + tok * 16;
+        c.run({d}, 0, 77 + tok);
+    }
+    d.kernel = &c.dev.kernel("router_pf");
+    d.params.u[2] = l_off, d.params.u[4] = o_off;
+    d.storage = {{bl}, {bn}, {bb}};
+    d.groups = T;
+    c.run({d}, 0, 77, n);
+    bits_same("router_pf T" + std::to_string(T) + " n" + std::to_string(n) + " E" + std::to_string(E) + " top" +
+                  std::to_string(topk) + " (ids + weights)",
+              c.get<uint32_t>(bb, ow.size()), c.get<uint32_t>(ba, ow.size()));
+    c.release_from(mark);
+}
+
+// D3 / D4 blockres_pf: block states [nb][T][ts] (rows of ts >= H floats, blocks bs_ns apart), partial state [T][ts],
+// output [nq][T][ts] (queries o_qs apart). The decode kernel runs per token on that token's rows gathered into its
+// own layout. row >= 0: the ROW mode (token `row` into output row 0, one workgroup).
+void test_blockres_pf(Ctx& c, uint32_t H, uint32_t nb, uint32_t nq, uint32_t T, uint32_t n, int row = -1) {
+    const size_t mark = c.owned.size();
+    const uint32_t bs_off = 3, p_off = 5, q_off = 7, o_off = 2, ts = H + 5, bs_ns = T * ts + 7, o_qs = T * ts + 3;
+    std::vector<float> bsv = randf(bs_off + size_t(std::max(nb, 1u)) * bs_ns, -1, 1);
+    for (uint32_t b = 0; b < nb; ++b)
+        for (size_t i = 0; i < bs_ns; ++i)
+            bsv[bs_off + b * bs_ns + i] *= 0.7f * (b + 1);
+    auto part = randf(p_off + size_t(T) * ts, -5, 5);
+    auto cn = randf(q_off + size_t(nq) * H, -4, 4);
+    auto o0 = randf(o_off + size_t(nq) * o_qs + 3);
+    std::vector<uint32_t> want(o0.size());
+    std::memcpy(want.data(), o0.data(), o0.size() * 4);
+    const Buffer* bn = c.buf("n", cn);
+    const float scale = float(1.0 / std::sqrt(double(H)));
+    Dispatch d;
+    d.kernel = &c.dev.kernel("blockres");
+    d.params.u[0] = H, d.params.u[1] = nb, d.params.u[2] = nq, d.params.u[3] = 0;
+    d.params.u[4] = 0, d.params.u[5] = q_off, d.params.u[6] = 0;
+    d.params.f[0] = 1e-6f, d.params.f[1] = scale;
+    const Buffer* bo1 = c.buf("o1", nullptr, size_t(nq) * H * 4);
+    for (uint32_t tok = 0; tok < (row >= 0 ? 1u : n); ++tok) {
+        const uint32_t src = row >= 0 ? uint32_t(row) : tok, dst = row >= 0 ? 0u : tok;
+        std::vector<float> b1(size_t(nb) * H + 1), p1(part.begin() + p_off + size_t(src) * ts,
+                                                       part.begin() + p_off + size_t(src) * ts + H);
+        for (uint32_t b = 0; b < nb; ++b)
+            std::copy_n(bsv.begin() + bs_off + b * bs_ns + size_t(src) * ts, H, b1.begin() + size_t(b) * H);
+        const Buffer *bb1 = c.buf("bs1", b1), *bp1 = c.buf("p1", p1);
+        d.storage = {{bb1}, {bp1}, {bn}, {bo1}};
+        c.run({d}, 0, 0);
+        auto got = c.get<uint32_t>(bo1, size_t(nq) * H);
+        for (uint32_t q = 0; q < nq; ++q)
+            std::copy_n(got.begin() + size_t(q) * H, H, want.begin() + o_off + size_t(q) * o_qs + size_t(dst) * ts);
+    }
+    const Buffer *bb = c.buf("bs", bsv), *bp = c.buf("p", part), *bo = c.buf("o", o0);
+    d.kernel = &c.dev.kernel("blockres_pf");
+    d.params.u[3] = bs_off, d.params.u[4] = p_off, d.params.u[6] = o_off;
+    d.params.u[7] = bs_ns, d.params.u[8] = o_qs, d.params.u[9] = ts, d.params.u[10] = row >= 0 ? 1 : 0;
+    d.storage = {{bb}, {bp}, {bn}, {bo}};
+    d.groups = row >= 0 ? 1 : T;
+    c.run({d}, 0, 0, n, row >= 0 ? uint32_t(row) : 0);
+    bits_same("blockres_pf T" + std::to_string(T) + " n" + std::to_string(n) + " H" + std::to_string(H) + " blocks " +
+                  std::to_string(nb) + " q" + std::to_string(nq) + (row >= 0 ? " ROW " + std::to_string(row) : ""),
+              c.get<uint32_t>(bo, o0.size()), want);
+    c.release_from(mark);
+}
+
+// D5 msg_gate_pf: MODE 0 (h, m [T][H] -> y [T][2H]) and MODE 1 (fg [T][fg_ts], forget then message; y [T][H], or h
+// itself in place)
+void test_msg_gate_pf(Ctx& c, uint32_t H, uint32_t T, uint32_t n, bool inplace) {
+    const size_t mark = c.owned.size();
+    const uint32_t h_off = 3, m_off = 1, y_off = 2, fg_off = 4, fg_ts = 2 * H + 3;
+    auto h = randf(h_off + size_t(T) * H + 2, -3, 3), m = randf(m_off + size_t(T) * H, -0.2f, 0.2f);
+    auto fg = randf(fg_off + size_t(T) * fg_ts, -4, 4);
+    auto y0 = randf(y_off + size_t(T) * 2 * H + 2);
+    const Buffer *bm = c.buf("m", m), *bfg = c.buf("fg", fg);
+    const std::string tag = "msg_gate_pf T" + std::to_string(T) + " n" + std::to_string(n) + " H" + std::to_string(H);
+    // MODE 0
+    {
+        const Buffer *bh = c.buf("h", h), *ya = c.buf("ya", y0), *yb = c.buf("yb", y0);
+        Dispatch d;
+        d.kernel = &c.dev.kernel("msg_gate");
+        d.params.u[0] = H, d.params.u[1] = 0, d.params.u[4] = fg_off;
+        d.params.f[0] = 1e-6f;
+        d.storage = {{bh}, {bm}, {bfg}, {ya}};
+        for (uint32_t tok = 0; tok < n; ++tok) {
+            d.params.u[2] = h_off + tok * H, d.params.u[3] = m_off + tok * H, d.params.u[5] = y_off + tok * 2 * H;
+            c.run({d}, 0, 0);
+        }
+        d.kernel = &c.dev.kernel("msg_gate_pf");
+        d.params.u[2] = h_off, d.params.u[3] = m_off, d.params.u[5] = y_off;
+        d.storage = {{bh}, {bm}, {bfg}, {yb}};
+        d.groups = T;
+        c.run({d}, 0, 0, n);
+        bits_same(tag + " MODE 0", c.get<uint32_t>(yb, y0.size()), c.get<uint32_t>(ya, y0.size()));
+    }
+    // MODE 1
+    {
+        const Buffer *ha = c.buf("ha", h), *hb = c.buf("hb", h);
+        const Buffer *ya = inplace ? ha : c.buf("ya", y0), *yb = inplace ? hb : c.buf("yb", y0);
+        const uint32_t yo = inplace ? h_off : y_off;
+        Dispatch d;
+        d.kernel = &c.dev.kernel("msg_gate");
+        d.params.u[0] = H, d.params.u[1] = 1;
+        d.params.f[0] = 1e-6f;
+        d.storage = {{ha}, {bm}, {bfg}, {ya}};
+        d.groups = (H + 255) / 256;
+        for (uint32_t tok = 0; tok < n; ++tok) {
+            d.params.u[2] = h_off + tok * H, d.params.u[3] = m_off + tok * H;
+            d.params.u[4] = fg_off + tok * fg_ts, d.params.u[5] = yo + tok * H;
+            c.run({d}, 0, 0);
+        }
+        d.kernel = &c.dev.kernel("msg_gate_pf");
+        d.params.u[2] = h_off, d.params.u[3] = m_off, d.params.u[4] = fg_off, d.params.u[5] = yo, d.params.u[6] = fg_ts;
+        d.storage = {{hb}, {bm}, {bfg}, {yb}};
+        d.groups = (T * H + 255) / 256;
+        c.run({d}, 0, 0, n);
+        const size_t ny = inplace ? h.size() : y0.size();
+        bits_same(tag + " MODE 1" + (inplace ? " in place" : ""), c.get<uint32_t>(yb, ny), c.get<uint32_t>(ya, ny));
+    }
+    c.release_from(mark);
+}
+
+// D10 / D17 / D18 pf_sconv and D11 pf_dynconv: a run of chunks (sizes `chunks`, each one pf dispatch) against the
+// decode kernel over every token in turn; x rows of x_ts floats; the conv state carries across chunks and starts
+// random (a state left by earlier tokens). Compared: all of x and the state.
+void test_pf_conv(Ctx& c, bool dyn, uint32_t ch, uint32_t k, uint32_t nh, bool add, const std::vector<uint32_t>& chunks) {
+    const size_t mark = c.owned.size();
+    uint32_t total = 0;
+    for (uint32_t n : chunks)
+        total += n;
+    const uint32_t w_off = 3, s_off = 5, x_off = 2, r_off = 1, d_off = 4, km = k - 1, x_ts = ch + 3, r_ts = ch + 1,
+                   d_ts = nh * k + 2;
+    auto cn = randf(w_off + size_t(ch) * k, -0.5f, 0.5f);
+    auto s0 = randf(s_off + size_t(ch) * km + 3, -2, 2);
+    auto x = randf(x_off + size_t(total) * x_ts + 2, -3, 3);
+    auto r = randf(r_off + size_t(total) * r_ts, -1, 1);
+    auto dw = randf(d_off + size_t(total) * d_ts, -1, 1);
+    const Buffer *bn = c.buf("n", cn), *br = c.buf("r", r), *bd = c.buf("d", dw);
+    const Buffer *xa = c.buf("xa", x), *xb = c.buf("xb", x), *sa = c.buf("sa", s0), *sb = c.buf("sb", s0);
+    const float div = float(std::sqrt(double(dyn ? 2 * k + 1 : k + 1)));
+    Dispatch d;
+    d.kernel = &c.dev.kernel(dyn ? "dynconv" : "sconv");
+    d.params.u[0] = ch, d.params.u[1] = k;
+    if (dyn)
+        d.params.u[2] = nh, d.params.u[3] = w_off, d.params.u[4] = s_off;
+    else
+        d.params.u[2] = w_off, d.params.u[3] = s_off, d.params.u[5] = add ? 1 : 0;
+    d.params.f[0] = div;
+    d.storage = dyn ? std::vector<Range>{{xa}, {bn}, {bd}, {sa}} : std::vector<Range>{{xa}, {bn}, {sa}, {br}};
+    d.groups = (ch + 255) / 256;
+    for (uint32_t tok = 0; tok < total; ++tok) {
+        if (dyn)
+            d.params.u[5] = d_off + tok * d_ts, d.params.u[6] = x_off + tok * x_ts;
+        else
+            d.params.u[4] = x_off + tok * x_ts, d.params.u[6] = r_off + tok * r_ts;
+        c.run({d}, 0, 9 + tok);
+    }
+    d.kernel = &c.dev.kernel(dyn ? "pf_dynconv" : "pf_sconv");
+    d.storage = dyn ? std::vector<Range>{{xb}, {bn}, {bd}, {sb}} : std::vector<Range>{{xb}, {bn}, {sb}, {br}};
+    d.params.u[7] = x_ts, d.params.u[8] = dyn ? d_ts : r_ts;
+    d.groups = (ch + 63) / 64;
+    std::string sizes;
+    uint32_t start = 0;
+    for (uint32_t n : chunks) {
+        if (dyn)
+            d.params.u[5] = d_off + start * d_ts, d.params.u[6] = x_off + start * x_ts;
+        else
+            d.params.u[4] = x_off + start * x_ts, d.params.u[6] = r_off + start * r_ts;
+        c.run({d}, 0, 9 + start, n);
+        start += n;
+        sizes += (sizes.empty() ? "" : ",") + std::to_string(n);
+    }
+    const std::string tag = std::string(dyn ? "pf_dynconv C" : "pf_sconv C") + std::to_string(ch) + " K" +
+                            std::to_string(k) + (dyn ? " H" + std::to_string(nh) : "") + (add ? " +res" : "") +
+                            " chunks " + sizes;
+    bits_same(tag + " (x)", c.get<uint32_t>(xb, x.size()), c.get<uint32_t>(xa, x.size()));
+    bits_same(tag + " (state)", c.get<uint32_t>(sb, s0.size()), c.get<uint32_t>(sa, s0.size()));
+    c.release_from(mark);
+}
+
+// pf_copy: a contiguous range, bit for bit (NaN payloads included: random words), nothing outside it written
+void test_pf_copy(Ctx& c, uint32_t cnt, uint32_t s_off, uint32_t d_off) {
+    const size_t mark = c.owned.size();
+    auto sb8 = randi8(4 * (s_off + size_t(cnt) + 5)), db8 = randi8(4 * (d_off + size_t(cnt) + 5));
+    std::vector<uint32_t> src(sb8.size() / 4), dst(db8.size() / 4);
+    std::memcpy(src.data(), sb8.data(), sb8.size());
+    std::memcpy(dst.data(), db8.data(), db8.size());
+    const Buffer *bs = c.buf("s", src), *bd = c.buf("d", dst);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("pf_copy");
+    d.params.u[0] = cnt, d.params.u[1] = s_off, d.params.u[2] = d_off;
+    d.storage = {{bs}, {bd}};
+    d.groups = (cnt + 255) / 256;
+    c.run({d}, 0, 0, 1);
+    std::vector<uint32_t> want(dst);
+    std::copy_n(src.begin() + s_off, cnt, want.begin() + d_off);
+    bits_same("pf_copy " + std::to_string(cnt) + " words", c.get<uint32_t>(bd, dst.size()), want);
+    c.release_from(mark);
+}
+
+void test_pf_chunk_kernels(Ctx& c) {
+    // chunk sizes 1, 7, 40, 256 in a T = 256 chunk buffer (rows past n must stay untouched)
+    const uint32_t T = 256;
+    const uint32_t ns[] = {1u, 7u, 40u, 256u};
+    for (uint32_t n : ns) {
+        // D9: sliding layer (no log), full layer mid-cache, full layer chunks crossing the floor (pos + 1 = 8192)
+        test_qprep_pf(c, 128, 24, T, n, 5000, false, 8192.f);
+        test_qprep_pf(c, 128, 24, T, n, 8192 - 1 - n / 2, true, 8192.f);
+        test_qprep_pf(c, 128, 24, T, n, 20000, true, 8192.f);
+        test_qprep_pf(c, 16, 6, T, n, 0, true, 4.f);  // the tiny config's floor 4, from position 0
+        // D13: sliding (no log), full layers across the floor
+        test_relbias_pf(c, 24, 16, 1024, T, n, 300, 0.f, 8192.f);
+        test_relbias_pf(c, 24, 16, 1024, T, n, 8192 - 1 - n / 2, 0.1f, 8192.f);
+        // D12: from position 0, mid-cache, a 1024-slot ring across its wrap, and the cache's last slots
+        test_kvstore_pf(c, 128, 8, 4096, 0, T, n, 0);
+        test_kvstore_pf(c, 128, 8, 4096, 0, T, n, 1500);
+        test_kvstore_pf(c, 128, 8, 1024, 1024, T, n, 1024 - n / 2);
+        test_kvstore_pf(c, 128, 8, 4096, 0, T, n, 4096 - n);
+        // D19
+        test_router_pf(c, 128, 8, T, n);
+        // D3 / D4: every (blocks, queries) shape the decode runs
+        const uint32_t shapes[][2] = {{0, 1}, {1, 1}, {4, 1}, {1, 3}, {3, 3}, {4, 3}, {2, 4}, {4, 4}, {0, 4}};
+        for (const auto& sh : shapes)
+            if (n != 256 || sh[0] == 4)
+                test_blockres_pf(c, 2304, sh[0], sh[1], T, n);
+        // D5
+        test_msg_gate_pf(c, 2304, T, n, false);
+        test_msg_gate_pf(c, 2304, T, n, true);
+        // D10 / D17 / D18 and D11: one chunk from the initial state, then the same size again (state carried)
+        test_pf_conv(c, false, 2304, 4, 1, true, {n, n});
+        test_pf_conv(c, false, 1024, 4, 1, false, {n});
+        test_pf_conv(c, true, 1024, 4, 8, false, {n, n});
+    }
+    // the tiny config and odd shapes
+    test_router_pf(c, 8, 2, 64, 37);
+    test_router_pf(c, 96, 8, 64, 64);
+    test_relbias_pf(c, 4, 4, 8, 64, 40, 2, 0.1f, 4.f);
+    test_relbias_pf(c, 4, 4, 6, 64, 7, 0, 0.f, 4.f);
+    test_relbias_pf(c, 3, 5, 300, 16, 9, 1000, 0.1f, 1004.f);
+    test_kvstore_pf(c, 16, 2, 6, 6, 64, 6, 3);         // the tiny sliding ring (6 slots): a chunk of 6 across the wrap
+    test_kvstore_pf(c, 64, 4, 128, 0, 64, 33, 17);
+    test_qprep_pf(c, 300, 5, 16, 9, 9000, true, 8192.f);  // head dim above 256
+    test_blockres_pf(c, 64, 2, 2, 64, 40);
+    test_blockres_pf(c, 777, 4, 4, 16, 9);
+    test_blockres_pf(c, 64, 4, 4, 64, 0);              // n = 0: nothing written
+    // the prefill logits program's ROW mode (final_input: 1 query): rows 0, middle, last
+    for (int row : {0, 101, 255})
+        test_blockres_pf(c, 2304, 4, 1, 256, 256, row);
+    test_blockres_pf(c, 777, 2, 3, 16, 16, 5);
+    test_msg_gate_pf(c, 1000, 16, 9, false);
+    test_msg_gate_pf(c, 64, 64, 33, true);
+    // convs: chunks shorter than K - 1 (state and chunk mixed in the window), lanes shorter than K - 1 (a lane's
+    // window spans earlier lanes), a run of different chunk sizes, K 2 / 3 / 8, odd channel counts (a partial
+    // workgroup), the tiny model (C 16 or 32)
+    test_pf_conv(c, false, 2304, 4, 1, true, {1, 2, 1, 3, 7, 5, 40, 256, 13});
+    test_pf_conv(c, true, 1024, 4, 8, false, {1, 2, 1, 3, 7, 5, 40, 256, 13});
+    test_pf_conv(c, false, 1001, 3, 1, true, {2, 9, 4});
+    test_pf_conv(c, false, 300, 2, 1, false, {1, 6, 33});
+    test_pf_conv(c, false, 130, 8, 1, true, {3, 6, 29, 1, 64});
+    test_pf_conv(c, true, 96, 3, 3, false, {2, 9, 4});
+    test_pf_conv(c, true, 64, 2, 1, false, {1, 6, 33});
+    test_pf_conv(c, true, 136, 8, 17, false, {3, 6, 29, 1, 64});
+    test_pf_conv(c, false, 32, 4, 1, true, {5, 1, 64});
+    test_pf_conv(c, true, 16, 4, 2, false, {5, 1, 64});
+    test_pf_copy(c, 1, 0, 3);
+    test_pf_copy(c, 100003, 7, 2);
+    test_pf_copy(c, 24 * 256 * 2304 / 8, 0, 0);
+    std::printf(pf_diffs ? "PF BITS-DIFF %d of %d cases\n" : "PF BITS-SAME %d of %d cases\n", pf_cases - pf_diffs,
+                pf_cases);
+}
+
 }  // namespace
 
 int main() {
@@ -2862,6 +3300,8 @@ int main() {
         test_chunk_moe(c, {"full size", 128, 1152, 2304, 8, 512, 512, RouteKind::Random, 32});
         test_chunk_moe(c, {"real rows", 96, 1152, 2304, 8, 512, 512, RouteKind::Random, 32});
         test_chunk_moe(c, {"real rows zipf", 96, 1152, 2304, 8, 512, 33, RouteKind::Zipf, 4});
+        // Inkling-2 prefill chunk kernels vs their decode kernels token by token, bit for bit
+        test_pf_chunk_kernels(c);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;
