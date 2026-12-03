@@ -1289,25 +1289,28 @@ RouterOut run_router(Ctx& c, const std::vector<float>& logits, const std::vector
     std::vector<float> lb(l_off, 9.f), nb(b_off, 9.f);
     lb.insert(lb.end(), logits.begin(), logits.end());
     nb.insert(nb.end(), bias.begin(), bias.end());
-    const Buffer *bl = c.buf("l", lb), *bn = c.buf("n", nb), *bo = c.buf("o", nullptr, (o_off + 2 * topk + 2) * 4);
+    // the output: `uint ids[8]; float weights[8];` at o_off (the expert kernels' layout), two guard words after it
+    const Buffer *bl = c.buf("l", lb), *bn = c.buf("n", nb), *bo = c.buf("o", nullptr, (o_off + 16 + 2) * 4);
     Dispatch d;
     d.kernel = &c.dev.kernel("router");
     d.params.u[0] = E, d.params.u[1] = topk, d.params.u[2] = l_off, d.params.u[3] = b_off, d.params.u[4] = o_off;
     d.params.f[0] = 1e-20f, d.params.f[1] = 8.0f;
     d.storage = {{bl}, {bn}, {bo}};
     c.run({d}, 0, 0);
-    auto u = c.get<uint32_t>(bo, o_off + 2 * topk + 2);
+    auto u = c.get<uint32_t>(bo, o_off + 16 + 2);
     RouterOut r;
     for (uint32_t s = 0; s < topk; ++s) {
         r.ids.push_back(u[o_off + s]);
         float f;
-        std::memcpy(&f, &u[o_off + topk + s], 4);
+        std::memcpy(&f, &u[o_off + 8 + s], 4);
         r.w.push_back(f);
     }
-    bool kept = true;
+    bool kept = true;  // nothing written before the output, after it, or in the unused slots
     for (uint32_t i = 0; i < o_off; ++i)
         kept &= u[i] == 0;
-    kept &= u[o_off + 2 * topk] == 0 && u[o_off + 2 * topk + 1] == 0;
+    for (uint32_t s = topk; s < 8; ++s)
+        kept &= u[o_off + s] == 0 && u[o_off + 8 + s] == 0;
+    kept &= u[o_off + 16] == 0 && u[o_off + 17] == 0;
     if (!kept) {
         std::printf("  router wrote outside its output range\n");
         ++failures;
@@ -1384,6 +1387,11 @@ void test_router(Ctx& c) {
     }
     // all experts equal: the first 8, weights 1.0 each
     router_case(c, "all equal", std::vector<float>(E, 0.25f), std::vector<float>(E, 0.f), {0, 1, 2, 3, 4, 5, 6, 7});
+    // the tiny test model: 8 experts, top-2 (the weights still at slot 8 of the output)
+    for (int trial = 0; trial < 3; ++trial) {
+        auto l = randf(8, -4, 4), b = randf(8, -0.1f, 0.1f);
+        router_case(c, "8 experts top-2 " + std::to_string(trial), l, b, ref_topk(l, b, 2, false));
+    }
     // ties made by the bias: equal ranks from different scores pick by index; the weights still use the scores
     {
         std::vector<float> l(E, -3.f), b(E, 0.f);
