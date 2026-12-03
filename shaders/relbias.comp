@@ -1,0 +1,45 @@
+#version 450
+// Inkling relative-position bias for one decode token (HF Inkling2LoopRelativePositionBias): per head h, the DR-d
+// relative state x = r[h] * scale[h] (r: the u8 `linear` output, scale: the norm's learned scale) is L2-clipped,
+// x *= min(CLIP / (|x| + 1e-6), 1), and on full-attention layers (ALPHA > 0) log-scaled by
+// tau = 1 + ALPHA * log(max((pos + 1) / NFLOOR, 1)); then bias[h][d] = sum_k x[k] * proj[k][d] for every distance
+// d in [0, REL). attn_ink / attn_split_ink read bias[h][pos - key] and use 0 at distances >= REL.
+// Workgroup (h, c) computes distances c*256 .. c*256 + 255 of head h (grid NH * ceil(REL / 256)); each recomputes
+// the head's DR-d clipped state (DR <= 256). f32 throughout.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer R { float r[]; };      // [NH][DR] relative states before the norm
+layout(std430, binding = 3) readonly buffer SC { float sc[]; };    // [NH][DR] learned scale
+layout(std430, binding = 4) readonly buffer PJ { float proj[]; };  // [DR][REL]
+layout(std430, binding = 5) writeonly buffer B { float bias[]; };  // [NH][REL]
+#define NH     p.u0.x
+#define DR     p.u0.y
+#define REL    p.u0.z
+#define CLIP   p.f0.x
+#define ALPHA  p.f0.y
+#define NFLOOR p.f0.z
+shared float xs[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint nc = (REL + 255u) / 256u;
+    uint wg = wg_index();
+    uint h = wg / nc, c = wg % nc;
+    if (h >= NH)
+        return;
+    if (t < DR)
+        xs[t] = r[h * DR + t] * sc[h * DR + t];
+    barrier();
+    float ss = 0.0;
+    for (uint k = 0u; k < DR; ++k)
+        ss += xs[k] * xs[k];
+    float f = min(CLIP / (sqrt(ss) + 1e-6), 1.0);
+    if (ALPHA != 0.0)
+        f *= 1.0 + ALPHA * log(max(float(st.pos + 1u) / NFLOOR, 1.0));
+    uint d = c * 256u + t;
+    if (d < REL) {
+        float acc = 0.0;
+        for (uint k = 0u; k < DR; ++k)
+            acc += xs[k] * proj[k * REL + d];
+        bias[h * REL + d] = acc * f;
+    }
+}

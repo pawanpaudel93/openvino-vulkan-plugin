@@ -10,6 +10,11 @@
 // A K tile (KT keys x HD f16) is loaded into shared memory with consecutive invocations reading consecutive words
 // (coalesced), then the scores are computed from shared memory. f32 accumulation, f16 KV cache [slot][kv head][HD].
 // Sizes (also in vkrt::attn_plan, which must agree): KT = min(256, 4096 / HD); GW * KT <= 256; GW * HD/2 <= 256.
+//
+// attn_split_ink (built from this source with -DINK, Inkling attention; the plain build's SPIR-V does not change):
+// the tiles cover only the keys lo .. st.pos, lo = max(0, pos + 1 - WIN) (WIN 0: lo = 0), score = q.k * SCALE +
+// bias[h][pos - key] (0 at distances >= REL), and K/V of position `key` live in slot key % RING (RING 0: slot key).
+// The sink logit is added once per head by attn_merge_ink.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };
@@ -22,6 +27,12 @@ layout(std430, binding = 5) writeonly buffer PART { float part[]; };  // [head][
 #define NS    p.u0.w
 #define GW    p.u1.x
 #define SCALE p.f0.x
+#ifdef INK
+layout(std430, binding = 6) readonly buffer BIAS { float bias[]; };  // [NH][REL] by distance pos - key
+#define WIN   p.u1.y
+#define REL   p.u1.z
+#define RING  p.u1.w
+#endif
 const float NEG = -1e30;
 const uint TILE = 2048u;           // K words (f16 pairs) per tile
 shared uint kt[2304];              // KT rows of HD/2 + 1 words (the pad word avoids bank conflicts); max at HD 16
@@ -36,7 +47,12 @@ void main() {
     uint wg = wg_index();
     uint s = wg % NS, hg = wg / NS;
     uint KT = min(256u, TILE / half_hd);
+#ifdef INK
+    uint lo = WIN != 0u && st.pos >= WIN ? st.pos + 1u - WIN : 0u;  // key index i is position lo + i
+    uint L = st.pos + 1u - lo;
+#else
     uint L = st.pos + 1u;
+#endif
     uint ntiles = (L + KT - 1u) / KT;
     if (hg >= NKV * hgn || s >= ntiles)    // uniform per workgroup: the whole group leaves before any barrier
         return;
@@ -65,7 +81,12 @@ void main() {
         for (uint i = t; i < KT * half_hd; i += 256u) {
             uint r = i / half_hd, c = i % half_hd;
             uint key = k0 + r;
+#ifdef INK
+            uint kpos = lo + key;
+            kt[r * RW + c] = key < L ? kc[((RING != 0u ? kpos % RING : kpos) * NKV + kvh) * half_hd + c] : 0u;
+#else
             kt[r * RW + c] = key < L ? kc[(key * NKV + kvh) * half_hd + c] : 0u;
+#endif
         }
         barrier();  // also orders qs (first tile)
         if (t < ndots * P) {
@@ -83,7 +104,12 @@ void main() {
             float d = 0.0;
             for (uint i = 0u; i < P; ++i)
                 d += dpart[t * P + i];
+#ifdef INK
+            uint dist = st.pos - (lo + k0 + t % KT);
+            sc[t] = k0 + t % KT < L ? d * SCALE + (dist < REL ? bias[(h0 + t / KT) * REL + dist] : 0.0) : NEG;
+#else
             sc[t] = k0 + t % KT < L ? d * SCALE : NEG;
+#endif
         }
         barrier();
         // sc is rewritten only after the next tile's two barriers, so no barrier is needed after this block
@@ -100,7 +126,12 @@ void main() {
             for (uint r = kg; r < n; r += KG) {
                 float pv = exp(sc[g * KT + r] - M);
                 S += pv;
+#ifdef INK
+                uint vpos = lo + k0 + r;
+                acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]);
+#else
                 acc += pv * unpackHalf2x16(vc[((k0 + r) * NKV + kvh) * half_hd + pr]);
+#endif
             }
         }
     }

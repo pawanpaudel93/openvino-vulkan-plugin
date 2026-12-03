@@ -3,6 +3,11 @@
 // one query head per workgroup over KV slots [0, st.pos] (GQA: query head h reads KV head
 // h / (NH / NKV)). Keys are processed in chunks of 256 (one per invocation), with an online softmax across chunks
 // so any context length fits in shared memory; accumulation is f32. Output: out[h*HD + d].
+//
+// attn_ink (built from this source with -DINK, Inkling attention; the plain build's SPIR-V does not change):
+// score = q.k * SCALE + bias[h][pos - key] (0 at distances >= REL), keys limited to the last WIN positions
+// (pos - key < WIN; WIN 0 = all of [0, pos]), and a per-head sink logit joining the softmax with a zero value
+// (the online softmax starts at M = sink, S = 1). K/V of position `key` live in slot key % RING (RING 0: slot key).
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };
@@ -13,6 +18,13 @@ layout(std430, binding = 5) writeonly buffer O { float o[]; };
 #define NH    p.u0.y
 #define NKV   p.u0.z
 #define SCALE p.f0.x
+#ifdef INK
+layout(std430, binding = 6) readonly buffer BIAS { float bias[]; };  // [NH][REL] by distance pos - key
+layout(std430, binding = 7) readonly buffer SINK { float sink[]; };  // [NH]
+#define WIN   p.u1.y
+#define REL   p.u1.z
+#define RING  p.u1.w
+#endif
 const float NEG = -1e30;
 shared float qs[256];
 shared float ps[256];
@@ -28,20 +40,36 @@ void main() {
     if (t < HD)
         qs[t] = q[h * HD + t];
     barrier();
+#ifdef INK
+    // keys lo .. st.pos (L of them); index i < L is position lo + i, held in slot (lo + i) % RING
+    uint lo = WIN != 0u && st.pos >= WIN ? st.pos + 1u - WIN : 0u;
+    uint L = st.pos + 1u - lo;
+    float M = sink[h], S = grp == 0u ? 1.0 : 0.0;  // the sink: exp(sink - M) with M = sink, counted once per lane pr
+#else
     uint L = st.pos + 1u;
     float M = NEG, S = 0.0;
+#endif
     vec2 acc = vec2(0.0);
     for (uint t0 = 0u; t0 < L; t0 += 256u) {
         uint key = t0 + t;
         float s = NEG;
         if (key < L) {
+#ifdef INK
+            uint kpos = lo + key, dist = st.pos - kpos;
+            uint base = ((RING != 0u ? kpos % RING : kpos) * NKV + kvh) * half_hd;
+#else
             uint base = (key * NKV + kvh) * half_hd;
+#endif
             float d = 0.0;
             for (uint j = 0u; j < half_hd; ++j) {
                 vec2 kk = unpackHalf2x16(kc[base + j]);
                 d += qs[2u * j] * kk.x + qs[2u * j + 1u] * kk.y;
             }
+#ifdef INK
+            s = d * SCALE + (dist < REL ? bias[h * REL + dist] : 0.0);
+#else
             s = d * SCALE;
+#endif
         }
         red[t] = s;
         barrier();
@@ -51,7 +79,7 @@ void main() {
             barrier();
         }
         float nM = max(M, red[0]);
-        float f = exp(M - nM);   // 0 on the first chunk (M = -1e30), harmless: acc and S are 0 then
+        float f = exp(M - nM);   // 0 on the first chunk (M = -1e30), harmless: acc and S are 0 then (INK: M = sink)
         acc *= f;
         S *= f;
         M = nM;
@@ -62,7 +90,12 @@ void main() {
             for (uint i = grp; i < n; i += G) {
                 float pv = ps[i];
                 S += pv;
+#ifdef INK
+                uint vpos = lo + t0 + i;
+                acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]);
+#else
                 acc += pv * unpackHalf2x16(vc[((t0 + i) * NKV + kvh) * half_hd + pr]);
+#endif
             }
         }
         barrier();   // ps and red are rewritten by the next chunk

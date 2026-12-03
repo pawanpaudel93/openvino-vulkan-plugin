@@ -81,6 +81,19 @@ const uint32_t kSpvPfEmbedZp[] = {
 const uint32_t kSpvPfMmZp[] = {
 #include "pf_mm_zp.spv.inc"
 };
+// Inkling attention: relbias.comp, and attn / attn_split / attn_merge built with -DINK (bias, sink, window, KV ring)
+const uint32_t kSpvRelbias[] = {
+#include "relbias.spv.inc"
+};
+const uint32_t kSpvAttnInk[] = {
+#include "attn_ink.spv.inc"
+};
+const uint32_t kSpvAttnSplitInk[] = {
+#include "attn_split_ink.spv.inc"
+};
+const uint32_t kSpvAttnMergeInk[] = {
+#include "attn_merge_ink.spv.inc"
+};
 
 // Inkling-2 kernels
 const uint32_t kSpvMatvecF32[] = {
@@ -145,6 +158,10 @@ const Embedded kEmbedded[] = {
     {"softcap", kSpvSoftcap, sizeof kSpvSoftcap, 1},
     {"blockres", kSpvBlockres, sizeof kSpvBlockres, 4},
     {"msg_gate", kSpvMsgGate, sizeof kSpvMsgGate, 4},
+    // Inkling attention
+    {"relbias", kSpvRelbias, sizeof kSpvRelbias, 4},     {"attn_ink", kSpvAttnInk, sizeof kSpvAttnInk, 6},
+    {"attn_split_ink", kSpvAttnSplitInk, sizeof kSpvAttnSplitInk, 5},
+    {"attn_merge_ink", kSpvAttnMergeInk, sizeof kSpvAttnMergeInk, 3},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

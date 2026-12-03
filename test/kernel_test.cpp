@@ -77,6 +77,13 @@ struct Ctx {
         prog.submit();
         prog.wait();
     }
+    // frees the buffers created since owned.size() was `mark` (tests with large caches)
+    void release_from(size_t mark) {
+        while (owned.size() > mark) {
+            dev.destroy_buffer(owned.back());
+            owned.pop_back();
+        }
+    }
     template <class T>
     std::vector<T> get(const Buffer* b, size_t n, size_t off = 0) {
         std::vector<T> v(n);
@@ -1735,6 +1742,209 @@ void test_msg_gate(Ctx& c, uint32_t H, uint32_t rank, bool inplace) {
     const auto& before = inplace ? h : y0;
     check_kept(name, all, before, 0, y_off);
     check_kept(name, all, before, y_off + H, all.size());
+// ---- Inkling attention (D13 relative-position bias, D14 sink, D15 attention). The CPU references follow the HF
+// code (transformers 5.24.0, models/inkling2_loop/modeling_inkling2_loop.py), not the kernels:
+//   Inkling2LoopRelativePositionBias.forward (239-270): relative_states = linear(h).view(.., NH, DR), then the norm:
+//     ScaledL2Clip (195-202; sliding layers) x = states * scale; x *= clamp(thr / (|x| + 1e-6), max=1), or
+//     LogScaledL2Clip (225-236; full layers): the same, then LogScale (205-220): x *= 1 + alpha * log(clamp((pos + 1)
+//     / n_floor, min=1)); rel_logits = x @ proj [DR, REL]; bias = rel_logits[clamp(dist, 0, REL - 1)], 0 where
+//     dist < 0 or dist >= REL; dist = q_pos - kv_pos (get_relative_distance, 1249-1268).
+//   eager_attention_forward (110-142): w = q.k * scaling + position_bias + attention_mask (bias not scaled); sinks
+//     (sink_proj(h), unscaled) concatenated as one extra logit, softmax over keys + sink, the sink column dropped.
+//   Masks (1332-1344, masking_utils.py sliding_window_overlay): full = causal (kv <= q); sliding = causal and
+//     kv > q - sliding_window, so the window is the last 1024 positions including the query's own.
+//   scaling = head_dim ** -0.5 (558, 651); rel_extent = sliding_window_size on sliding layers, config.rel_extent on
+//     full layers (557, 650).
+struct RelRef {
+    std::vector<double> logits;  // [nh][rel]
+};
+
+RelRef relbias_ref(const std::vector<float>& r, const std::vector<float>& scale, const std::vector<float>& proj,
+                   uint32_t nh, uint32_t dr, uint32_t rel, uint32_t pos, float clip, float alpha, float nfloor) {
+    RelRef out;
+    out.logits.assign(size_t(nh) * rel, 0.0);
+    for (uint32_t h = 0; h < nh; ++h) {
+        std::vector<double> x(dr);
+        double ss = 0;
+        for (uint32_t k = 0; k < dr; ++k) {
+            x[k] = double(r[h * dr + k]) * scale[h * dr + k];
+            ss += x[k] * x[k];
+        }
+        const double f = std::min(double(clip) / (std::sqrt(ss) + 1e-6), 1.0);
+        const double tau = alpha != 0 ? 1.0 + alpha * std::log(std::max((double(pos) + 1) / nfloor, 1.0)) : 1.0;
+        for (auto& v : x)
+            v = v * f * tau;
+        for (uint32_t d = 0; d < rel; ++d) {
+            double acc = 0;
+            for (uint32_t k = 0; k < dr; ++k)
+                acc += x[k] * proj[size_t(k) * rel + d];
+            out.logits[size_t(h) * rel + d] = acc;
+        }
+    }
+    return out;
+}
+
+Dispatch relbias_dispatch(Ctx& c, const Buffer* br, const Buffer* bs, const Buffer* bp, const Buffer* bb, uint32_t nh,
+                          uint32_t dr, uint32_t rel, float clip, float alpha, float nfloor) {
+    Dispatch d;
+    d.kernel = &c.dev.kernel("relbias");
+    d.params.u[0] = nh, d.params.u[1] = dr, d.params.u[2] = rel;
+    d.params.f[0] = clip, d.params.f[1] = alpha, d.params.f[2] = nfloor;
+    d.storage = {{br}, {bs}, {bp}, {bb}};
+    d.groups = nh * ((rel + 255) / 256);
+    return d;
+}
+
+// relbias alone. `big`: relative states far above the clip threshold (the clip is hit) or well below it.
+void test_relbias(Ctx& c, uint32_t nh, uint32_t dr, uint32_t rel, uint32_t pos, float alpha, float nfloor, bool big) {
+    const size_t mark = c.owned.size();
+    const float clip = 8.f;
+    // big: |r| in [10, 12] with a random sign, so |r * scale| >= 5 per element and every head's norm is >= 10 > 8
+    auto r = randf(size_t(nh) * dr, big ? 10.f : -0.3f, big ? 12.f : 0.3f);
+    if (big)
+        for (auto& v : r)
+            v = randf(1)[0] < 0 ? -v : v;
+    auto scale = randf(size_t(nh) * dr, 0.5f, 1.5f);
+    auto proj = randf(size_t(dr) * rel, -1.f, 1.f);
+    const Buffer *br = c.buf("r", r), *bs = c.buf("rs", scale), *bp = c.buf("proj", proj);
+    const Buffer* bb = c.buf("bias", nullptr, size_t(nh) * rel * 4);
+    c.run({relbias_dispatch(c, br, bs, bp, bb, nh, dr, rel, clip, alpha, nfloor)}, 0, pos);
+    RelRef ref = relbias_ref(r, scale, proj, nh, dr, rel, pos, clip, alpha, nfloor);
+    // how many heads hit the clip (the case must exercise what it claims)
+    uint32_t hit = 0;
+    for (uint32_t h = 0; h < nh; ++h) {
+        double ss = 0;
+        for (uint32_t k = 0; k < dr; ++k)
+            ss += std::pow(double(r[h * dr + k]) * scale[h * dr + k], 2);
+        hit += std::sqrt(ss) + 1e-6 > clip;
+    }
+    if ((big && hit != nh) || (!big && hit != 0)) {
+        std::printf("  relbias case does not test what it claims: %u of %u heads clipped\n", hit, nh);
+        ++failures;
+    }
+    const std::string name = "relbias " + std::to_string(nh) + "x" + std::to_string(dr) + " rel " + std::to_string(rel) +
+                             " pos " + std::to_string(pos) + (alpha != 0 ? " log" : "") + (big ? " clip" : " noclip");
+    report(name.c_str(), c.get<float>(bb, size_t(nh) * rel), ref.logits, 1e-5);
+    c.release_from(mark);
+}
+
+// relbias + Inkling attention as the engine would record them at one position: single-pass attn_ink, or
+// attn_split_ink + attn_merge_ink (`splits` > 0 overrides the plan's split count). win 0 = full attention (log-scaled
+// rel states, alpha), else a sliding window of `win` positions (no log scaling). ring: the KV buffer holds `slots`
+// slots used as a ring (position p in slot p % slots, older positions overwritten), else `slots` = n_ctx positions.
+// sink_mode: 0 random in [-3, 3], 1 large (+30: absorbs nearly everything), 2 very negative (-1e4: no effect).
+void test_attn_ink(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t slots, uint32_t pos, uint32_t win,
+                   uint32_t rel, uint32_t dr, bool ring, bool single, uint32_t splits = 0, int sink_mode = 0,
+                   float nfloor = 8192.f) {
+    const size_t mark = c.owned.size();
+    const float clip = 8.f, alpha = win ? 0.f : 0.1f;
+    const uint32_t L = pos + 1;  // positions 0 .. pos exist
+    // q, k as the model produces them (L2-clipped to about 22.6), random v
+    auto q = randf(size_t(nh) * hd, -1, 1);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> kpos(size_t(L) * nkv * hd), vpos(kpos.size());
+    for (size_t i = 0; i < kpos.size(); ++i)
+        kpos[i] = f16::from_f32(nd(rng) * 2.f), vpos[i] = f16::from_f32(nd(rng));
+    std::vector<uint16_t> kc(size_t(slots) * nkv * hd, 0), vc(kc.size(), 0);
+    for (uint32_t t = 0; t < L; ++t) {
+        if (!ring && t >= slots)
+            break;
+        const size_t s = ring ? t % slots : t;
+        std::memcpy(&kc[s * nkv * hd], &kpos[size_t(t) * nkv * hd], nkv * hd * 2);
+        std::memcpy(&vc[s * nkv * hd], &vpos[size_t(t) * nkv * hd], nkv * hd * 2);
+    }
+    auto r = randf(size_t(nh) * dr, -3.f, 3.f);  // some heads clipped, some not
+    auto rscale = randf(size_t(nh) * dr, 0.5f, 1.5f);
+    auto proj = randf(size_t(dr) * rel, -1.f, 1.f);
+    std::vector<float> sink(nh);
+    for (auto& v : sink)
+        v = sink_mode == 1 ? 30.f : sink_mode == 2 ? -1e4f : randf(1, -3.f, 3.f)[0];
+    const float scale = 1.f / std::sqrt(float(hd));
+    const Buffer *bq = c.buf("q", q), *bk = c.buf("kc", kc), *bv = c.buf("vc", vc);
+    const Buffer *br = c.buf("r", r), *brs = c.buf("rs", rscale), *bpj = c.buf("proj", proj), *bsk = c.buf("sink", sink);
+    const Buffer* bb = c.buf("bias", nullptr, size_t(nh) * rel * 4);
+    const Buffer* bo = c.buf("o", nullptr, size_t(nh) * hd * 4);
+    std::vector<Dispatch> ds{relbias_dispatch(c, br, brs, bpj, bb, nh, dr, rel, clip, alpha, nfloor)};
+    // the plan covers the most keys one query sees: the window on sliding layers, else the cache
+    const uint32_t max_keys = win ? std::min(win, ring ? win : slots) : slots;
+    AttnPlan ap = attn_plan(hd, nh, nkv, max_keys);
+    if (splits) {
+        ap.splits = splits;
+        ap.split_workgroups = nkv * ap.groups_per_kv * splits;
+        ap.part_floats = uint64_t(nh) * splits * (hd + 2);
+    }
+    const Buffer* bp = c.buf("part", nullptr, ap.part_floats * 4);
+    Params pr;
+    pr.u[0] = hd, pr.u[1] = nh, pr.u[2] = nkv, pr.u[3] = ap.splits, pr.u[4] = ap.heads_per_group;
+    pr.u[5] = win, pr.u[6] = rel, pr.u[7] = ring ? slots : 0;
+    pr.f[0] = scale;
+    if (single) {
+        Dispatch a;
+        a.kernel = &c.dev.kernel("attn_ink");
+        a.params = pr;
+        a.storage = {{bq}, {bk}, {bv}, {bo}, {bb}, {bsk}};
+        a.groups = nh;
+        ds.push_back(a);
+    } else {
+        Dispatch d;
+        d.kernel = &c.dev.kernel("attn_split_ink");
+        d.params = pr;
+        d.storage = {{bq}, {bk}, {bv}, {bp}, {bb}};
+        d.groups = ap.split_workgroups;
+        Dispatch m;
+        m.kernel = &c.dev.kernel("attn_merge_ink");
+        m.params = pr;
+        m.storage = {{bp}, {bo}, {bsk}};
+        m.groups = nh;
+        ds.push_back(d);
+        ds.push_back(m);
+    }
+    c.run(ds, 0, pos);
+    // reference, in the HF order: logits = q.k * scaling + bias + mask; softmax over [logits, sink]; drop the sink
+    RelRef rb = relbias_ref(r, rscale, proj, nh, dr, rel, pos, clip, alpha, nfloor);
+    std::vector<double> want;
+    double sink_mass = 0;  // the largest share of probability the sink took (the case checks what it claims)
+    for (uint32_t h = 0; h < nh; ++h) {
+        const uint32_t kvh = h / (nh / nkv);
+        std::vector<double> w(L);
+        std::vector<bool> keep(L);
+        double m = sink[h];
+        for (uint32_t t = 0; t < L; ++t) {
+            const int64_t dist = int64_t(pos) - int64_t(t);
+            keep[t] = win ? dist < int64_t(win) : true;  // causal holds: t <= pos
+            if (!keep[t])
+                continue;
+            double acc = 0;
+            for (uint32_t i = 0; i < hd; ++i)
+                acc += double(q[h * hd + i]) * f16::to_f32(kpos[(size_t(t) * nkv + kvh) * hd + i]);
+            const double bias = dist >= 0 && dist < int64_t(rel) ? rb.logits[size_t(h) * rel + dist] : 0.0;
+            w[t] = acc * scale + bias;
+            m = std::max(m, w[t]);
+        }
+        double sum = std::exp(double(sink[h]) - m);
+        const double sink_e = sum;
+        for (uint32_t t = 0; t < L; ++t)
+            sum += keep[t] ? (w[t] = std::exp(w[t] - m)) : (w[t] = 0);
+        sink_mass = std::max(sink_mass, sink_e / sum);
+        for (uint32_t i = 0; i < hd; ++i) {
+            double acc = 0;
+            for (uint32_t t = 0; t < L; ++t)
+                if (keep[t])
+                    acc += w[t] * f16::to_f32(vpos[(size_t(t) * nkv + kvh) * hd + i]);
+            want.push_back(acc / sum);
+        }
+    }
+    if (sink_mode == 1 && sink_mass < 0.99) {
+        std::printf("  large-sink case: the sink took only %.3f of the mass\n", sink_mass);
+        ++failures;
+    }
+    const std::string name = std::string("attn_ink hd") + std::to_string(hd) + " " + std::to_string(nh) + "/" +
+                             std::to_string(nkv) + (win ? " win " + std::to_string(win) : std::string(" full")) +
+                             (ring ? " ring " + std::to_string(slots) : std::string()) + " pos " + std::to_string(pos) +
+                             (single ? std::string(" single") : " ns " + std::to_string(ap.splits)) +
+                             (sink_mode == 1 ? " sink+30" : sink_mode == 2 ? " sink-1e4" : "");
+    report(name.c_str(), c.get<float>(bo, size_t(nh) * hd), want, 1e-5);
+    c.release_from(mark);
 }
 
 }  // namespace
@@ -1930,6 +2140,44 @@ int main() {
         test_msg_gate(c, 2304, 64, false);
         test_msg_gate(c, 2304, 64, true);
         test_msg_gate(c, 1000, 16, false);
+        // Inkling-2-Mini attention: GQA 24/8, head_dim 128, d_rel 16, rel_extent 1024, window 1024 on sliding layers
+        test_relbias(c, 24, 16, 1024, 0, 0.f, 8192.f, false);
+        test_relbias(c, 24, 16, 1024, 0, 0.f, 8192.f, true);
+        test_relbias(c, 24, 16, 1024, 8190, 0.1f, 8192.f, true);    // full layer, tau = 1 (pos + 1 < n_floor)
+        test_relbias(c, 24, 16, 1024, 8191, 0.1f, 8192.f, true);    // tau = 1 exactly at pos + 1 = n_floor
+        test_relbias(c, 24, 16, 1024, 20000, 0.1f, 8192.f, false);  // tau > 1, clip not hit
+        test_relbias(c, 24, 16, 1024, 20000, 0.1f, 8192.f, true);   // tau > 1, clip hit
+        test_relbias(c, 4, 4, 8, 9, 0.1f, 4.f, true);               // the tiny config: d_rel 4, rel_extent 8
+        test_relbias(c, 4, 4, 6, 2, 0.f, 4.f, false);
+        for (uint32_t pos : {0u, 1u, 1023u, 1024u, 1025u, 3000u})
+            for (bool single : {true, false}) {
+                test_attn_ink(c, 128, 24, 8, 4096, pos, 1024, 1024, 16, false, single);  // sliding, full cache
+                test_attn_ink(c, 128, 24, 8, 4096, pos, 0, 1024, 16, false, single);     // full
+                test_attn_ink(c, 128, 24, 8, 1024, pos, 1024, 1024, 16, true, single);   // sliding, 1024-slot ring
+            }
+        // split edges for the window (32-key tiles, 1024 keys = 32 tiles) and forced split counts
+        for (uint32_t pos : {31u, 32u, 255u, 256u, 1055u, 1056u, 4095u})
+            test_attn_ink(c, 128, 24, 8, 4096, pos, 1024, 1024, 16, false, false);
+        test_attn_ink(c, 128, 24, 8, 4096, 3000, 1024, 1024, 16, false, false, 1);
+        test_attn_ink(c, 128, 24, 8, 4096, 3000, 1024, 1024, 16, false, false, 7);
+        test_attn_ink(c, 128, 24, 8, 4096, 3000, 0, 1024, 16, false, false, 7);
+        test_attn_ink(c, 128, 24, 8, 1024, 3000, 1024, 1024, 16, true, false, 5);
+        // full layers past n_floor: log-scaled rel states (q's log scale is qprep's, D9), bias 0 beyond 1024
+        test_attn_ink(c, 128, 24, 8, 12288, 9000, 0, 1024, 16, false, false);
+        test_attn_ink(c, 128, 24, 8, 12288, 12287, 0, 1024, 16, false, true);
+        // sinks: absorbing nearly all mass, and none
+        for (bool single : {true, false}) {
+            test_attn_ink(c, 128, 24, 8, 4096, 1500, 1024, 1024, 16, false, single, 0, 1);
+            test_attn_ink(c, 128, 24, 8, 4096, 1500, 0, 1024, 16, false, single, 0, 2);
+            test_attn_ink(c, 128, 24, 8, 4096, 0, 0, 1024, 16, false, single, 0, 1);
+        }
+        // the tiny config (head_dim 16, 4/2 heads, window 6, rel_extent 6 sliding / 8 full, d_rel 4, n_floor 4)
+        for (uint32_t pos : {0u, 4u, 5u, 6u, 7u, 8u, 9u, 40u, 103u})
+            for (bool single : {true, false}) {
+                test_attn_ink(c, 16, 4, 2, 128, pos, 6, 6, 4, false, single, 0, 0, 4.f);
+                test_attn_ink(c, 16, 4, 2, 128, pos, 0, 8, 4, false, single, 0, 0, 4.f);
+                test_attn_ink(c, 16, 4, 2, 6, pos, 6, 6, 4, true, single, 0, 0, 4.f);
+            }
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

@@ -52,7 +52,7 @@ endif()
 # ---- kernels: GLSL -> SPIR-V (Vulkan 1.2) -> C array text, #included by src/vkrt.cpp
 # pf_*: the batched prefill kernels (a chunk of prompt tokens per run); conv, deltanet, gate_mul: hybrid models
 set(KERNELS embed rmsnorm matvec gateup qkrope attn attn_split attn_merge matvec_q4 gateup_mix pf_embed pf_rmsnorm pf_mm pf_qkrope
-    pf_attn conv deltanet gate_mul)
+    pf_attn conv deltanet gate_mul relbias)
 set(SPV_DIR ${CMAKE_BINARY_DIR}/spv)
 file(MAKE_DIRECTORY ${SPV_DIR})
 set(SPV_INCS)
@@ -86,6 +86,18 @@ foreach(k ${INK_KERNELS})
         COMMAND ${GLSLC} --target-env=vulkan1.2 -O -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
         DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/ink.glsl
         COMMENT "glslc ${k}.comp")
+    list(APPEND SPV_INCS ${out})
+endforeach()
+# <k>_ink: Inkling attention (relative-position bias, sink, sliding window, KV ring), from the same sources with
+# -DINK; as for -DZP, the kernels above do not change
+set(INK_VARIANT_KERNELS attn attn_split attn_merge)
+foreach(k ${INK_VARIANT_KERNELS})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
+    set(out ${SPV_DIR}/${k}_ink.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DINK -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
+        DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl
+        COMMENT "glslc -DINK ${k}.comp")
     list(APPEND SPV_INCS ${out})
 endforeach()
 add_custom_target(kernels DEPENDS ${SPV_INCS})
