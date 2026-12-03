@@ -7,6 +7,7 @@
 #include <cstring>
 #include <deque>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -665,6 +666,8 @@ void print_bits(const char* name, const std::vector<float>& v) {
     std::printf("  bits %016llx %s\n", (unsigned long long)h, name);
 }
 
+// pf_mm_zp (64 x 64 tiles) and pf_mm_zpr (128 x 64 tiles, weights in registers: Inkling's chunk) on the same inputs,
+// each vs the CPU; the same sum order, so both print the same bits hash
 void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group, uint32_t mode) {
     ZWeight w = make_zweight(rows, in, group);
     ScaleZp sz;
@@ -673,26 +676,30 @@ void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt,
     auto y0 = randf(size_t(T) * rows, -2, 2);
     const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w.bytes), *bs = c.buf("s", sz.sc), *by = c.buf("y", y0);
     const Buffer* bz = c.buf("z", sz.zp_words());
-    Dispatch d;
-    d.kernel = &c.dev.kernel("pf_mm_zp");
-    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[3] = soff, d.params.u[4] = mode, d.params.u[5] = group;
-    d.storage = {{bx}, {bw}, {bs}, {by}, {bz}};
-    d.groups = (rows + 63) / 64 * ((T + 63) / 64);
-    c.run({d}, 0, 0, cnt);
-    auto all = c.get<float>(by, size_t(T) * rows);
-    std::vector<float> got(all.begin(), all.begin() + size_t(cnt) * rows);
     std::vector<double> want;
     for (uint32_t t = 0; t < cnt; ++t)
         for (uint32_t r = 0; r < rows; ++r) {
             const double v = ref_zdot(w, r, x.data() + size_t(t) * in), y = y0[size_t(t) * rows + r];
             want.push_back(mode == 0 ? v : mode == 1 ? y + v : y / (1.0 + std::exp(-y)) * v);
         }
-    const std::string name = std::string("pf_mm_zp ") + (group ? "u4 g" + std::to_string(group) : "u8") + " " +
-                             std::to_string(in) + "->" + std::to_string(rows) + " T" + std::to_string(T) + " n" +
-                             std::to_string(cnt) + (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
-    report(name.c_str(), got, want, 1e-5);
-    check_untouched(name.c_str(), all, y0, cnt, T, rows);
-    print_bits(name.c_str(), all);
+    for (const char* k : {"pf_mm_zp", "pf_mm_zpr"}) {
+        const uint32_t bm = std::string(k) == "pf_mm_zpr" ? 128 : 64;  // row tile
+        c.dev.upload(*by, 0, y0.data(), y0.size() * 4);
+        Dispatch d;
+        d.kernel = &c.dev.kernel(k);
+        d.params.u[0] = in, d.params.u[1] = rows, d.params.u[3] = soff, d.params.u[4] = mode, d.params.u[5] = group;
+        d.storage = {{bx}, {bw}, {bs}, {by}, {bz}};
+        d.groups = (rows + bm - 1) / bm * ((T + 63) / 64);
+        c.run({d}, 0, 0, cnt);
+        auto all = c.get<float>(by, size_t(T) * rows);
+        std::vector<float> got(all.begin(), all.begin() + size_t(cnt) * rows);
+        const std::string name = std::string(k) + " " + (group ? "u4 g" + std::to_string(group) : "u8") + " " +
+                                 std::to_string(in) + "->" + std::to_string(rows) + " T" + std::to_string(T) + " n" +
+                                 std::to_string(cnt) + (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
+        report(name.c_str(), got, want, 1e-5);
+        check_untouched(name.c_str(), all, y0, cnt, T, rows);
+        print_bits(name.c_str(), all);
+    }
 }
 
 // ---- batched prefill kernels (pf_*.comp): a chunk buffer of T rows of which the first cnt are live
@@ -2430,15 +2437,79 @@ void test_pf_mmk(Ctx& c, bool f32w, uint32_t in, uint32_t rows, uint32_t T, uint
 }
 
 // ---- the chunk MoE pipeline: pf_route -> pf_moe gate (MODE 0) -> up (MODE 3) -> down -> pf_moe_combine
-enum class RouteKind { Random, Same8, Zipf, Half, Skip };
+enum class RouteKind { Random, Same8, Zipf, Half, Skip, Skew, OnePer };
 const char* route_name(RouteKind k) {
     return k == RouteKind::Random ? "random" : k == RouteKind::Same8 ? "same8" : k == RouteKind::Zipf ? "zipf"
-         : k == RouteKind::Half ? "upper half empty" : "skipped ids";
+         : k == RouteKind::Half ? "upper half empty" : k == RouteKind::Skip ? "skipped ids"
+         : k == RouteKind::Skew ? "skew" : "one token per expert";
+}
+
+// The real run's uneven routing (Inkling-2-Mini route stats, 512-token chunks, E 128, K 8: ~190 tiles of 32 rows per
+// layer, ~105 live experts, one hot expert on ~300 tokens, a tail with 1..3 tokens, ~33% padding rows): partial expert
+// tiles everywhere. The same algorithm, integer-only, as skewRoutes() in the browser replay
+// (vulkan-scope/perf/chunk-replay.mjs, ?route=skew, layer L = seed 0x5eed0000 + L), so a seed here is the routing the
+// replay uses for that layer.
+uint32_t mulberry32(uint32_t& a) {
+    a += 0x6d2b79f5u;
+    uint32_t t = a;
+    t = (t ^ (t >> 15)) * (t | 1u);
+    t ^= t + (t ^ (t >> 7)) * (t | 61u);
+    return t ^ (t >> 14);
+}
+std::vector<std::vector<uint32_t>> skew_routes(uint32_t n, uint32_t E, uint32_t K, uint32_t seed) {
+    uint32_t st = seed;
+    auto r = [&] { return mulberry32(st); };
+    auto shuffle = [&](std::vector<uint32_t>& v) {
+        for (size_t i = v.size(); i-- > 1;)
+            std::swap(v[i], v[r() % uint32_t(i + 1)]);
+    };
+    auto has = [](const std::vector<uint32_t>& v, uint32_t e) { return std::find(v.begin(), v.end(), e) != v.end(); };
+    std::vector<uint32_t> perm(E);
+    for (uint32_t e = 0; e < E; ++e)
+        perm[e] = e;
+    shuffle(perm);
+    const uint32_t live = std::min(E, (E * (102 + r() % 7) + 64) / 128), nt = (live * 64 + 105) / 210;
+    const uint32_t nb = live - 1 - nt;
+    if (nb < K)
+        throw std::runtime_error("skew_routes: E too small for K");
+    const uint32_t hot = perm[0];
+    std::vector<std::vector<uint32_t>> picks(n);
+    std::vector<uint32_t> toks(n);
+    for (uint32_t t = 0; t < n; ++t)
+        toks[t] = t;
+    shuffle(toks);
+    const uint32_t H = std::min(n, (n * (250 + r() % 101) + 256) / 512);
+    for (uint32_t i = 0; i < H; ++i)
+        picks[toks[i]].push_back(hot);
+    for (uint32_t j = 1 + nb; j < live; ++j) {
+        const uint32_t e = perm[j], c = 1 + r() % 3;
+        for (uint32_t got = 0, tries = 0; got < c && tries < 64; ++tries) {
+            const uint32_t t = r() % n;
+            if (picks[t].size() < K - 1 && !has(picks[t], e))
+                picks[t].push_back(e), ++got;
+        }
+    }
+    std::vector<uint32_t> w(nb);
+    uint32_t W = 0;
+    for (uint32_t j = 0; j < nb; ++j)
+        W += w[j] = 1048576u / (j + 3);
+    for (uint32_t t = 0; t < n; ++t)
+        while (picks[t].size() < K) {
+            uint32_t u = r() % W, j = 0;
+            while (u >= w[j])
+                u -= w[j++];
+            if (!has(picks[t], perm[1 + j]))
+                picks[t].push_back(perm[1 + j]);
+        }
+    for (auto& p : picks)
+        shuffle(p);  // the hot expert in any slot
+    return picks;
 }
 
 // router_pf's output for n tokens: records of `uint ids[8]; float weights[8];` (slots >= K: id 0, weight 1e30)
-std::vector<uint32_t> make_routes(RouteKind kind, uint32_t n, uint32_t E, uint32_t K) {
+std::vector<uint32_t> make_routes(RouteKind kind, uint32_t n, uint32_t E, uint32_t K, uint32_t seed = 0x5eed0000u) {
     std::vector<uint32_t> ro(size_t(n) * 16, 0u);
+    const auto skew = kind == RouteKind::Skew ? skew_routes(n, E, K, seed) : std::vector<std::vector<uint32_t>>();
     std::vector<double> zw(E);
     double zs = 0;
     for (uint32_t e = 0; e < E; ++e)
@@ -2451,6 +2522,11 @@ std::vector<uint32_t> make_routes(RouteKind kind, uint32_t n, uint32_t E, uint32
     same.resize(K);
     for (uint32_t t = 0; t < n; ++t) {
         std::vector<uint32_t> pick;
+        if (kind == RouteKind::Skew)
+            pick = skew[t];
+        if (kind == RouteKind::OnePer)  // token t on experts t K .. t K + K - 1 (mod E): one token each while n K <= E
+            for (uint32_t k = 0; k < K; ++k)
+                pick.push_back((t * K + k) % E);
         if (kind == RouteKind::Same8) {
             pick = same;
             std::shuffle(pick.begin(), pick.end(), rng);  // the same experts in another slot order
@@ -2532,13 +2608,16 @@ struct ChunkMoeCase {
     uint32_t ref_every = 1;  // CPU double reference on tokens t % ref_every == 0 (and the last); the per-token GPU
                              // comparison covers every token
     uint32_t mode = 0;       // combine: 0 store, 1 add
+    uint32_t layer = 0;      // RouteKind::Skew: the replay's layer (seed 0x5eed0000 + layer)
 };
 
 void test_chunk_moe(Ctx& c, const ChunkMoeCase& mc) {
     const uint32_t E = mc.E, I = mc.I, H = mc.H, K = mc.K, T = mc.T, n = mc.n;
     const std::string tag = std::string("chunk moe ") + mc.name + " E" + std::to_string(E) + " I" + std::to_string(I) +
                             " H" + std::to_string(H) + " K" + std::to_string(K) + " T" + std::to_string(T) + " n" +
-                            std::to_string(n) + " " + route_name(mc.kind) + (mc.mode ? " +=" : "");
+                            std::to_string(n) + " " + route_name(mc.kind) +
+                            (mc.kind == RouteKind::Skew ? " layer " + std::to_string(mc.layer) : "") +
+                            (mc.mode ? " +=" : "");
     MoeW gate = make_moew(E, I, H, 0, MoeZp::Mixed), up = make_moew(E, I, H, 0, MoeZp::Mixed),
          down = make_moew(E, H, I, 0, MoeZp::Mixed);
     if (gate.bytes.size() > c.dev.max_binding()) {
@@ -2550,7 +2629,7 @@ void test_chunk_moe(Ctx& c, const ChunkMoeCase& mc) {
     ScaleZp sz;
     const uint32_t soff_g = add_moe_sz(sz, gate, 5), soff_u = add_moe_sz(sz, up, 3), soff_d = add_moe_sz(sz, down, 7);
     auto x = randf(size_t(T) * H);
-    auto ro = make_routes(mc.kind, n, E, K);
+    auto ro = make_routes(mc.kind, n, E, K, 0x5eed0000u + mc.layer);
     MoePlan mp = cpu_plan(ro, n, T, E, K);
     std::vector<uint32_t> ro_pad(ro);
     ro_pad.resize(size_t(T) * 16, 0u);
@@ -2600,8 +2679,12 @@ void test_chunk_moe(Ctx& c, const ChunkMoeCase& mc) {
         uint32_t live = 0;
         while (live < S && mp.p[mp.tile_off + live] != 0xFFFFFFFFu)
             ++live;
-        std::printf("%-28s plan %s (%u rows, %u of %u slots live)", ("pf_route " + std::string(mc.name)).c_str(),
-                    bad ? "DIFFERS" : "EXACT", mp.p[E], live, S);
+        uint32_t used = 0, hot = 0;
+        for (uint32_t e = 0; e < E; ++e)
+            used += mp.p[e + 1] > mp.p[e], hot = std::max(hot, mp.p[e + 1] - mp.p[e]);
+        std::printf("%-28s plan %s (%u rows, %u of %u slots live, %u experts live, hot %u, padding %.1f%%)",
+                    ("pf_route " + std::string(mc.name)).c_str(), bad ? "DIFFERS" : "EXACT", mp.p[E], live, S, used,
+                    hot, live ? 100.0 * (1.0 - double(mp.p[E]) / (32.0 * live)) : 0.0);
         if (bad)
             std::printf(": %zu words, first at %zu (got %u want %u)", bad, first, plan[first], mp.p[first]);
         std::printf("  [%s]\n", tag.c_str());
@@ -3258,6 +3341,12 @@ int main() {
         test_pf_mm_zp(c, 1024, 1001, 128, 70, 128, 0);
         test_pf_mm_zp(c, 1024, 99, 64, 1, 32, 1);
         test_pf_mm_zp(c, 16, 71, 32, 3, 0, 0);
+        // the shapes of Inkling's prompt chunk (u8, MODE 0, T 512), a partial last chunk, and u4 at a real size
+        test_pf_mm_zp(c, 2304, 3072, 512, 512, 0, 0);
+        test_pf_mm_zp(c, 2304, 1024, 512, 512, 0, 0);
+        test_pf_mm_zp(c, 3072, 2304, 512, 512, 0, 0);
+        test_pf_mm_zp(c, 2304, 1024, 512, 426, 0, 0);
+        test_pf_mm_zp(c, 3072, 2304, 512, 300, 128, 1);
         // Inkling-2 (real shapes: H 2304, 24 heads / 8 KV heads of 128, K 4, 128 experts top-8, rank 64; plus odd sizes)
         // D8 f32 linears: router 2304->128, gate projections 64->2304 / 64->4608 (forget + message adjacent),
         // rel-bias bank per head (16 -> 1024 transposed, 24 heads), odd sizes and batches
@@ -3448,6 +3537,23 @@ int main() {
         test_chunk_moe(c, {"full size", 128, 1152, 2304, 8, 512, 512, RouteKind::Random, 32});
         test_chunk_moe(c, {"real rows", 96, 1152, 2304, 8, 512, 512, RouteKind::Random, 32});
         test_chunk_moe(c, {"real rows zipf", 96, 1152, 2304, 8, 512, 33, RouteKind::Zipf, 4});
+        // the real run's uneven routing (partial expert tiles everywhere: pf_moe's skip of dead token quads) and its
+        // extremes: (a) skew, E 128 (the replay's layers 0 and 7; the small shape fits any device, full size SKIPs on
+        // lavapipe), (b) every token on 8 experts, (c) one token per expert, (d) a partial chunk (n 424) with the skew
+        test_chunk_moe(c, {"skew", 128, 96, 256, 8, 512, 512, RouteKind::Skew, 1, 0, 0});
+        test_chunk_moe(c, {"skew L7", 128, 96, 256, 8, 512, 512, RouteKind::Skew, 1, 0, 7});
+        test_chunk_moe(c, {"skew n424", 128, 96, 256, 8, 512, 424, RouteKind::Skew, 1, 0, 3});
+        test_chunk_moe(c, {"one per expert", 128, 96, 256, 8, 512, 16, RouteKind::OnePer});
+        test_chunk_moe(c, {"one per expert n17", 128, 96, 256, 8, 512, 17, RouteKind::OnePer});
+        test_chunk_moe(c, {"full size skew", 128, 1152, 2304, 8, 512, 512, RouteKind::Skew, 32, 0, 0});
+        test_chunk_moe(c, {"full size skew n424", 128, 1152, 2304, 8, 512, 424, RouteKind::Skew, 32, 0, 3});
+        test_chunk_moe(c, {"full size same8", 128, 1152, 2304, 8, 512, 512, RouteKind::Same8, 32});
+        test_chunk_moe(c, {"full size one per expert", 128, 1152, 2304, 8, 512, 16, RouteKind::OnePer});
+        // the real rows where 128 experts do not bind (E 96: the skew scaled to 96 experts, ~79 live)
+        test_chunk_moe(c, {"real rows skew", 96, 1152, 2304, 8, 512, 512, RouteKind::Skew, 32, 0, 0});
+        test_chunk_moe(c, {"real rows skew n424", 96, 1152, 2304, 8, 512, 424, RouteKind::Skew, 32, 0, 3});
+        test_chunk_moe(c, {"real rows same8", 96, 1152, 2304, 8, 512, 512, RouteKind::Same8, 32});
+        test_chunk_moe(c, {"real rows one per expert", 96, 1152, 2304, 8, 512, 12, RouteKind::OnePer});
         // Inkling-2 prefill chunk kernels vs their decode kernels token by token, bit for bit
         test_pf_chunk_kernels(c);
     } catch (const std::exception& e) {
