@@ -39,6 +39,14 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");
   interleaved with gated full-attention layers (`self_attn`: q split into query and output gate, partial NeoX RoPE,
   `sigmoid(gate)` on the attention output). Limits: linear-attention key/value head dims 128, value heads a multiple
   of key heads, conv kernel 2..8. The conv and recurrent states are f32 on the GPU next to the KV cache.
+- **Inkling-2-Mini** text graphs (`thinkingmachines/Inkling-2-Mini`, exported by `tools/inkling2_ov/export_ir.py
+  --attention sdpa`; also its tiny test model): 24 layers with layers 6-17 run 3 times (48 layer visits, each with its
+  own KV and conv state slot), block attention residuals and message gates, sliding-window (1024) and full attention
+  with a relative-position bias and a per-head sink, static and dynamic short convs, a sigmoid top-8 router over 128
+  u4 experts (one group per row) and a softcapped lm_head. u8 per-row linears, embedding and lm_head with zero points;
+  router, gates and convs in f32. The 192 conv states are f32 on the GPU; the KV cache is f16 (the IR declares f32).
+  Prompt tokens run one per submit (no batched prefill). Each layer's expert tensor (162 MiB on the real model) is
+  bound whole, so the device must allow storage bindings that large (`maxStorageBufferRange`).
 - Weights, per linear layer, in any mix:
   - **int8** per output row: symmetric (i8, `--weight-format int8 --sym`) or asymmetric (u8 with a u8 zero point per
     row, `--weight-format int8` without `--sym`, and the `int8_asym` backup precision of int4 exports), and/or
@@ -300,6 +308,10 @@ barriers are costly on a CPU.
   inside one dispatch each (the matmuls are batched as for dense models).
 - **Requests.** One infer request per compiled model holds the KV cache. Another request may take it over only by
   starting at position 0.
+- **Inkling-2-Mini.** Its conv states follow the hybrid rules above (real get/set, `reset()` zeroes them, a KV trim
+  must set them all), and its log scaling reads `position_ids`, so they must continue the cache exactly. Every slot
+  keeps a full `n_ctx` KV cache (48 slots: 768 MiB at 4096), including the 40 sliding-window slots that read only the
+  last 1024 positions.
 - **Not supported:** `import_model` / `export_model` and remote contexts.
 
 ## Testing
@@ -319,6 +331,9 @@ build-x86/model_test <model dir> $P 64 -1 kvf32             # the same against a
 # OV_VULKAN_VERBOSE=1 adds the plugin's timing lines
 OV_VULKAN_VERBOSE=1 build-x86/model_test <model dir> $P 16 long kvf32
 build-x86/lower_test <model dir> $P                         # LOWER TEST PASS
+# Inkling (random-weight tiny model: generate through EOS); the plan alone, without a GPU
+build-x86/model_test <tiny inkling dir> $P 64 -1 kvf32 noeos # MODEL TEST PASS
+build-x86/lower_test --plan <inkling dir>                   # PLAN TEST PASS
 ./stage.sh $W/ov-x86/runtime/lib/intel64 $P
 build-x86/genai_test <model dir> CPU VULKAN                 # failures: 0
 python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and transformers
@@ -334,7 +349,7 @@ python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and
    chunks starting at 0, mid-cache and near position 4096, and int8 / int4 / SwiGLU matmuls. Every zero-point kernel
    (decode matvec int8 / int4, the lm_head's row parts, gate/up in every mix of u8, u4, i8 and i4, embedding, prefill
    matmul and embedding) is checked against the same reference with odd row counts and zero points of 0, the maximum
-   (255 / 15), the middle and random values. The Inkling-2 kernels (not yet wired into a model: f32 matvec, query
+   (255 / 15), the middle and random values. The Inkling-2 kernels (f32 matvec, query
    prep, static and dynamic short convs, key clip / value norm / KV store, router, logits softcap, block attention
    residual, message gates) are checked against references written from the Hugging Face `inkling2_loop` code, with
    the clip thresholds hit and not hit, positions around the log-scaling floor, a ring KV slot, and router exact ties
