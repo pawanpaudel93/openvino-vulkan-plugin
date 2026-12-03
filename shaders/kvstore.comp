@@ -1,0 +1,55 @@
+#version 450
+// Inkling-2 key/value finish and f16 KV-cache store for one decode token (HF Inkling2LoopKeyValueProjection.norm,
+// modeling_inkling2_loop.py 509-513 and 527-528):
+//   key head   (workgroups 0 .. NKV-1):     k <- k * min(THRESH / (|k|_2 + 1e-6), 1)       (Inkling2LoopL2Clip 176-187)
+//   value head (workgroups NKV .. 2NKV-1):  v <- v / sqrt(mean(v^2) + EPS)                  (unweighted RMSNorm 67-76)
+// then stored as f16 pairs at slot = RING ? st.pos % RING : st.pos, in the layout qkrope.comp and attn*.comp use:
+//   kc/vc [slot][NKV][HD/2] packed f16 pairs (one layer's cache per binding range).
+// k at K_OFF, v at V_OFF (floats, [NKV][HD]); HD even, HD <= 512.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer KI { float k[]; };
+layout(std430, binding = 3) readonly buffer VI { float v[]; };
+layout(std430, binding = 4) writeonly buffer KC { uint kc[]; };
+layout(std430, binding = 5) writeonly buffer VC { uint vc[]; };
+#define HD     p.u0.x
+#define NKV    p.u0.y
+#define RING   p.u0.z   // 0: slot = st.pos; else a ring of RING slots (sliding-window layers)
+#define K_OFF  p.u0.w
+#define V_OFF  p.u1.x
+#define THRESH p.f0.x   // key L2-clip threshold
+#define EPS    p.f0.y   // value RMSNorm eps
+#define CLIP_EPS p.f0.z // the L2 clip's norm epsilon (1e-6 in HF)
+shared float red[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint g = wg_index();
+    if (g >= 2u * NKV)
+        return;
+    bool is_k = g < NKV;
+    uint head = is_k ? g : g - NKV;
+    uint half_hd = HD / 2u;
+    // each invocation owns one f16 pair (2t, 2t + 1)
+    vec2 val = vec2(0.0);
+    if (t < half_hd) {
+        uint b = (is_k ? K_OFF : V_OFF) + head * HD + 2u * t;
+        val = is_k ? vec2(k[b], k[b + 1u]) : vec2(v[b], v[b + 1u]);
+    }
+    red[t] = dot(val, val);
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    float f = is_k ? min(THRESH / (sqrt(red[0]) + CLIP_EPS), 1.0) : 1.0 / sqrt(red[0] / float(HD) + EPS);
+    if (t < half_hd) {
+        uint slot = RING == 0u ? st.pos : st.pos % RING;
+        uint o = (slot * NKV + head) * half_hd + t;
+        uint packed = packHalf2x16(val * f);
+        if (is_k)
+            kc[o] = packed;
+        else
+            vc[o] = packed;
+    }
+}

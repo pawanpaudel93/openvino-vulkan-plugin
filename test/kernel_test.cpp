@@ -1198,6 +1198,76 @@ void test_sconv(Ctx& c, uint32_t ch, uint32_t k, uint32_t steps, bool add) {
     check_kept((tag + " (state)").c_str(), sall, s0, s_off + size_t(ch) * km, sall.size());
 }
 
+// ---- D12 kvstore: the key's Inkling2LoopL2Clip (HF 176-187), the value's Inkling2LoopUnweightedRMSNorm (67-76),
+// as Inkling2LoopKeyValueProjection.norm applies them per head (509-513, 527-528), then the f16 store at the slot.
+// Key heads alternate small / large norms (clip hit / not hit); value heads have very different scales.
+void test_kvstore(Ctx& c, uint32_t hd, uint32_t nkv, uint32_t slots, uint32_t pos, uint32_t ring) {
+    const uint32_t k_off = 3, v_off = 5;
+    const float thr = 22.627416997969522f, eps = 1e-6f;
+    std::vector<float> k(k_off + size_t(nkv) * hd), v(v_off + size_t(nkv) * hd);
+    for (uint32_t h = 0; h < nkv; ++h) {
+        auto a = randf(hd, h % 2 ? -8.f : -1.f, h % 2 ? 8.f : 1.f);
+        auto b = randf(hd, -0.01f * float(1 + 30 * h), 0.01f * float(1 + 30 * h));
+        std::copy(a.begin(), a.end(), k.begin() + k_off + size_t(h) * hd);
+        std::copy(b.begin(), b.end(), v.begin() + v_off + size_t(h) * hd);
+    }
+    const size_t words = size_t(slots) * nkv * hd / 2;
+    const Buffer *bk = c.buf("k", k), *bv = c.buf("v", v);
+    const Buffer *bkc = c.buf("kc", nullptr, words * 4), *bvc = c.buf("vc", nullptr, words * 4);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("kvstore");
+    d.params.u[0] = hd, d.params.u[1] = nkv, d.params.u[2] = ring, d.params.u[3] = k_off, d.params.u[4] = v_off;
+    d.params.f[0] = thr, d.params.f[1] = eps, d.params.f[2] = 1e-6f;
+    d.storage = {{bk}, {bv}, {bkc}, {bvc}};
+    d.groups = 2 * nkv;
+    c.run({d}, 0, pos);
+    const uint32_t slot = ring ? pos % ring : pos;
+    std::vector<double> wk(size_t(nkv) * hd), wv(size_t(nkv) * hd);
+    uint32_t clipped = 0;
+    for (uint32_t h = 0; h < nkv; ++h) {
+        double sk = 0, sv = 0;
+        for (uint32_t i = 0; i < hd; ++i) {
+            sk += double(k[k_off + size_t(h) * hd + i]) * k[k_off + size_t(h) * hd + i];
+            sv += double(v[v_off + size_t(h) * hd + i]) * v[v_off + size_t(h) * hd + i];
+        }
+        const double fk = std::min(thr / (std::sqrt(sk) + 1e-6), 1.0), fv = 1.0 / std::sqrt(sv / hd + eps);
+        clipped += fk < 1.0;
+        for (uint32_t i = 0; i < hd; ++i) {
+            wk[size_t(h) * hd + i] = k[k_off + size_t(h) * hd + i] * fk;
+            wv[size_t(h) * hd + i] = v[v_off + size_t(h) * hd + i] * fv;
+        }
+    }
+    auto dec = [&](const Buffer* b, std::vector<float>& at_slot, bool& rest_zero) {
+        auto u = c.get<uint32_t>(b, words);
+        rest_zero = true;
+        for (size_t i = 0; i < words; ++i) {
+            const size_t s = i / (size_t(nkv) * hd / 2);
+            if (s == slot) {
+                const size_t j = i - s * nkv * hd / 2;
+                at_slot[2 * j] = f16::to_f32(uint16_t(u[i] & 0xffff));
+                at_slot[2 * j + 1] = f16::to_f32(uint16_t(u[i] >> 16));
+            } else if (u[i]) {
+                rest_zero = false;
+            }
+        }
+    };
+    std::vector<float> gk(size_t(nkv) * hd), gv(size_t(nkv) * hd);
+    bool zk, zv;
+    dec(bkc, gk, zk);
+    dec(bvc, gv, zv);
+    char tag[96];
+    std::snprintf(tag, sizeof tag, "kvstore hd%u kv%u pos %u%s", hd, nkv, pos,
+                  ring ? (" ring " + std::to_string(ring)).c_str() : "");
+    report((std::string(tag) + " K clip " + std::to_string(clipped) + "/" + std::to_string(nkv)).c_str(), gk, wk,
+           1e-3);
+    report((std::string(tag) + " V norm").c_str(), gv, wv, 1e-3);
+    check_exact(zk && zv, std::string(tag), "(other slots untouched)");
+    if (clipped == 0 || clipped == nkv) {
+        std::printf("  %s: the key clip must be both hit and not hit\n", tag);
+        ++failures;
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1357,6 +1427,13 @@ int main() {
         test_sconv(c, 2304, 4, 2, false);
         test_sconv(c, 1001, 3, 4, true);
         test_sconv(c, 300, 2, 3, false);
+        // D12 key clip / value norm / f16 store: positions 0, mid, last slot, and a 1024-slot ring
+        test_kvstore(c, 128, 8, 64, 0, 0);
+        test_kvstore(c, 128, 8, 64, 37, 0);
+        test_kvstore(c, 128, 8, 64, 63, 0);
+        test_kvstore(c, 128, 8, 1024, 1500, 1024);
+        test_kvstore(c, 128, 8, 1024, 1023, 1024);
+        test_kvstore(c, 64, 4, 16, 5, 0);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;
