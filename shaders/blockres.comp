@@ -16,6 +16,10 @@
 // indexed by a runtime loop lands in slow memory on Metal (WebGPU through kwvk): this kernel took 4.19 ms per decode
 // token with arrays, 2.82 ms without (Brave, M4 Max). Each value keeps its summation order, so the results are the
 // same bit for bit.
+// -DPF (blockres_pf, a prefill chunk): workgroup tok < st.n does token tok. The block states are [NB][T][H] rows:
+// block n of token tok at BS_OFF + n * BS_NS + tok * TS; the partial state at P_OFF + tok * TS; out[q] at
+// O_OFF + q * O_QS + tok * TS (O_QS = T * H gives [NQ][T][H]). ROW = 1 (the prefill logits program): one workgroup
+// does token st.row into output token row 0. The same math per token as the decode kernel, so the same bits.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer BS { float bs[]; };
@@ -31,6 +35,18 @@ layout(std430, binding = 5) writeonly buffer O { float o[]; };
 #define O_OFF  p.u1.z
 #define EPS    p.f0.x
 #define SCALE  p.f0.y
+#ifdef PF
+#define BS_NS  p.u1.w   // floats between block states
+#define O_QS   p.u2.x   // floats between output queries
+#define TS     p.u2.y   // floats between token rows (block states, partial state, output)
+#define ROW    p.u2.z   // 1: token st.row only, into output row 0
+#define ROW_AT(n, i) ((n) < NB ? bs[bsb + (n) * BS_NS + (i)] : part[pb + (i)])
+#define O_BASE ob
+#else
+#define O_QS   H
+#define ROW_AT(n, i) row_at(n, i)
+#define O_BASE O_OFF
+#endif
 const uint MAXN = 5u, MAXQ = 4u;
 shared float red[256];
 shared float pr_s[MAXQ * MAXN];     // softmax weights p[q][n] * rn[n]
@@ -63,7 +79,7 @@ float reduce(float v) {
 #define DECL_QN(q, n) float dt##q##n = 0.0, a##q##n = 0.0;
 #define DECL_Q(q)     FOR_ROWS_OF(DECL_QN, q)
 // pass 1, column i: sums of squares and the raw dot products with every query
-#define SQ_ROW(n)     if (uint(n) < N) { xv##n = row_at(uint(n), i); ss##n += xv##n * xv##n; }
+#define SQ_ROW(n)     if (uint(n) < N) { xv##n = ROW_AT(uint(n), i); ss##n += xv##n * xv##n; }
 #define DOT_QN(q, n)  if (uint(n) < N) dt##q##n += qv * xv##n;
 #define DOT_Q(q)      if (uint(q) < NQ) { float qv = cn[Q_OFF + uint(q) * H + i]; FOR_ROWS_OF(DOT_QN, q) }
 // the reductions: 1 / rms per row, then the logits
@@ -77,12 +93,27 @@ float reduce(float v) {
 #define SOFTMAX_Q(q)  if (uint(q) < NQ) { float m = a##q##0; FOR_ROWS_OF(MAX_QN, q) float sum = 0.0; \
                                        FOR_ROWS_OF(EXP_QN, q) FOR_ROWS_OF(PR_QN, q) }
 // pass 2, column i: out[q] = sum_n p[q][n] * s_n
-#define LOAD_ROW(n)   if (uint(n) < N) xv##n = row_at(uint(n), i);
+#define LOAD_ROW(n)   if (uint(n) < N) xv##n = ROW_AT(uint(n), i);
 #define OUT_QN(q, n)  if (uint(n) < N) acc += pr_s[uint(q) * MAXN + uint(n)] * xv##n;
-#define OUT_Q(q)      if (uint(q) < NQ) { float acc = 0.0; FOR_ROWS_OF(OUT_QN, q) o[O_OFF + uint(q) * H + i] = acc; }
+#define OUT_Q(q)      if (uint(q) < NQ) { float acc = 0.0; FOR_ROWS_OF(OUT_QN, q) o[O_BASE + uint(q) * O_QS + i] = acc; }
 
 void main() {
     uint t = gl_LocalInvocationID.x;
+#ifdef PF
+    uint tok, otok;
+    if (ROW == 1u) {
+        if (wg_index() != 0u)
+            return;
+        tok = st.row;
+        otok = 0u;
+    } else {
+        tok = wg_index();
+        otok = tok;
+        if (tok >= st.n)
+            return;
+    }
+    uint bsb = BS_OFF + tok * TS, pb = P_OFF + tok * TS, ob = O_OFF + otok * TS;
+#endif
     uint N = NB + 1u;
     FOR_ROWS(DECL_ROW)
     FOR_QUERIES(DECL_Q)

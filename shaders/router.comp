@@ -12,6 +12,9 @@
 // Output (uint buffer, at O_OFF), the std430 `uint ids[8]; float weights[8];` moe_gateup.comp / moe_down.comp read
 // whatever TOPK is: out[O_OFF + s] = id[s], out[O_OFF + 8 + s] = floatBitsToUint(weight[s]) for s < TOPK (the other
 // slots are not written). One workgroup; E <= 256, TOPK <= 8. logits at L_OFF of their buffer, bias at B_OFF of the constants buffer.
+// -DPF (router_pf, a prefill chunk): workgroup tok < st.n routes token tok: logits at L_OFF + tok * E, output at
+// O_OFF + tok * 16 (one `uint ids[8]; float weights[8];` record per token); the same math per token as the decode
+// kernel, so the same ids and weight bits.
 #include "common.glsl"
 #include "ink.glsl"
 layout(local_size_x = 256) in;
@@ -20,9 +23,14 @@ layout(std430, binding = 3) readonly buffer N { float cn[]; };
 layout(std430, binding = 4) writeonly buffer O { uint ro[]; };
 #define E       p.u0.x
 #define TOPK    p.u0.y
-#define L_OFF   p.u0.z
 #define B_OFF   p.u0.w
+#ifdef PF
+#define L_OFF   (p.u0.z + tok * E)
+#define O_OFF   (p.u1.x + tok * 16u)
+#else
+#define L_OFF   p.u0.z
 #define O_OFF   p.u1.x
+#endif
 #define SUM_EPS p.f0.x
 #define SCALE   p.f0.y
 shared float rank_s[256];
@@ -30,6 +38,11 @@ shared float score_s[256];
 shared uint id_s[8];
 void main() {
     uint t = gl_LocalInvocationID.x;
+#ifdef PF
+    uint tok = wg_index();
+    if (tok >= st.n)
+        return;
+#endif
     float score = 0.0, rank = 0.0;
     if (t < E) {
         score = ink_sigmoid(logit[L_OFF + t]);

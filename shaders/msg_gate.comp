@@ -9,6 +9,11 @@
 //     fg holds the two projections' raw outputs, forget first then message (one matvec_f32 when the two weights
 //     are adjacent, or two writing FG_OFF and FG_OFF + H).
 // h at H_OFF, m at M_OFF of their buffers. y must not overlap h or m in MODE 0; in MODE 1 y may be h itself (in place).
+// -DPF (msg_gate_pf, a prefill chunk; h, m [T][H], y [T][2H] in MODE 0 and [T][H] in MODE 1):
+//   MODE 0: workgroup tok < st.n preps token tok (h at H_OFF + tok * H, m at M_OFF + tok * H, y at Y_OFF + tok * 2H);
+//   MODE 1: ceil(T * H / 256) workgroups over the flat index i = tok * H + j < st.n * H; token tok's projections at
+//           fg[FG_OFF + tok * FG_TS + j] (forget) and fg[FG_OFF + tok * FG_TS + H + j] (message).
+// The same math per token as the decode kernel, so the same bits.
 #include "common.glsl"
 #include "ink.glsl"
 layout(local_size_x = 256) in;
@@ -23,6 +28,16 @@ layout(std430, binding = 5) buffer Y { float y[]; };
 #define FG_OFF p.u1.x
 #define Y_OFF  p.u1.y
 #define EPS    p.f0.x
+#ifdef PF
+#define FG_TS  p.u1.z   // floats between the token rows of fg (2H when one matmul writes both projections)
+#define H0     hb0      // MODE 0: token tok's rows
+#define M0     mb0
+#define Y0     yb0
+#else
+#define H0     H_OFF
+#define M0     M_OFF
+#define Y0     Y_OFF
+#endif
 shared float red[256];
 
 float reduce(float v) {
@@ -42,23 +57,38 @@ float reduce(float v) {
 void main() {
     uint t = gl_LocalInvocationID.x;
     if (MODE == 0u) {
+#ifdef PF
+        uint tok = wg_index();
+        if (tok >= st.n)
+            return;
+        uint hb0 = H_OFF + tok * H, mb0 = M_OFF + tok * H, yb0 = Y_OFF + tok * 2u * H;
+#endif
         float sh = 0.0, sm = 0.0;
         for (uint i = t; i < H; i += 256u) {
-            float a = hb[H_OFF + i], b = mb[M_OFF + i];
+            float a = hb[H0 + i], b = mb[M0 + i];
             sh += a * a;
             sm += b * b;
         }
         float rh = 1.0 / sqrt(reduce(sh) / float(H) + EPS);
         float rm = 1.0 / sqrt(reduce(sm) / float(H) + EPS);
         for (uint i = t; i < H; i += 256u) {
-            y[Y_OFF + i] = hb[H_OFF + i] * rh;
-            y[Y_OFF + H + i] = mb[M_OFF + i] * rm;
+            y[Y0 + i] = hb[H0 + i] * rh;
+            y[Y0 + H + i] = mb[M0 + i] * rm;
         }
         return;
     }
+#ifdef PF
+    uint i = wg_index() * 256u + t;
+    if (i >= st.n * H)
+        return;
+    uint tok = i / H, j = i - tok * H;
+    float f = ink_tanh(fg[FG_OFF + tok * FG_TS + j]), g = ink_tanh(fg[FG_OFF + tok * FG_TS + H + j]);
+    y[Y_OFF + i] = (1.0 - f) * hb[H_OFF + i] + g * mb[M_OFF + i];
+#else
     uint i = wg_index() * 256u + t;
     if (i >= H)
         return;
     float f = ink_tanh(fg[FG_OFF + i]), g = ink_tanh(fg[FG_OFF + H + i]);
     y[Y_OFF + i] = (1.0 - f) * hb[H_OFF + i] + g * mb[M_OFF + i];
+#endif
 }

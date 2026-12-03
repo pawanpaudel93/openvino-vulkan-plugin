@@ -79,7 +79,7 @@ foreach(k ${ZP_KERNELS})
     list(APPEND SPV_INCS ${out})
 endforeach()
 # Inkling-2 kernels (new sources; they also include ink.glsl). Built for every model, created only when used.
-set(INK_KERNELS matvec_f32 qprep sconv kvstore router softcap dynconv blockres msg_gate)
+set(INK_KERNELS matvec_f32 qprep sconv kvstore router softcap dynconv blockres msg_gate pf_sconv pf_copy)
 foreach(k ${INK_KERNELS})
     set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
     set(out ${SPV_DIR}/${k}.spv.inc)
@@ -120,6 +120,26 @@ add_custom_command(OUTPUT ${out}
     DEPENDS ${CMAKE_SOURCE_DIR}/shaders/pf_mmk.comp ${CMAKE_SOURCE_DIR}/shaders/common.glsl
             ${CMAKE_SOURCE_DIR}/shaders/q4.glsl
     COMMENT "glslc -DF32W pf_mmk.comp")
+list(APPEND SPV_INCS ${out})
+# <k>_pf: Inkling-2 per-token kernels over a prefill chunk (st.n tokens from st.pos), from the same sources with -DPF,
+# the same per-token math (and bits) as the decode kernels; as for -DZP, the kernels above do not change.
+# pf_dynconv: pf_sconv.comp with -DDYN (the dynamic conv).
+set(PF_VARIANT_KERNELS qprep relbias kvstore router blockres msg_gate)
+foreach(k ${PF_VARIANT_KERNELS})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
+    set(out ${SPV_DIR}/${k}_pf.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DPF -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
+        DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/ink.glsl
+        COMMENT "glslc -DPF ${k}.comp")
+    list(APPEND SPV_INCS ${out})
+endforeach()
+set(out ${SPV_DIR}/pf_dynconv.spv.inc)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DDYN -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out}
+            ${CMAKE_SOURCE_DIR}/shaders/pf_sconv.comp
+    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/pf_sconv.comp ${CMAKE_SOURCE_DIR}/shaders/common.glsl
+    COMMENT "glslc -DDYN pf_sconv.comp")
 list(APPEND SPV_INCS ${out})
 add_custom_target(kernels DEPENDS ${SPV_INCS})
 

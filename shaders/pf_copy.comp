@@ -1,0 +1,17 @@
+#version 450
+// Copy of a contiguous range, bit for bit (32-bit words): dst[D_OFF + i] = src[S_OFF + i] for i < CNT. The prefill
+// chunk's snapshot of the message source rows before a pass overwrites them. Grid: ceil(CNT / 256) workgroups (a 2D
+// grid past 65535). src and dst must not overlap.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer S { uint src[]; };
+layout(std430, binding = 3) writeonly buffer D { uint dst[]; };
+#define CNT   p.u0.x
+#define S_OFF p.u0.y
+#define D_OFF p.u0.z
+void main() {
+    uint i = wg_index() * 256u + gl_LocalInvocationID.x;
+    if (i >= CNT)
+        return;
+    dst[D_OFF + i] = src[S_OFF + i];
+}

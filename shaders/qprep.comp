@@ -6,6 +6,8 @@
 //   LOG: v = v * (1 + ALPHA * log(max((pos + 1) / NFLOOR, 1)))   log scaling (full-attention layers), pos = st.pos
 // x[X_OFF + h * HD + i] for NH heads of HD values; the scale [NH][HD] at S_OFF (floats) of the constants buffer.
 // One workgroup per head; any HD (strided by 256). Also fits the relative-position bias's 16-d states (D13).
+// -DPF (qprep_pf, a prefill chunk): workgroup (tok, h) = tok * NH + h for tok < st.n, x row tok at X_OFF + tok * X_TS,
+// log scaling at pos = st.pos + tok; the same math per token as the decode kernel, so the same bits.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) buffer X { float x[]; };
@@ -19,13 +21,27 @@ layout(std430, binding = 3) readonly buffer N { float cn[]; };
 #define ALPHA  p.f0.y
 #define NFLOOR p.f0.z
 #define EPS    p.f0.w
+#ifdef PF
+#define X_TS   p.u1.y   // floats between the chunk's token rows of x
+#define POS    (st.pos + tok)
+#else
+#define POS    st.pos
+#endif
 shared float red[256];
 void main() {
     uint t = gl_LocalInvocationID.x;
+#ifdef PF
+    uint wg = wg_index();
+    uint tok = wg / NH, h = wg % NH;
+    if (tok >= st.n)
+        return;
+    uint base = X_OFF + tok * X_TS + h * HD, sb = S_OFF + h * HD;
+#else
     uint h = wg_index();
     if (h >= NH)
         return;
     uint base = X_OFF + h * HD, sb = S_OFF + h * HD;
+#endif
     float ss = 0.0;
     for (uint i = t; i < HD; i += 256u) {
         float v = x[base + i] * cn[sb + i];
@@ -40,7 +56,7 @@ void main() {
     }
     float f = min(THRESH / (sqrt(red[0]) + EPS), 1.0);
     if (LOGSC == 1u)
-        f *= 1.0 + ALPHA * log(max(float(st.pos + 1u) / NFLOOR, 1.0));
+        f *= 1.0 + ALPHA * log(max(float(POS + 1u) / NFLOOR, 1.0));
     for (uint i = t; i < HD; i += 256u)
         x[base + i] = x[base + i] * cn[sb + i] * f;
 }

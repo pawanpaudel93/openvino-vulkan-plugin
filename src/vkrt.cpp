@@ -127,6 +127,34 @@ const uint32_t kSpvBlockres[] = {
 const uint32_t kSpvMsgGate[] = {
 #include "msg_gate.spv.inc"
 };
+// Inkling-2 prefill chunk kernels: the per-token kernels above built with -DPF, and the chunk convs / copy
+const uint32_t kSpvQprepPf[] = {
+#include "qprep_pf.spv.inc"
+};
+const uint32_t kSpvRelbiasPf[] = {
+#include "relbias_pf.spv.inc"
+};
+const uint32_t kSpvKvstorePf[] = {
+#include "kvstore_pf.spv.inc"
+};
+const uint32_t kSpvRouterPf[] = {
+#include "router_pf.spv.inc"
+};
+const uint32_t kSpvBlockresPf[] = {
+#include "blockres_pf.spv.inc"
+};
+const uint32_t kSpvMsgGatePf[] = {
+#include "msg_gate_pf.spv.inc"
+};
+const uint32_t kSpvPfSconv[] = {
+#include "pf_sconv.spv.inc"
+};
+const uint32_t kSpvPfDynconv[] = {
+#include "pf_dynconv.spv.inc"
+};
+const uint32_t kSpvPfCopy[] = {
+#include "pf_copy.spv.inc"
+};
 // Inkling's routed experts (u4 asymmetric)
 const uint32_t kSpvMoeGateup[] = {
 #include "moe_gateup.spv.inc"
@@ -192,6 +220,16 @@ const Embedded kEmbedded[] = {
     {"relbias", kSpvRelbias, sizeof kSpvRelbias, 4},     {"attn_ink", kSpvAttnInk, sizeof kSpvAttnInk, 6},
     {"attn_split_ink", kSpvAttnSplitInk, sizeof kSpvAttnSplitInk, 5},
     {"attn_merge_ink", kSpvAttnMergeInk, sizeof kSpvAttnMergeInk, 3},
+    // Inkling-2 prefill chunk (a chunk of st.n tokens from st.pos)
+    {"qprep_pf", kSpvQprepPf, sizeof kSpvQprepPf, 2},
+    {"relbias_pf", kSpvRelbiasPf, sizeof kSpvRelbiasPf, 4},
+    {"kvstore_pf", kSpvKvstorePf, sizeof kSpvKvstorePf, 4},
+    {"router_pf", kSpvRouterPf, sizeof kSpvRouterPf, 3},
+    {"blockres_pf", kSpvBlockresPf, sizeof kSpvBlockresPf, 4},
+    {"msg_gate_pf", kSpvMsgGatePf, sizeof kSpvMsgGatePf, 4},
+    {"pf_sconv", kSpvPfSconv, sizeof kSpvPfSconv, 4},
+    {"pf_dynconv", kSpvPfDynconv, sizeof kSpvPfDynconv, 4},
+    {"pf_copy", kSpvPfCopy, sizeof kSpvPfCopy, 2},
     // Inkling MoE (decode): router buffer `uint ids[8]; float weights[8];`
     {"moe_gateup", kSpvMoeGateup, sizeof kSpvMoeGateup, 7}, {"moe_down", kSpvMoeDown, sizeof kSpvMoeDown, 6},
     // Inkling chunked prompt reading: routing plan, chunk experts, combine; split-K small matmuls
