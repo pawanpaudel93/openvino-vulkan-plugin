@@ -10,6 +10,13 @@
 //   2. softmax: invocation i < BQ keeps query i's running max and sum, rescales and turns its scores into weights;
 //   3. values: invocation (i, c) = (t / BK, t % BK) owns 8 output dims of query i, acc = acc * f_i + sum_j p_ij v_j.
 // Shared memory: q block 2048 floats + 256 scores + 256 per-row factors = 10 KiB. Needs HD % 8 == 0, 8 <= HD <= 256.
+//
+// pf_attn_ink (built from this source with -DINK, Inkling attention for a chunk; the plain build's SPIR-V does not
+// change), per query i at position pi = st.pos + i, the same math as attn_ink at pos = pi:
+// score = q.k * SCALE + bias[i][h][pi - key] (0 at distances >= REL), keys limited to the last WIN positions
+// (pi - key < WIN; WIN 0 = all of [0, pi]), and the per-token, per-head sink logit joining the softmax with a zero
+// value (row stats start at m = sink[i][h], l = 1, which also keeps a fully masked tile finite). RING 0 only: K/V of
+// position `key` live in slot key. A workgroup starts at its first query's window edge, aligned down to BK.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };     // [chunk][NH*HD] (normed, roped)
@@ -20,6 +27,12 @@ layout(std430, binding = 5) writeonly buffer O { float o[]; };    // [chunk][NH*
 #define NH    p.u0.y
 #define NKV   p.u0.z
 #define SCALE p.f0.x
+#ifdef INK
+layout(std430, binding = 6) readonly buffer BIAS { float bias[]; };  // [chunk][NH][REL] by distance pi - key
+layout(std430, binding = 7) readonly buffer SINK { float sink[]; };  // [chunk][NH]
+#define WIN   p.u1.y
+#define REL   p.u1.z
+#endif
 const float NEG = -1e30;
 shared float qs[2048];
 shared float ps[256];
@@ -45,19 +58,43 @@ void main() {
     // the last slot query i may read (rows past the chunk's end act as its last row and are not written)
     uint lim = st.pos + min(q0 + i, cnt - 1u);
     uint kend = st.pos + min(q0 + BQ, cnt) - 1u;  // the block's last slot
+#ifdef INK
+    uint qrow = min(q0 + i, cnt - 1u);              // query i's chunk row (bias); rows past the end act as the last
+    uint lo = WIN != 0u && lim + 1u > WIN ? lim + 1u - WIN : 0u;  // query i's first key
+    // the block's first key (its first query's window edge), aligned down to BK: uniform per workgroup
+    uint kbeg = WIN != 0u && st.pos + q0 + 1u > WIN ? ((st.pos + q0 + 1u - WIN) / BK) * BK : 0u;
+    float m = NEG, l = 0.0;
+    if (t < BQ) {                                   // row stats of row t start at its sink: exp(sink - m) = 1
+        m = sink[min(q0 + t, cnt - 1u) * NH + h];
+        l = 1.0;
+    }
+#else
     float m = NEG, l = 0.0;                        // row stats, used by invocations t < BQ (row t)
+#endif
     vec2 acc0 = vec2(0.0), acc1 = vec2(0.0), acc2 = vec2(0.0), acc3 = vec2(0.0);
+#ifdef INK
+    for (uint k0 = kbeg; k0 <= kend; k0 += BK) {
+        uint key = k0 + j;
+        float s = NEG;
+        if (key <= lim && key >= lo) {
+#else
     for (uint k0 = 0u; k0 <= kend; k0 += BK) {
         uint key = k0 + j;
         float s = NEG;
         if (key <= lim) {
+#endif
             uint kb = (key * NKV + kvh) * half_hd, qb = i * HD;
             float d = 0.0;
             for (uint jj = 0u; jj < half_hd; ++jj) {
                 vec2 kk = unpackHalf2x16(kc[kb + jj]);
                 d += qs[qb + 2u * jj] * kk.x + qs[qb + 2u * jj + 1u] * kk.y;
             }
+#ifdef INK
+            uint dist = lim - key;
+            s = d * SCALE + (dist < REL ? bias[(qrow * NH + h) * REL + dist] : 0.0);
+#else
             s = d * SCALE;
+#endif
         }
         ps[t] = s;
         barrier();

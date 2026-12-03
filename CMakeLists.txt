@@ -91,7 +91,7 @@ foreach(k ${INK_KERNELS})
 endforeach()
 # <k>_ink: Inkling attention (relative-position bias, sink, sliding window, KV ring), from the same sources with
 # -DINK; as for -DZP, the kernels above do not change
-set(INK_VARIANT_KERNELS attn attn_split attn_merge)
+set(INK_VARIANT_KERNELS attn attn_split attn_merge pf_attn)
 foreach(k ${INK_VARIANT_KERNELS})
     set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
     set(out ${SPV_DIR}/${k}_ink.spv.inc)

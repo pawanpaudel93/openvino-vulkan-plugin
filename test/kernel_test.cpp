@@ -1982,6 +1982,126 @@ void test_attn_ink(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t slot
     c.release_from(mark);
 }
 
+// pf_attn_ink (pf_attn.comp -DINK): Inkling attention for a chunk of `cnt` tokens at positions p0 .. p0 + cnt - 1 (the
+// buffers hold T rows), RING 0 (n_ctx slots, position = slot). Inputs as relbias_pf and sink_proj produce them: bias
+// [T][NH][REL] by distance, sink [T][NH]. Checked against a double reference written from HF (logits = q.k * scaling
+// + bias, sliding window pi - key < win, softmax over [logits, sink], sink dropped), then against attn_ink run once
+// per token on the same data (same math at pos = p0 + t; the largest difference is printed). Inputs come from their
+// own generator so the cases after these see the same random numbers as before.
+// sink_mode: 0 random in [-3, 3], 1 large (+30), 2 very negative (-1e4).
+void test_pf_attn_ink(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t p0, uint32_t T,
+                      uint32_t cnt, uint32_t win, uint32_t rel, int sink_mode = 0, bool vs_decode = true) {
+    const size_t mark = c.owned.size();
+    std::mt19937 g(p0 * 7919u + cnt * 131u + win * 17u + rel + hd + uint32_t(sink_mode) * 3u);
+    auto rf = [&](size_t n, float lo, float hi) {
+        std::uniform_real_distribution<float> d(lo, hi);
+        std::vector<float> v(n);
+        for (auto& x : v)
+            x = d(g);
+        return v;
+    };
+    const uint32_t qw = nh * hd, kw = nkv * hd;
+    auto q = rf(size_t(T) * qw, -1, 1);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<uint16_t> kc(size_t(n_ctx) * kw), vc(kc.size());
+    for (size_t i = 0; i < kc.size(); ++i)
+        kc[i] = f16::from_f32(nd(g) * 2.f), vc[i] = f16::from_f32(nd(g));
+    auto bias = rf(size_t(T) * nh * rel, -4.f, 4.f);
+    std::vector<float> sink(size_t(T) * nh);
+    {
+        auto r = rf(sink.size(), -3.f, 3.f);
+        for (size_t i = 0; i < sink.size(); ++i)
+            sink[i] = sink_mode == 1 ? 30.f : sink_mode == 2 ? -1e4f : r[i];
+    }
+    const float scale = 1.f / std::sqrt(float(hd));
+    auto o0 = rf(size_t(T) * qw, -1, 1);
+    const Buffer *bq = c.buf("q", q), *bk = c.buf("kc", kc), *bv = c.buf("vc", vc), *bo = c.buf("o", o0);
+    const Buffer *bb = c.buf("bias", bias), *bs = c.buf("sink", sink);
+    Params pr;
+    pr.u[0] = hd, pr.u[1] = nh, pr.u[2] = nkv, pr.u[5] = win, pr.u[6] = rel;
+    pr.f[0] = scale;
+    Dispatch d;
+    d.kernel = &c.dev.kernel("pf_attn_ink");
+    d.params = pr;
+    d.storage = {{bq}, {bk}, {bv}, {bo}, {bb}, {bs}};
+    const uint32_t bq_rows = 2048 / hd;
+    d.groups = nh * ((T + bq_rows - 1) / bq_rows);
+    c.run({d}, 0, p0, cnt);
+    std::vector<double> want;
+    double sink_mass = 0;
+    uint32_t masked_rows = 0;  // rows the window cuts (the case must cross the window edge when it claims to)
+    for (uint32_t t = 0; t < cnt; ++t) {
+        const uint32_t pi = p0 + t, lo = win && pi + 1 > win ? pi + 1 - win : 0;
+        masked_rows += lo > 0;
+        for (uint32_t h = 0; h < nh; ++h) {
+            const uint32_t kvh = h / (nh / nkv);
+            const double sk = sink[size_t(t) * nh + h];
+            std::vector<double> w(pi + 1 - lo);
+            double m = sk;
+            for (uint32_t key = lo; key <= pi; ++key) {
+                double acc = 0;
+                for (uint32_t i = 0; i < hd; ++i)
+                    acc += double(q[size_t(t) * qw + h * hd + i]) * f16::to_f32(kc[(size_t(key) * nkv + kvh) * hd + i]);
+                const uint32_t dist = pi - key;
+                const double b = dist < rel ? bias[(size_t(t) * nh + h) * rel + dist] : 0.0;
+                w[key - lo] = acc * scale + b;
+                m = std::max(m, w[key - lo]);
+            }
+            double sum = std::exp(sk - m);
+            const double se = sum;
+            for (auto& x : w)
+                sum += (x = std::exp(x - m));
+            sink_mass = std::max(sink_mass, se / sum);
+            for (uint32_t i = 0; i < hd; ++i) {
+                double acc = 0;
+                for (uint32_t key = lo; key <= pi; ++key)
+                    acc += w[key - lo] * f16::to_f32(vc[(size_t(key) * nkv + kvh) * hd + i]);
+                want.push_back(acc / sum);
+            }
+        }
+    }
+    if (sink_mode == 1 && sink_mass < 0.99) {
+        std::printf("  large-sink case: the sink took only %.3f of the mass\n", sink_mass);
+        ++failures;
+    }
+    const std::string name = "pf_attn_ink hd" + std::to_string(hd) + " " + std::to_string(nh) + "/" +
+                             std::to_string(nkv) + (win ? " win " + std::to_string(win) : std::string(" full")) +
+                             " rel " + std::to_string(rel) + " p0 " + std::to_string(p0) + " T" + std::to_string(T) +
+                             " n" + std::to_string(cnt) +
+                             (sink_mode == 1 ? " sink+30" : sink_mode == 2 ? " sink-1e4" : "");
+    std::printf("  %s: %u of %u rows window-cut\n", name.c_str(), masked_rows, cnt);
+    auto all = c.get<float>(bo, size_t(T) * qw);
+    std::vector<float> got(all.begin(), all.begin() + size_t(cnt) * qw);
+    report(name.c_str(), got, want, 1e-5);
+    check_untouched(name.c_str(), all, o0, cnt, T, qw);
+    if (vs_decode) {
+        // attn_ink at pos = p0 + t on token t's q, bias and sink rows (their own small buffers)
+        std::vector<double> dec;
+        for (uint32_t t = 0; t < cnt; ++t) {
+            const size_t m2 = c.owned.size();
+            const Buffer* tq = c.buf("tq", q.data() + size_t(t) * qw, size_t(qw) * 4);
+            const Buffer* tb = c.buf("tb", bias.data() + size_t(t) * nh * rel, size_t(nh) * rel * 4);
+            const Buffer* ts = c.buf("ts", sink.data() + size_t(t) * nh, size_t(nh) * 4);
+            const Buffer* to = c.buf("to", nullptr, size_t(qw) * 4);
+            Dispatch a;
+            a.kernel = &c.dev.kernel("attn_ink");
+            a.params = pr;  // u3/u4 (splits) unused by the single pass, u7 RING 0
+            a.storage = {{tq}, {bk}, {bv}, {to}, {tb}, {ts}};
+            a.groups = nh;
+            c.run({a}, 0, p0 + t);
+            for (float v : c.get<float>(to, qw))
+                dec.push_back(v);
+            c.release_from(m2);
+        }
+        double mx = 0;
+        for (size_t i = 0; i < dec.size(); ++i)
+            mx = std::max(mx, std::fabs(double(got[i]) - dec[i]));
+        std::printf("  %s vs attn_ink per token: max abs diff %.3g\n", name.c_str(), mx);
+        report((name + " vs attn_ink").c_str(), got, dec, 1e-5);
+    }
+    c.release_from(mark);
+}
+
 // ---- Inkling routed experts (moe_gateup.comp = D21, moe_down.comp = D22) against a CPU reference written from HF
 // modeling_inkling2_loop.py: Softcap 757 (tanh(v / cap) * cap), SoftcappedSwiGLU 771 (gate softcap x sigmoid(raw gate)
 // x up softcap; caps 4 and 25 from the config), Experts.forward 795-805 (per routed expert: gate/up, act, down_proj,
@@ -3249,6 +3369,34 @@ int main() {
                 test_attn_ink(c, 16, 4, 2, 128, pos, 0, 8, 4, false, single, 0, 0, 4.f);
                 test_attn_ink(c, 16, 4, 2, 6, pos, 6, 6, 4, true, single, 0, 0, 4.f);
             }
+        // pf_attn_ink (chunked prompt reading): the chunk kernel against a double reference and against attn_ink per
+        // token. Real shape (head_dim 128, 24/8 heads, 16 queries x 16 keys per tile): sliding window 1024 (rel 1024)
+        // with chunks at position 0, crossing the window edge, mid-cache and near n_ctx, partial chunks; full layers
+        // (rel 1024, bias 0 beyond); a window that is not a multiple of the 16-key tile; sinks.
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 0, 64, 64, 1024, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 0, 64, 1, 1024, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 1000, 64, 64, 1024, 1024);   // window edge at position 1024
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 900, 256, 256, 1024, 1024);  // T = 256 across the edge
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 1500, 64, 37, 1024, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 4096 - 50, 64, 50, 1024, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 4096 - 64, 64, 64, 1024, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 1203, 64, 45, 1000, 1000);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 0, 64, 64, 0, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 1000, 64, 64, 0, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 3000, 64, 37, 0, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 4096 - 50, 64, 50, 0, 1024);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 1500, 64, 64, 1024, 1024, 1);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 1500, 64, 64, 1024, 1024, 2);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 0, 64, 40, 0, 1024, 1);
+        test_pf_attn_ink(c, 128, 24, 8, 4096, 0, 64, 40, 0, 1024, 2);
+        // the tiny config (head_dim 16: 128 queries x 2 keys per tile): window 6 (rel 6), full (rel 8)
+        for (uint32_t p0 : {0u, 3u, 5u, 6u, 40u, 100u})
+            for (uint32_t n : {1u, 7u, 28u}) {
+                test_pf_attn_ink(c, 16, 4, 2, 128, p0, 128, n, 6, 6);
+                test_pf_attn_ink(c, 16, 4, 2, 128, p0, 128, n, 0, 8);
+            }
+        test_pf_attn_ink(c, 16, 4, 2, 384, 0, 256, 256, 6, 6);  // two query blocks
+        test_pf_attn_ink(c, 16, 4, 2, 384, 100, 256, 200, 0, 8, 2);
         // Inkling routed experts (D21 moe_gateup, D22 moe_down): u4 asymmetric, one group per row
         test_moe(c, {"moe tiny-model shape", 8, 32, 64, 0, 2, {3, 6}});
         test_moe(c, {"moe random experts", 16, 96, 256, 0, 8, {}, MoeZp::Mixed, 1.f, 1});

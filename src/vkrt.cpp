@@ -85,7 +85,8 @@ const uint32_t kSpvPfEmbedZp[] = {
 const uint32_t kSpvPfMmZp[] = {
 #include "pf_mm_zp.spv.inc"
 };
-// Inkling attention: relbias.comp, and attn / attn_split / attn_merge built with -DINK (bias, sink, window, KV ring)
+// Inkling attention: relbias.comp, and attn / attn_split / attn_merge / pf_attn built with -DINK (bias, sink,
+// window, KV ring)
 const uint32_t kSpvRelbias[] = {
 #include "relbias.spv.inc"
 };
@@ -97,6 +98,10 @@ const uint32_t kSpvAttnSplitInk[] = {
 };
 const uint32_t kSpvAttnMergeInk[] = {
 #include "attn_merge_ink.spv.inc"
+};
+// pf_attn built with -DINK: chunk attention with per-token bias and sink, sliding window (RING 0)
+const uint32_t kSpvPfAttnInk[] = {
+#include "pf_attn_ink.spv.inc"
 };
 
 // Inkling-2 kernels
@@ -230,6 +235,7 @@ const Embedded kEmbedded[] = {
     {"pf_sconv", kSpvPfSconv, sizeof kSpvPfSconv, 4},
     {"pf_dynconv", kSpvPfDynconv, sizeof kSpvPfDynconv, 4},
     {"pf_copy", kSpvPfCopy, sizeof kSpvPfCopy, 2},
+    {"pf_attn_ink", kSpvPfAttnInk, sizeof kSpvPfAttnInk, 6},
     // Inkling MoE (decode): router buffer `uint ids[8]; float weights[8];`
     {"moe_gateup", kSpvMoeGateup, sizeof kSpvMoeGateup, 7}, {"moe_down", kSpvMoeDown, sizeof kSpvMoeDown, 6},
     // Inkling chunked prompt reading: routing plan, chunk experts, combine; split-K small matmuls
