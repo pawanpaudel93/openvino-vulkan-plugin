@@ -1,0 +1,37 @@
+#version 450
+// The second pass of a split-K prefill linear layer (pf_mmk.comp with NSPLIT > 1): for t < st.n, r < ROWS
+//   v = ((P[0][t][r] + P[1][t][r]) + P[2][t][r]) + ..        the slice sums, added in slice order from 0.0
+//   v *= sc[SCALE_OFF + r] when SCALED (u8 weights: the row scale after the sum, as pf_mm)
+//   Y[t][r] (=|+=|swiglu) v                                   MODE 0 store, 1 add, 2 Y = swish(Y) * v
+// One invocation per output (fixed order, one writer): bit-identical runs. Grid: ceil(st.n * ROWS / 256) workgroups
+// (the host dispatches ceil(T * ROWS / 256) for a chunk buffer of T rows; invocations past st.n * ROWS do nothing).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer P { float part[]; };  // [NSPLIT][st.n][ROWS]
+layout(std430, binding = 3) readonly buffer S { float sc[]; };    // row scales (read only when SCALED)
+layout(std430, binding = 4) buffer Y { float y[]; };              // [chunk][ROWS]
+#define ROWS      p.u0.x
+#define NSPLIT    p.u0.y
+#define SCALE_OFF p.u0.z
+#define SCALED    p.u0.w
+#define MODE      p.u1.x
+void main() {
+    uint i = wg_index() * 256u + gl_LocalInvocationID.x;
+    uint total = st.n * ROWS;
+    if (i >= total)
+        return;
+    float v = 0.0;
+    for (uint s = 0u; s < NSPLIT; ++s)
+        v += part[s * total + i];
+    if (SCALED != 0u)
+        v *= sc[SCALE_OFF + i % ROWS];
+    if (MODE == 0u) {
+        y[i] = v;
+    } else if (MODE == 1u) {
+        y[i] += v;
+    } else {
+        float g = y[i];
+        // swish(g) = g * sigmoid(g); the clamp keeps exp() finite (as gateup.comp)
+        y[i] = g / (1.0 + exp(clamp(-g, -80.0, 80.0))) * v;
+    }
+}

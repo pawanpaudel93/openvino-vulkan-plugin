@@ -101,6 +101,26 @@ foreach(k ${INK_VARIANT_KERNELS})
         COMMENT "glslc -DINK ${k}.comp")
     list(APPEND SPV_INCS ${out})
 endforeach()
+# Inkling chunked prompt reading (new sources): the MoE pipeline pf_route -> pf_moe (gate, up, down) -> pf_moe_combine,
+# and the split-K small matmuls pf_mmk (u8 / u4 asymmetric) + pf_mmk_sum; pf_mm_f32 is pf_mmk.comp with -DF32W
+set(CHUNK_KERNELS pf_route pf_moe pf_moe_combine pf_mmk pf_mmk_sum)
+foreach(k ${CHUNK_KERNELS})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
+    set(out ${SPV_DIR}/${k}.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
+        DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/q4.glsl
+        COMMENT "glslc ${k}.comp")
+    list(APPEND SPV_INCS ${out})
+endforeach()
+set(out ${SPV_DIR}/pf_mm_f32.spv.inc)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DF32W -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out}
+            ${CMAKE_SOURCE_DIR}/shaders/pf_mmk.comp
+    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/pf_mmk.comp ${CMAKE_SOURCE_DIR}/shaders/common.glsl
+            ${CMAKE_SOURCE_DIR}/shaders/q4.glsl
+    COMMENT "glslc -DF32W pf_mmk.comp")
+list(APPEND SPV_INCS ${out})
 add_custom_target(kernels DEPENDS ${SPV_INCS})
 
 add_library(vkrt STATIC src/vkrt.cpp)

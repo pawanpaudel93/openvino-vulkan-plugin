@@ -1,0 +1,126 @@
+#version 450
+// The routing plan of a prefill chunk's MoE (Inkling chunked prompt reading), built on the GPU in one workgroup from
+// the router's per-token picks, for pf_moe.comp and pf_moe_combine.comp. No atomics: every value has one writer and a
+// fixed computation, so the plan is the same bits on every run.
+// Input: router_pf's output, one `uint ids[8]; float weights[8];` record per token: ro[RO_OFF + t * 16 + k] = id,
+// ro[RO_OFF + t * 16 + 8 + k] = weight bits, t < st.n, k < K. An id >= E (HF's skipped slot) is no pick; a repeated id
+// of a token counts once (its first slot; the router never repeats one).
+// Output (uint plan[], offsets in words; the host sizes the regions for the chunk buffer's T rows):
+//   plan[0 .. E]                  starts[e] = sum of counts of experts < e (gathered row offset), plan[E] = the total
+//   plan[TILE_OFF + s], s < S     tiles of BN = 32 gathered rows: expert by expert, (e << 16) | tok0 for tok0 = 0, 32,
+//                                 .. < count[e]; the rest DEAD = 0xFFFFFFFF. S >= ceil(T K / 32) + E always suffices
+//                                 (sum over experts of ceil(count / 32) <= T K / 32 + E); a plan never holds more
+//                                 than S tiles (any beyond are dropped: a host bug, never a routing)
+//   plan[GATHER_OFF + g]          the token of gathered row g: expert by expert, tokens ascending; rows g >= the total
+//                                 up to st.n * K hold 0
+//   plan[WROW_OFF + g]            its routing weight (the router's f32 bits); 0 past the total
+//   plan[INV_OFF + t * K + k]     the gathered row of token t's pick k, DEAD for no pick
+// E <= 128, K <= 8, st.n <= 512 (the per-token expert masks live in shared memory: 512 x 4 words = 8 KiB).
+// Work: 256 invocations; experts e < E each take two halves of the tokens (invocations e and 128 + e), counting and
+// then placing their picks by walking the masks in token order.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer R { uint ro[]; };
+layout(std430, binding = 3) writeonly buffer P { uint plan[]; };
+#define E          p.u0.x
+#define K          p.u0.y
+#define SLOTS      p.u0.z
+#define RO_OFF     p.u0.w
+#define TILE_OFF   p.u1.x
+#define GATHER_OFF p.u1.y
+#define WROW_OFF   p.u1.z
+#define INV_OFF    p.u1.w
+const uint DEAD = 0xFFFFFFFFu;
+const uint BN = 32u;
+const uint TMAX = 512u;
+shared uint mask_s[TMAX * 4u];   // bit e of token t's words: t picked expert e
+shared uint cnt_s[256];          // [half][expert] pick counts (half 0: tokens < split, half 1: the rest)
+shared uint start_s[129];        // starts[e], starts[E] = total
+shared uint tile_s[129];         // first slot of expert e's tiles, tile_s[E] = the tile total
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint n = min(st.n, TMAX);
+    // 1. each token's picks as a 128-bit mask (four scalars: no runtime-indexed private array); no-picks to DEAD
+    for (uint tt = t; tt < TMAX; tt += 256u) {
+        uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+        if (tt < n) {
+            for (uint k = 0u; k < K; ++k) {
+                uint id = ro[RO_OFF + tt * 16u + k];
+                uint wd = id >> 5u, bit = 1u << (id & 31u);
+                uint have = wd == 0u ? m0 : wd == 1u ? m1 : wd == 2u ? m2 : m3;
+                if (id < E && (have & bit) == 0u) {
+                    if (wd == 0u) m0 |= bit;
+                    else if (wd == 1u) m1 |= bit;
+                    else if (wd == 2u) m2 |= bit;
+                    else m3 |= bit;
+                } else {
+                    plan[INV_OFF + tt * K + k] = DEAD;
+                }
+            }
+        }
+        mask_s[tt * 4u + 0u] = m0;
+        mask_s[tt * 4u + 1u] = m1;
+        mask_s[tt * 4u + 2u] = m2;
+        mask_s[tt * 4u + 3u] = m3;
+    }
+    barrier();
+    // 2. counts: invocation h * 128 + e counts expert e's picks in token half h
+    uint e = t % 128u, h = t / 128u;
+    uint split = (n + 1u) / 2u;
+    uint t_beg = h == 0u ? 0u : split, t_end = h == 0u ? split : n;
+    uint wd = e >> 5u, bit = 1u << (e & 31u);
+    uint c = 0u;
+    if (e < E) {
+        for (uint tt = t_beg; tt < t_end; ++tt)
+            c += (mask_s[tt * 4u + wd] & bit) != 0u ? 1u : 0u;
+    }
+    cnt_s[t] = c;
+    barrier();
+    // 3. prefix sums over the experts (one invocation, E steps)
+    if (t == 0u) {
+        uint rows = 0u, tiles = 0u;
+        for (uint i = 0u; i < E; ++i) {
+            start_s[i] = rows;
+            tile_s[i] = tiles;
+            uint ci = cnt_s[i] + cnt_s[128u + i];
+            rows += ci;
+            tiles += (ci + BN - 1u) / BN;
+        }
+        start_s[E] = rows;
+        tile_s[E] = tiles;
+    }
+    barrier();
+    // 4. placement: expert e's picks in token order, half 1 after half 0's count
+    if (e < E) {
+        uint g = start_s[e] + (h == 0u ? 0u : cnt_s[e]);
+        for (uint tt = t_beg; tt < t_end; ++tt) {
+            if ((mask_s[tt * 4u + wd] & bit) != 0u) {
+                uint kk = K;  // the first slot of token tt that picked e
+                for (uint k = 0u; k < K; ++k)
+                    kk = kk == K && ro[RO_OFF + tt * 16u + k] == e ? k : kk;
+                plan[GATHER_OFF + g] = tt;
+                plan[WROW_OFF + g] = ro[RO_OFF + tt * 16u + 8u + kk];
+                plan[INV_OFF + tt * K + kk] = g;
+                ++g;
+            }
+        }
+        // the expert's tiles (halves take alternate ones), and its start
+        uint ne = (cnt_s[e] + cnt_s[128u + e] + BN - 1u) / BN;
+        for (uint j = h; j < ne; j += 2u) {
+            uint s = tile_s[e] + j;
+            if (s < SLOTS)
+                plan[TILE_OFF + s] = (e << 16u) | (j * BN);
+        }
+        if (h == 0u)
+            plan[e] = start_s[e];
+    }
+    if (t == 0u)
+        plan[E] = start_s[E];
+    for (uint s = tile_s[E] + t; s < SLOTS; s += 256u)
+        plan[TILE_OFF + s] = DEAD;
+    for (uint g = start_s[E] + t; g < n * K; g += 256u) {
+        plan[GATHER_OFF + g] = 0u;
+        plan[WROW_OFF + g] = 0u;
+    }
+}

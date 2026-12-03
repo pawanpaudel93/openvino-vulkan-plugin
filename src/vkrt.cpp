@@ -134,6 +134,25 @@ const uint32_t kSpvMoeGateup[] = {
 const uint32_t kSpvMoeDown[] = {
 #include "moe_down.spv.inc"
 };
+// Inkling chunked prompt reading: the MoE pipeline and the split-K small matmuls
+const uint32_t kSpvPfRoute[] = {
+#include "pf_route.spv.inc"
+};
+const uint32_t kSpvPfMoe[] = {
+#include "pf_moe.spv.inc"
+};
+const uint32_t kSpvPfMoeCombine[] = {
+#include "pf_moe_combine.spv.inc"
+};
+const uint32_t kSpvPfMmk[] = {
+#include "pf_mmk.spv.inc"
+};
+const uint32_t kSpvPfMmkSum[] = {
+#include "pf_mmk_sum.spv.inc"
+};
+const uint32_t kSpvPfMmF32[] = {
+#include "pf_mm_f32.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -175,6 +194,11 @@ const Embedded kEmbedded[] = {
     {"attn_merge_ink", kSpvAttnMergeInk, sizeof kSpvAttnMergeInk, 3},
     // Inkling MoE (decode): router buffer `uint ids[8]; float weights[8];`
     {"moe_gateup", kSpvMoeGateup, sizeof kSpvMoeGateup, 7}, {"moe_down", kSpvMoeDown, sizeof kSpvMoeDown, 6},
+    // Inkling chunked prompt reading: routing plan, chunk experts, combine; split-K small matmuls
+    {"pf_route", kSpvPfRoute, sizeof kSpvPfRoute, 2},    {"pf_moe", kSpvPfMoe, sizeof kSpvPfMoe, 6},
+    {"pf_moe_combine", kSpvPfMoeCombine, sizeof kSpvPfMoeCombine, 3},
+    {"pf_mmk", kSpvPfMmk, sizeof kSpvPfMmk, 5},          {"pf_mmk_sum", kSpvPfMmkSum, sizeof kSpvPfMmkSum, 3},
+    {"pf_mm_f32", kSpvPfMmF32, sizeof kSpvPfMmF32, 3},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

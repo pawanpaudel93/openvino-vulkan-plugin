@@ -2212,6 +2212,363 @@ void test_moe(Ctx& c, const MoeCase& mc) {
     }
 }
 
+
+// ---- Inkling chunked prompt reading (Stage 2)
+
+// bit compare of two runs (the kernels have one writer per output and fixed sum orders)
+template <class T>
+void check_rerun(const std::string& name, const std::vector<T>& a, const std::vector<T>& b) {
+    const bool same = a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+    std::printf("%-28s rerun %s\n", name.c_str(), same ? "BIT-IDENTICAL" : "DIFFERS");
+    if (!same)
+        ++failures;
+}
+
+// pf_mmk / pf_mm_f32 tiles as CMakeLists.txt builds them (pf_mmk.comp's default TM 4, TN 4: 64 rows x 64 tokens)
+constexpr uint32_t kMmkBM = 64, kMmkBN = 64;
+
+// Split-K prefill linear layer (pf_mmk.comp; -DF32W pf_mm_f32): Y[t][r] (=|+=|swiglu) sum_c W[r][c] X[t][c] over a
+// chunk buffer of T rows of which cnt are live, the input split into slices of kc columns (NSPLIT = ceil(in / kc),
+// pf_mmk_sum.comp adds the slices when NSPLIT > 1), against a double reference; rows >= cnt untouched; a second run
+// bit-identical. NSPLIT == 1 with u8 / u4 weights is also compared bit for bit with pf_mm_zp (the same tile and order).
+void test_pf_mmk(Ctx& c, bool f32w, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group,
+                 uint32_t kc, uint32_t mode) {
+    const uint32_t ns = (in + kc - 1) / kc, w_off = 5;
+    ZWeight zw;
+    std::vector<float> wf;
+    ScaleZp sz;
+    uint32_t soff = 0;
+    if (f32w) {
+        wf = randf(w_off + size_t(rows) * in, -0.1f, 0.1f);
+    } else {
+        zw = make_zweight(rows, in, group);
+        soff = sz.add(zw, 7);
+    }
+    auto x = randf(size_t(T) * in);
+    auto y0 = randf(size_t(T) * rows, -2, 2);
+    const Buffer *bx = c.buf("x", x), *by = c.buf("y", y0);
+    const Buffer* bp = c.buf("partials", nullptr, std::max<size_t>(4, size_t(ns) * cnt * rows * 4));
+    const Buffer *bw = f32w ? c.buf("w", wf) : c.buf("w", zw.bytes), *bs = f32w ? nullptr : c.buf("s", sz.sc);
+    const Buffer* bz = f32w ? nullptr : c.buf("z", sz.zp_words());
+    const Buffer* bdummy = c.buf("noscale", nullptr, 16);
+    Dispatch d;
+    d.kernel = &c.dev.kernel(f32w ? "pf_mm_f32" : "pf_mmk");
+    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = kc, d.params.u[3] = f32w ? w_off : soff;
+    d.params.u[4] = mode, d.params.u[5] = group, d.params.u[6] = ns;
+    const Buffer* out = ns > 1 ? bp : by;
+    d.storage = f32w ? std::vector<Range>{{bx}, {bw}, {out}} : std::vector<Range>{{bx}, {bw}, {bs}, {out}, {bz}};
+    d.groups = (rows + kMmkBM - 1) / kMmkBM * ns * ((T + kMmkBN - 1) / kMmkBN);
+    std::vector<Dispatch> ds{d};
+    if (ns > 1) {
+        Dispatch s;
+        s.kernel = &c.dev.kernel("pf_mmk_sum");
+        s.params.u[0] = rows, s.params.u[1] = ns, s.params.u[2] = soff, s.params.u[3] = (!f32w && group == 0) ? 1 : 0;
+        s.params.u[4] = mode;
+        s.storage = {{bp}, {f32w ? bdummy : bs}, {by}};
+        s.groups = (T * rows + 255) / 256;
+        ds.push_back(s);
+    }
+    c.run(ds, 0, 0, cnt);
+    auto all = c.get<float>(by, size_t(T) * rows);
+    std::vector<float> got(all.begin(), all.begin() + size_t(cnt) * rows);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < cnt; ++t)
+        for (uint32_t r = 0; r < rows; ++r) {
+            double v = 0;
+            if (f32w)
+                for (uint32_t k = 0; k < in; ++k)
+                    v += double(wf[w_off + size_t(r) * in + k]) * x[size_t(t) * in + k];
+            else
+                v = ref_zdot(zw, r, x.data() + size_t(t) * in);
+            const double y = y0[size_t(t) * rows + r];
+            want.push_back(mode == 0 ? v : mode == 1 ? y + v : y / (1.0 + std::exp(-y)) * v);
+        }
+    const std::string name = std::string(f32w ? "pf_mm_f32 " : group ? "pf_mmk u4 g" + std::to_string(group) + " "
+                                                                     : "pf_mmk u8 ") +
+                             std::to_string(in) + "->" + std::to_string(rows) + " T" + std::to_string(T) + " n" +
+                             std::to_string(cnt) + " KC" + std::to_string(kc) + "x" + std::to_string(ns) +
+                             (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
+    report(name.c_str(), got, want, 1e-5);
+    check_untouched(name.c_str(), all, y0, cnt, T, rows);
+    c.dev.upload(*by, 0, y0.data(), y0.size() * 4);
+    c.run(ds, 0, 0, cnt);
+    check_rerun(name, all, c.get<float>(by, size_t(T) * rows));
+    if (!f32w && ns == 1) {  // the same tile and sum order as pf_mm_zp: the same bits
+        c.dev.upload(*by, 0, y0.data(), y0.size() * 4);
+        Dispatch b;
+        b.kernel = &c.dev.kernel("pf_mm_zp");
+        b.params.u[0] = in, b.params.u[1] = rows, b.params.u[3] = soff, b.params.u[4] = mode, b.params.u[5] = group;
+        b.storage = {{bx}, {bw}, {bs}, {by}, {bz}};
+        b.groups = (rows + 63) / 64 * ((T + 63) / 64);
+        c.run({b}, 0, 0, cnt);
+        auto base = c.get<float>(by, size_t(T) * rows);
+        const bool same = std::memcmp(base.data(), all.data(), all.size() * 4) == 0;
+        std::printf("%-28s vs pf_mm_zp %s\n", name.c_str(), same ? "BIT-IDENTICAL" : "DIFFERS");
+        if (!same)
+            ++failures;
+    }
+}
+
+// ---- the chunk MoE pipeline: pf_route -> pf_moe gate (MODE 0) -> up (MODE 3) -> down -> pf_moe_combine
+enum class RouteKind { Random, Same8, Zipf, Half, Skip };
+const char* route_name(RouteKind k) {
+    return k == RouteKind::Random ? "random" : k == RouteKind::Same8 ? "same8" : k == RouteKind::Zipf ? "zipf"
+         : k == RouteKind::Half ? "upper half empty" : "skipped ids";
+}
+
+// router_pf's output for n tokens: records of `uint ids[8]; float weights[8];` (slots >= K: id 0, weight 1e30)
+std::vector<uint32_t> make_routes(RouteKind kind, uint32_t n, uint32_t E, uint32_t K) {
+    std::vector<uint32_t> ro(size_t(n) * 16, 0u);
+    std::vector<double> zw(E);
+    double zs = 0;
+    for (uint32_t e = 0; e < E; ++e)
+        zs += zw[e] = 1.0 / std::pow(e + 1.0, 1.2);
+    std::uniform_real_distribution<double> u01(0, 1);
+    std::vector<uint32_t> same(E);
+    for (uint32_t e = 0; e < E; ++e)
+        same[e] = e;
+    std::shuffle(same.begin(), same.end(), rng);
+    same.resize(K);
+    for (uint32_t t = 0; t < n; ++t) {
+        std::vector<uint32_t> pick;
+        if (kind == RouteKind::Same8) {
+            pick = same;
+            std::shuffle(pick.begin(), pick.end(), rng);  // the same experts in another slot order
+        }
+        while (pick.size() < K) {
+            uint32_t e;
+            if (kind == RouteKind::Zipf) {
+                double v = u01(rng) * zs;
+                e = 0;
+                while (e + 1 < E && (v -= zw[e]) > 0)
+                    ++e;
+            } else {
+                e = uint32_t(rng() % (kind == RouteKind::Half ? E / 2 : E));
+            }
+            if (std::find(pick.begin(), pick.end(), e) == pick.end())
+                pick.push_back(e);
+        }
+        if (kind == RouteKind::Skip && t % 3 == 0)
+            pick[t % K] = E;  // HF's skipped `num_experts` slot: no pick
+        if (kind == RouteKind::Skip && t % 5 == 1)
+            pick[(t + 1) % K] = E + 7;
+        auto w = randf(K, 0.05f, 2.f);
+        for (uint32_t k = 0; k < 8; ++k) {
+            ro[size_t(t) * 16 + k] = k < K ? pick[k] : 0u;
+            const float wk = k < K ? w[k] : 1e30f;
+            std::memcpy(&ro[size_t(t) * 16 + 8 + k], &wk, 4);
+        }
+    }
+    return ro;
+}
+
+// the plan pf_route.comp writes (its header is the spec), for n tokens; regions sized for T rows
+struct MoePlan {
+    uint32_t S, tile_off, gather_off, wrow_off, inv_off, words;
+    std::vector<uint32_t> p;
+};
+MoePlan cpu_plan(const std::vector<uint32_t>& ro, uint32_t n, uint32_t T, uint32_t E, uint32_t K) {
+    MoePlan m;
+    m.S = (T * K + 31) / 32 + E;
+    m.tile_off = E + 1, m.gather_off = m.tile_off + m.S, m.wrow_off = m.gather_off + T * K;
+    m.inv_off = m.wrow_off + T * K, m.words = m.inv_off + T * K;
+    m.p.assign(m.words, 0u);
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> lists(E);
+    for (uint32_t t = 0; t < n; ++t)
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t id = ro[size_t(t) * 16 + k];
+            m.p[m.inv_off + t * K + k] = 0xFFFFFFFFu;
+            if (id >= E)
+                continue;
+            bool dup = false;
+            for (auto& q : lists[id])
+                dup |= q.first == t;
+            if (!dup)
+                lists[id].push_back({t, k});
+        }
+    uint32_t g = 0, tiles = 0;
+    for (uint32_t e = 0; e < E; ++e) {
+        m.p[e] = g;
+        for (auto& q : lists[e]) {
+            m.p[m.gather_off + g] = q.first;
+            m.p[m.wrow_off + g] = ro[size_t(q.first) * 16 + 8 + q.second];
+            m.p[m.inv_off + q.first * K + q.second] = g;
+            ++g;
+        }
+        for (uint32_t j = 0; j < lists[e].size(); j += 32)
+            if (tiles < m.S)
+                m.p[m.tile_off + tiles++] = (e << 16) | j;
+    }
+    m.p[E] = g;
+    for (uint32_t s = tiles; s < m.S; ++s)
+        m.p[m.tile_off + s] = 0xFFFFFFFFu;
+    return m;
+}
+
+struct ChunkMoeCase {
+    const char* name;
+    uint32_t E, I, H, K, T, n;
+    RouteKind kind;
+    uint32_t ref_every = 1;  // CPU double reference on tokens t % ref_every == 0 (and the last); the per-token GPU
+                             // comparison covers every token
+    uint32_t mode = 0;       // combine: 0 store, 1 add
+};
+
+void test_chunk_moe(Ctx& c, const ChunkMoeCase& mc) {
+    const uint32_t E = mc.E, I = mc.I, H = mc.H, K = mc.K, T = mc.T, n = mc.n;
+    const std::string tag = std::string("chunk moe ") + mc.name + " E" + std::to_string(E) + " I" + std::to_string(I) +
+                            " H" + std::to_string(H) + " K" + std::to_string(K) + " T" + std::to_string(T) + " n" +
+                            std::to_string(n) + " " + route_name(mc.kind) + (mc.mode ? " +=" : "");
+    MoeW gate = make_moew(E, I, H, 0, MoeZp::Mixed), up = make_moew(E, I, H, 0, MoeZp::Mixed),
+         down = make_moew(E, H, I, 0, MoeZp::Mixed);
+    if (gate.bytes.size() > c.dev.max_binding()) {
+        std::printf("SKIP %s: one expert tensor is %.1f MiB, the device binds at most %.1f MiB\n", tag.c_str(),
+                    gate.bytes.size() / 1048576.0, c.dev.max_binding() / 1048576.0);
+        return;
+    }
+    const size_t mark = c.owned.size();
+    ScaleZp sz;
+    const uint32_t soff_g = add_moe_sz(sz, gate, 5), soff_u = add_moe_sz(sz, up, 3), soff_d = add_moe_sz(sz, down, 7);
+    auto x = randf(size_t(T) * H);
+    auto ro = make_routes(mc.kind, n, E, K);
+    MoePlan mp = cpu_plan(ro, n, T, E, K);
+    std::vector<uint32_t> ro_pad(ro);
+    ro_pad.resize(size_t(T) * 16, 0u);
+    const Buffer *bx = c.buf("x", x), *bwg = c.buf("wg", gate.bytes), *bwu = c.buf("wu", up.bytes),
+                 *bwd = c.buf("wd", down.bytes), *bs = c.buf("s", sz.sc), *bz = c.buf("z", sz.zp_words()),
+                 *bro = c.buf("ro", ro_pad), *bplan = c.buf("plan", nullptr, size_t(mp.words) * 4),
+                 *bh = c.buf("h", nullptr, size_t(T) * K * I * 4), *bd = c.buf("d", nullptr, size_t(T) * K * H * 4);
+    auto y0 = randf(size_t(T) * H, -2, 2);
+    const Buffer* by = c.buf("y", y0);
+    const uint32_t S = mp.S;
+    Dispatch rt;
+    rt.kernel = &c.dev.kernel("pf_route");
+    rt.params.u[0] = E, rt.params.u[1] = K, rt.params.u[2] = S, rt.params.u[3] = 0;
+    rt.params.u[4] = mp.tile_off, rt.params.u[5] = mp.gather_off, rt.params.u[6] = mp.wrow_off, rt.params.u[7] = mp.inv_off;
+    rt.storage = {{bro}, {bplan}};
+    rt.groups = 1;
+    auto moe = [&](const Buffer* in, const Buffer* w, uint32_t soff, const Buffer* out, uint32_t cols, uint32_t rows,
+                   uint32_t mode, bool gather) {
+        Dispatch d;
+        d.kernel = &c.dev.kernel("pf_moe");
+        d.params.u[0] = cols, d.params.u[1] = rows, d.params.u[2] = mp.tile_off, d.params.u[3] = soff;
+        d.params.u[4] = mode, d.params.u[5] = cols, d.params.u[6] = mp.wrow_off, d.params.u[7] = gather ? mp.gather_off : 0;
+        d.params.u[8] = S, d.params.f[0] = 4.f, d.params.f[1] = 25.f;
+        d.storage = {{in}, {w}, {bs}, {out}, {bz}, {bplan}};
+        d.groups = (rows + 127) / 128 * S;
+        return d;
+    };
+    Dispatch cb;
+    cb.kernel = &c.dev.kernel("pf_moe_combine");
+    cb.params.u[0] = H, cb.params.u[1] = K, cb.params.u[2] = mp.inv_off, cb.params.u[3] = 0, cb.params.u[4] = mc.mode;
+    cb.storage = {{bd}, {bplan}, {by}};
+    cb.groups = (T * H / 4 + 255) / 256;
+    const std::vector<Dispatch> ds{rt, moe(bx, bwg, soff_g, bh, H, I, 0, true), moe(bx, bwu, soff_u, bh, H, I, 3, true),
+                                   moe(bh, bwd, soff_d, bd, I, H, 0, false), cb};
+    c.run(ds, 0, 0, n);
+    auto plan = c.get<uint32_t>(bplan, mp.words);
+    auto out = c.get<float>(by, size_t(T) * H);
+    // the plan, exactly (regions as far as n tokens fill them)
+    {
+        size_t bad = 0, first = 0;
+        auto cmp = [&](uint32_t from, uint32_t len) {
+            for (uint32_t i = from; i < from + len; ++i)
+                if (plan[i] != mp.p[i] && bad++ == 0)
+                    first = i;
+        };
+        cmp(0, E + 1), cmp(mp.tile_off, S), cmp(mp.gather_off, n * K), cmp(mp.wrow_off, n * K), cmp(mp.inv_off, n * K);
+        uint32_t live = 0;
+        while (live < S && mp.p[mp.tile_off + live] != 0xFFFFFFFFu)
+            ++live;
+        std::printf("%-28s plan %s (%u rows, %u of %u slots live)", ("pf_route " + std::string(mc.name)).c_str(),
+                    bad ? "DIFFERS" : "EXACT", mp.p[E], live, S);
+        if (bad)
+            std::printf(": %zu words, first at %zu (got %u want %u)", bad, first, plan[first], mp.p[first]);
+        std::printf("  [%s]\n", tag.c_str());
+        if (bad)
+            ++failures;
+    }
+    // vs the CPU (double; HF order: down_proj of the activation, x routing weight, summed over the picks)
+    std::vector<float> got;
+    std::vector<double> want;
+    std::vector<float> a32(I);
+    for (uint32_t t = 0; t < n; ++t) {
+        if (t % mc.ref_every != 0 && t + 1 != n)
+            continue;
+        std::vector<double> acc(H, 0.0);
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t e = ro[size_t(t) * 16 + k];
+            if (e >= E || mp.p[mp.inv_off + t * K + k] == 0xFFFFFFFFu)
+                continue;
+            float wk;
+            std::memcpy(&wk, &ro[size_t(t) * 16 + 8 + k], 4);
+            for (uint32_t i = 0; i < I; ++i)
+                a32[i] = float(ref_act(gate.dot(e, i, x.data() + size_t(t) * H), up.dot(e, i, x.data() + size_t(t) * H)));
+            for (uint32_t r = 0; r < H; ++r)
+                acc[r] += down.dot(e, r, a32.data()) * wk;
+        }
+        for (uint32_t r = 0; r < H; ++r) {
+            got.push_back(out[size_t(t) * H + r]);
+            want.push_back((mc.mode ? y0[size_t(t) * H + r] : 0.0) + acc[r]);
+        }
+    }
+    report(("chunk moe vs CPU " + std::string(mc.name)).c_str(), got, want, 1e-5);
+    check_untouched(tag.c_str(), out, y0, n, T, H);
+    // vs the decode kernels token by token (moe_gateup + moe_down, each token's record and input bound by range)
+    {
+        const VkDeviceSize al = c.dev.storage_align();
+        auto up_to = [&](VkDeviceSize v) { return (v + al - 1) / al * al; };
+        const VkDeviceSize rs = up_to(64), xs = up_to(VkDeviceSize(H) * 4), hs = up_to(VkDeviceSize(K) * I * 4);
+        std::vector<uint8_t> rbytes(rs * n, 0), xbytes(xs * n, 0);
+        for (uint32_t t = 0; t < n; ++t) {
+            std::memcpy(&rbytes[rs * t], &ro[size_t(t) * 16], 64);
+            std::memcpy(&xbytes[xs * t], &x[size_t(t) * H], size_t(H) * 4);
+        }
+        const Buffer *brr = c.buf("routes spaced", rbytes), *bxx = c.buf("x spaced", xbytes),
+                     *bhh = c.buf("h per token", nullptr, hs * n), *byy = c.buf("y per token", y0);
+        std::vector<Dispatch> dd;
+        for (uint32_t t = 0; t < n; ++t) {
+            Dispatch gu;
+            gu.kernel = &c.dev.kernel("moe_gateup");
+            gu.params.u[0] = H, gu.params.u[1] = I, gu.params.u[2] = soff_g, gu.params.u[3] = soff_u;
+            gu.params.u[4] = H, gu.params.u[5] = E, gu.params.u[6] = K;
+            gu.params.f[0] = 4.f, gu.params.f[1] = 25.f;
+            gu.storage = {{bxx, xs * t, VkDeviceSize(H) * 4}, {bwg}, {bwu}, {bs}, {bz}, {brr, rs * t, 64},
+                          {bhh, hs * t, VkDeviceSize(K) * I * 4}};
+            gu.groups = (K * I + 7) / 8;
+            Dispatch dn;
+            dn.kernel = &c.dev.kernel("moe_down");
+            dn.params.u[0] = I, dn.params.u[1] = H, dn.params.u[2] = t * H, dn.params.u[3] = soff_d;
+            dn.params.u[4] = mc.mode, dn.params.u[5] = I, dn.params.u[6] = E, dn.params.u[7] = K;
+            dn.storage = {{bhh, hs * t, VkDeviceSize(K) * I * 4}, {bwd}, {bs}, {bz}, {brr, rs * t, 64}, {byy}};
+            dn.groups = (H + 7) / 8;
+            dd.push_back(gu), dd.push_back(dn);
+        }
+        c.run(dd, 0, 0);
+        auto per = c.get<float>(byy, size_t(n) * H);
+        double max_abs = 0, max_ref = 0;
+        size_t same = 0;
+        for (size_t i = 0; i < per.size(); ++i) {
+            max_abs = std::max(max_abs, std::fabs(double(per[i]) - out[i]));
+            max_ref = std::max(max_ref, std::fabs(double(per[i])));
+            same += per[i] == out[i];
+        }
+        const bool ok = max_abs <= 1e-5 * std::max(1.0, max_ref) && std::isfinite(max_abs);
+        std::printf("%-28s n=%-7zu max|ref|=%-10.4g max abs err=%-10.3g (rel %.3g, %zu bit-equal) %s\n",
+                    ("chunk moe vs per-token " + std::string(mc.name)).c_str(), per.size(), max_ref, max_abs,
+                    max_abs / std::max(max_ref, 1e-30), same, ok ? "OK" : "FAIL");
+        if (!ok)
+            ++failures;
+    }
+    // a second run: the same bits (plan and output)
+    c.dev.upload(*by, 0, y0.data(), y0.size() * 4);
+    c.dev.fill_zero(*bplan);
+    c.run(ds, 0, 0, n);
+    check_rerun("chunk moe plan " + std::string(mc.name), plan, c.get<uint32_t>(bplan, mp.words));
+    check_rerun("chunk moe out " + std::string(mc.name), out, c.get<float>(by, size_t(T) * H));
+    c.release_from(mark);
+}
+
 }  // namespace
 
 int main() {
@@ -2471,6 +2828,40 @@ int main() {
         // in 128 MiB (96: 121.5 MiB per tensor), timed
         test_moe(c, {"moe full size", 128, 1152, 2304, 0, 8, {}, MoeZp::Mixed, 1.f, 1, true});
         test_moe(c, {"moe real rows", 96, 1152, 2304, 0, 8, {}, MoeZp::Mixed, 1.f, 1, true});
+        // Inkling chunked prompt reading (Stage 2): split-K small matmuls (pf_mmk u8 / u4, pf_mm_f32) at the real shapes
+        // (sink 24, dynamic conv 32, message down 64 x 4608, relative bias 384, router f32 128, message gates f32
+        // 4608 x 64) and edges (a partial last slice, n 1, odd rows, NSPLIT 1 = pf_mm_zp bit for bit)
+        test_pf_mmk(c, false, 2304, 24, 512, 512, 0, 256, 0);
+        test_pf_mmk(c, false, 2304, 32, 512, 255, 0, 256, 0);
+        test_pf_mmk(c, false, 4608, 64, 512, 512, 0, 512, 0);
+        test_pf_mmk(c, false, 2304, 384, 512, 33, 0, 576, 1);
+        test_pf_mmk(c, false, 2304, 24, 512, 1, 0, 1008, 0);
+        test_pf_mmk(c, false, 1024, 99, 128, 70, 32, 128, 2);
+        test_pf_mmk(c, false, 1024, 1001, 64, 37, 0, 1024, 1);
+        test_pf_mmk(c, false, 1024, 2049, 64, 64, 64, 1024, 0);
+        test_pf_mmk(c, false, 1024, 3071, 64, 33, 0, 1024, 2);
+        test_pf_mmk(c, true, 2304, 128, 512, 512, 0, 256, 0);
+        test_pf_mmk(c, true, 2304, 128, 512, 511, 0, 2304, 0);
+        test_pf_mmk(c, true, 2304, 127, 512, 1, 0, 768, 1);
+        test_pf_mmk(c, true, 64, 4608, 256, 256, 0, 64, 0);
+        test_pf_mmk(c, true, 64, 4608, 512, 300, 0, 64, 1);
+        // the chunk MoE pipeline (pf_route, pf_moe gate / up / down, pf_moe_combine) vs a CPU reference and vs the
+        // decode kernels token by token; plans exact, reruns bit-identical. Chunk buffers of T = 512 rows, n live.
+        for (uint32_t n : {1u, 33u, 255u, 256u, 511u, 512u})
+            test_chunk_moe(c, {"random", 128, 96, 256, 8, 512, n, RouteKind::Random});
+        test_chunk_moe(c, {"same8", 128, 96, 256, 8, 512, 512, RouteKind::Same8});
+        test_chunk_moe(c, {"zipf", 128, 96, 256, 8, 512, 512, RouteKind::Zipf});
+        test_chunk_moe(c, {"empty experts", 128, 96, 256, 8, 512, 256, RouteKind::Half});
+        test_chunk_moe(c, {"skipped ids", 128, 96, 256, 8, 512, 255, RouteKind::Skip});
+        test_chunk_moe(c, {"combine +=", 128, 96, 256, 8, 512, 33, RouteKind::Zipf, 1, 1});
+        test_chunk_moe(c, {"E96", 96, 96, 256, 8, 512, 512, RouteKind::Random});
+        test_chunk_moe(c, {"E96 same8", 96, 160, 128, 8, 256, 33, RouteKind::Same8});
+        test_chunk_moe(c, {"tiny model", 8, 32, 64, 2, 64, 40, RouteKind::Random});
+        test_chunk_moe(c, {"T256 zipf", 128, 96, 256, 8, 256, 256, RouteKind::Zipf});
+        // the real rows (I 1152, H 2304): 128 experts SKIP where the device binds at most 128 MiB (lavapipe); 96 fit
+        test_chunk_moe(c, {"full size", 128, 1152, 2304, 8, 512, 512, RouteKind::Random, 32});
+        test_chunk_moe(c, {"real rows", 96, 1152, 2304, 8, 512, 512, RouteKind::Random, 32});
+        test_chunk_moe(c, {"real rows zipf", 96, 1152, 2304, 8, 512, 33, RouteKind::Zipf, 4});
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

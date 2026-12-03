@@ -1,0 +1,155 @@
+#version 450
+// Inkling routed experts over a prefill chunk (chunked prompt reading): one expert matrix x the chunk's tokens routed to
+// it, for every expert at once, driven by the routing plan pf_route.comp writes on the GPU (no host round trip, no
+// host-known counts). The kernel of the Stage 0 proof (perf pf_mm_v.comp -DMOE -DTILES, TM 8 TN 2 BK 16), u4 only.
+// Gathered rows: the plan lists the chunk's (token, expert) pairs expert by expert, tokens ascending; gathered row g
+// belongs to expert e when starts[e] <= g < starts[e + 1]. For every gathered row g of expert e and row r < ROWS:
+//   v = sum_c W_e[r, c] * X[row g][c]          u4 asymmetric, (q - zp) * scale per group, scales in the tile load
+//   MODE 0: Y[g][r] = v
+//   MODE 3: Y[g][r] = softcap(Y[g][r], GCAP) * sigmoid(Y[g][r]) * softcap(v, UCAP) * wrow[g]
+//           (the gate's output already in Y; the math and product order of moe_gateup.comp: HF Softcap 757,
+//           SoftcappedSwiGLU 771, the routing weight applied before down_proj as moe_gateup.comp does)
+// X row of gathered row g: X[plan[GATHER_OFF + g]] (the token's row of a [T][IN] chunk buffer) when GATHER_OFF != 0,
+// else X[g] (down_proj reads the gate/up output, already in gathered order).
+// The chunk's MoE: gate (MODE 0, X = normed chunk, gathered) -> up (MODE 3, same X, Y = the gate output) -> down
+// (MODE 0, X = that output [T K][I], Y = [T K][H]) -> pf_moe_combine.comp.
+// Plan (uint, binding 7; written by pf_route.comp):
+//   plan[0 .. E]           starts[] (gathered row offset of each expert, plus the end)
+//   plan[TILE_OFF + s]     slot s < S: (e << 16) | tok0, a tile of BN = 32 gathered rows of expert e from row
+//                          starts[e] + tok0, or DEAD = 0xFFFFFFFF
+//   plan[GATHER_OFF + g]   the token of gathered row g
+//   plan[WROW_OFF + g]     the routing weight of gathered row g (f32 bits; MODE 3)
+// Grid: n_rt * S workgroups (n_rt = ceil(ROWS / 128) row tiles; slot = idx / n_rt), a fixed worst case S
+// (ceil(T K / 32) + E covers any routing). A dead slot, or one past its expert's rows, skips the loads, the FMA block
+// and the stores but runs the k loop's barriers (storage-derived values are non-uniform for WGSL: they guard work,
+// never a barrier or an early return).
+// Weights: one layer's whole expert tensor [E][ROWS][IN] (u4 packed two per byte, bound whole: a wide binding on the
+// real model); scales / zero points [E][ROWS][IN / FMT] at SCALE_OFF. FMT = group size, a multiple of 16
+// (Inkling: FMT = IN, one group per row). IN % 16 == 0.
+// 256 invocations as 16 x 16, each owning 8 rows x 2 tokens in scalars. Shared memory 2 x 16 x (128 + 32) floats =
+// 10,240 bytes. Each output is a sum in ascending columns from 0.0: runs are bit-identical.
+#define ZP
+#include "common.glsl"
+#include "q4.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };     // [T][IN] (gathered through the plan) or [T K][IN]
+layout(std430, binding = 3) readonly buffer W { uint w[]; };     // u4 [E][ROWS][IN / 2 bytes]
+layout(std430, binding = 4) readonly buffer S { float sc[]; };
+layout(std430, binding = 5) buffer Y { float y[]; };             // [T K][ROWS], gathered rows
+layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
+layout(std430, binding = 7) readonly buffer E { uint plan[]; };  // the routing plan (see the header)
+#define IN         p.u0.x
+#define ROWS       p.u0.y
+#define TILE_OFF   p.u0.z
+#define SCALE_OFF  p.u0.w
+#define MODE       p.u1.x
+#define FMT        p.u1.y
+#define WROW_OFF   p.u1.z
+#define GATHER_OFF p.u1.w
+#define SLOTS      p.u2.x
+#define GCAP       p.f0.x
+#define UCAP       p.f0.y
+const uint DEAD = 0xFFFFFFFFu;
+const uint BM = 128u, BN = 32u, BK = 16u;
+shared float ws[BK][BM];
+shared float xs[BK][BN];
+
+// rows j (tr + 16 j) and tokens i (tn + 16 i) of an invocation, written out
+#define FOR_J(X)       X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define FOR_I(X)       X(0) X(1)
+#define FOR_I_OF(X, j) X(j, 0) X(j, 1)
+#define DECL_JI(j, i)  float acc##j##i = 0.0;
+#define DECL_J(j)      FOR_I_OF(DECL_JI, j)
+#define LOAD_A(j)      float a##j = ws[k][tr + 16u * uint(j)];
+#define LOAD_B(i)      float b##i = xs[k][tn + 16u * uint(i)];
+#define FMA_JI(j, i)   acc##j##i += a##j * b##i;
+#define FMA_J(j)       FOR_I_OF(FMA_JI, j)
+#define STORE_JI(j, i) { uint tok = tok0 + tn + 16u * uint(i); if (tok < cnt) put((base + tok) * ROWS + row, acc##j##i, base + tok); }
+#define STORE_J(j)     { uint row = row0 + tr + 16u * uint(j); if (row < ROWS) { FOR_I_OF(STORE_JI, j) } }
+
+// tanh(v / cap) * cap with the argument clamped to +-10 (moe_gateup.comp's softcap, the same expression)
+float softcap(float v, float cap) {
+    return tanh(clamp(v / cap, -10.0, 10.0)) * cap;
+}
+
+void put(uint o, float v, uint g) {
+    if (MODE == 0u) {
+        y[o] = v;
+    } else {
+        float gt = y[o];
+        // sigmoid on the raw gate; the clamp keeps exp() finite (as moe_gateup.comp)
+        float sig = 1.0 / (1.0 + exp(clamp(-gt, -80.0, 80.0)));
+        y[o] = softcap(gt, GCAP) * sig * softcap(v, UCAP) * uintBitsToFloat(plan[WROW_OFF + g]);
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint n_rt = (ROWS + BM - 1u) / BM;
+    uint idx = wg_index();
+    uint slot = idx / n_rt;
+    if (slot >= SLOTS)
+        return;  // the whole workgroup (uniform): past the grid (a 2D grid's padding)
+    uint row0 = (idx % n_rt) * BM;
+    // the slot's tile from the plan: storage-derived (non-uniform for WGSL), so it guards only loads, FMAs and stores
+    uint ent = plan[TILE_OFF + slot];
+    bool live = ent != DEAD;
+    uint e = live ? ent >> 16u : 0u;
+    uint tok0 = live ? ent & 0xFFFFu : 0u;
+    uint base = live ? plan[e] : 0u;
+    uint cnt = live ? plan[e + 1u] - base : 0u;
+    live = live && tok0 < cnt;
+    uint erow = e * ROWS;
+    uint tr = t % 16u, tn = t / 16u;
+    FOR_J(DECL_J)
+    for (uint k0 = 0u; k0 < IN; k0 += BK) {
+        if (live) {
+            // X tile: 32 gathered rows x 16 columns = 128 vec4; W tile: 128 rows x 2 words of 8 u4 = 256 words
+            if (t < 128u) {
+                uint lt = t / 4u, lq = t % 4u;
+                vec4 xv = vec4(0.0);
+                if (tok0 + lt < cnt) {
+                    uint xr = base + tok0 + lt;
+                    if (GATHER_OFF != 0u)
+                        xr = plan[GATHER_OFF + xr];
+                    xv = x[(xr * IN + k0) / 4u + lq];
+                }
+                xs[lq * 4u + 0u][lt] = xv.x;
+                xs[lq * 4u + 1u][lt] = xv.y;
+                xs[lq * 4u + 2u][lt] = xv.z;
+                xs[lq * 4u + 3u][lt] = xv.w;
+            }
+            {
+                uint r = t / 2u, q = t % 2u;
+                vec4 lo = vec4(0.0), hi = vec4(0.0);
+                if (row0 + r < ROWS) {
+                    uint u = w[((erow + row0 + r) * IN + k0) / 8u + q];
+                    uint si = SCALE_OFF + (erow + row0 + r) * (IN / FMT) + k0 / FMT;
+                    float s = sc[si], z = ZP_AT(si);
+                    lo = (unpack_u4_lo(u) - z) * s;
+                    hi = (unpack_u4_hi(u) - z) * s;
+                }
+                ws[q * 8u + 0u][r] = lo.x;
+                ws[q * 8u + 1u][r] = lo.y;
+                ws[q * 8u + 2u][r] = lo.z;
+                ws[q * 8u + 3u][r] = lo.w;
+                ws[q * 8u + 4u][r] = hi.x;
+                ws[q * 8u + 5u][r] = hi.y;
+                ws[q * 8u + 6u][r] = hi.z;
+                ws[q * 8u + 7u][r] = hi.w;
+            }
+        }
+        barrier();
+        if (live) {
+            for (uint k = 0u; k < BK; ++k) {
+                FOR_J(LOAD_A)
+                FOR_I(LOAD_B)
+                FOR_J(FMA_J)
+            }
+        }
+        barrier();  // the tiles are overwritten by the next step
+    }
+    if (live) {
+        FOR_J(STORE_J)
+    }
+}

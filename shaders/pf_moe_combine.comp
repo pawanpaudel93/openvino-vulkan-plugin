@@ -1,0 +1,35 @@
+#version 450
+// The last step of a prefill chunk's MoE (Inkling chunked prompt reading): each token's routed experts' outputs,
+// summed in the router's slot order,
+//   Y[OUT_OFF + t * H + c] (=|+=) ((0 + D[g_0][c]) + D[g_1][c]) + .. + D[g_{K-1}][c],  g_k = plan[INV_OFF + t K + k]
+// for t < st.n, c < H; a pick with g_k = DEAD (no pick) adds nothing. D = pf_moe.comp's down_proj output [T K][H] in
+// gathered order (already scaled by the routing weights: pf_moe MODE 3 applies them before down_proj, as
+// moe_gateup.comp does). One invocation per 4 outputs (one writer, fixed order: bit-identical runs).
+// MODE 0: store; 1: add. H % 4 == 0, OUT_OFF % 4 == 0. Grid: ceil(T H / 4 / 256) workgroups for a chunk buffer of
+// T rows (invocations past st.n do nothing).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer D { vec4 d[]; };      // [T K][H] gathered rows
+layout(std430, binding = 3) readonly buffer P { uint plan[]; };   // the routing plan (pf_route.comp)
+layout(std430, binding = 4) buffer Y { vec4 y[]; };               // [T][H] at OUT_OFF
+#define H       p.u0.x
+#define K       p.u0.y
+#define INV_OFF p.u0.z
+#define OUT_OFF p.u0.w
+#define MODE    p.u1.x
+const uint DEAD = 0xFFFFFFFFu;
+void main() {
+    uint i = wg_index() * 256u + gl_LocalInvocationID.x;
+    uint h4 = H / 4u;
+    uint tok = i / h4, c4 = i % h4;
+    if (tok >= st.n)
+        return;
+    vec4 acc = vec4(0.0);
+    for (uint k = 0u; k < K; ++k) {
+        uint g = plan[INV_OFF + tok * K + k];
+        if (g != DEAD)
+            acc += d[g * h4 + c4];
+    }
+    uint o = OUT_OFF / 4u + tok * h4 + c4;
+    y[o] = MODE == 1u ? y[o] + acc : acc;
+}

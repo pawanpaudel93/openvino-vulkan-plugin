@@ -1,0 +1,186 @@
+#version 450
+// Prefill linear layer for a chunk of tokens with the input dimension split into slices (split-K), for the small
+// matmuls of Inkling's chunked prompt reading (sink 24 rows, dynamic-conv projections 32, message down-projections 64
+// rows of 4608, relative-bias projection 384, router 128 rows of f32): at T = 512 those make only 8..48 workgroups of
+// pf_mm's 64 x 64 tiles, and one workgroup's whole input loop is the dispatch's time (~380 us at IN 2304 in Brave).
+// Here each workgroup sums one slice of KC input columns, so NSPLIT = ceil(IN / KC) times more workgroups each run
+// NSPLIT times shorter loops:
+//   NSPLIT == 1: Y[t][r] (=|+=|swiglu) sum_c W[r, c] * X[t][c], as pf_mm (scale per u8 row after the sum)
+//   NSPLIT  > 1: Y[s][t][r] = sum_{c in slice s} W[r, c] * X[t][c], the raw slice sums (u8: no row scale yet), which
+//                pf_mmk_sum.comp adds in slice order 0, 1, .. (and scales and stores with the MODE epilogue)
+// Each sum runs in ascending columns from 0.0 like pf_mm's, and the slices are added in a fixed order: no atomics, runs
+// are bit-identical. (Not the same bits as pf_mm for NSPLIT > 1: the additions are grouped differently.)
+// Weights as stored (asymmetric, the *_zp exports; always compiled with ZP):
+//   FMT 0: u8 [ROWS][IN], one scale and zero point per row;  FMT = group size (multiple of 16): u4 [ROWS][IN/2 bytes],
+//   a scale and zero point per group (applied as the tile is loaded)
+// -DF32W (pf_mm_f32): f32 weights [ROWS][IN] at W_OFF floats into binding 3 (the constants buffer: the router), no
+// scales or zero points; bindings 2 X, 3 W, 4 Y.
+// Tiles: BM = 16 TM rows x BN = 16 TN tokens per workgroup, BK = 16 columns per step through shared memory; 256
+// invocations as 16 x 16, each owning TM rows x TN tokens in scalars (acc00 .. : no private arrays, see pf_mm.comp).
+// Grid (one linear index, wg_index()): idx = (token tile * NSPLIT + slice) * n_rt + row tile, n_rt = ceil(ROWS / BM);
+// the host dispatches ceil(T / BN) * NSPLIT * n_rt workgroups for a chunk buffer of T rows, and token tiles at or past
+// st.n return at once (uniform). Requirements: IN % 16 == 0, KC % 16 == 0, FMT % 16 == 0 (a 16-column step never
+// straddles a group). Partials: NSPLIT * st.n * ROWS floats.
+// MODE (NSPLIT == 1 only): 0 store, 1 add (fused residual), 2 SwiGLU (Y = swish(Y) * v, the gate already in Y).
+#define ZP
+#include "common.glsl"
+#include "q4.glsl"
+#ifndef TM
+#define TM 4
+#endif
+#ifndef TN
+#define TN 4
+#endif
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { vec4 x[]; };     // [chunk][IN]
+#ifdef F32W
+layout(std430, binding = 3) readonly buffer W { float wf[]; };   // f32 [ROWS][IN] at W_OFF
+layout(std430, binding = 4) buffer Y { float y[]; };             // [chunk][ROWS], or [NSPLIT][st.n][ROWS] partials
+#else
+layout(std430, binding = 3) readonly buffer W { uint w[]; };     // u8 [ROWS][IN], or u4 [ROWS][IN/2] bytes
+layout(std430, binding = 4) readonly buffer S { float sc[]; };
+layout(std430, binding = 5) buffer Y { float y[]; };             // [chunk][ROWS], or [NSPLIT][st.n][ROWS] partials
+layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
+#endif
+#define IN        p.u0.x
+#define ROWS      p.u0.y
+#define KC        p.u0.z   // columns per slice (a multiple of 16); NSPLIT = ceil(IN / KC)
+#define SCALE_OFF p.u0.w   // -DF32W: W_OFF, the weights' offset in floats
+#define MODE      p.u1.x
+#define FMT       p.u1.y
+#define NSPLIT    p.u1.z
+const uint BM = 16u * uint(TM), BN = 16u * uint(TN), BK = 16u;
+shared float ws[BK][BM];
+shared float xs[BK][BN];
+
+#if TM == 1
+#define FOR_J(X) X(0)
+#elif TM == 2
+#define FOR_J(X) X(0) X(1)
+#elif TM == 4
+#define FOR_J(X) X(0) X(1) X(2) X(3)
+#endif
+#if TN == 2
+#define FOR_I(X) X(0) X(1)
+#define FOR_I_OF(X, j) X(j, 0) X(j, 1)
+#elif TN == 4
+#define FOR_I(X) X(0) X(1) X(2) X(3)
+#define FOR_I_OF(X, j) X(j, 0) X(j, 1) X(j, 2) X(j, 3)
+#endif
+#define DECL_JI(j, i)  float acc##j##i = 0.0;
+#define DECL_J(j)      FOR_I_OF(DECL_JI, j)
+#define LOAD_A(j)      float a##j = ws[k][tr + 16u * uint(j)];
+#define LOAD_B(i)      float b##i = xs[k][tn + 16u * uint(i)];
+#define FMA_JI(j, i)   acc##j##i += a##j * b##i;
+#define FMA_J(j)       FOR_I_OF(FMA_JI, j)
+#define STORE_JI(j, i) { uint tok = tok0 + tn + 16u * uint(i); if (tok < cnt) emit(tok, row, acc##j##i, slice); }
+#define STORE_J(j)     { uint row = row0 + tr + 16u * uint(j); if (row < ROWS) { FOR_I_OF(STORE_JI, j) } }
+
+void put(uint o, float v) {
+    if (MODE == 0u) {
+        y[o] = v;
+    } else if (MODE == 1u) {
+        y[o] += v;
+    } else {
+        float g = y[o];
+        // swish(g) = g * sigmoid(g); the clamp keeps exp() finite (as gateup.comp)
+        y[o] = g / (1.0 + exp(clamp(-g, -80.0, 80.0))) * v;
+    }
+}
+
+void emit(uint tok, uint row, float v, uint slice) {
+    if (NSPLIT == 1u) {
+#ifdef F32W
+        put(tok * ROWS + row, v);
+#else
+        put(tok * ROWS + row, FMT == 0u ? sc[SCALE_OFF + row] * v : v);
+#endif
+    } else {
+        y[(slice * st.n + tok) * ROWS + row] = v;
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint n_rt = (ROWS + BM - 1u) / BM;
+    uint idx = wg_index();
+    uint row0 = (idx % n_rt) * BM;
+    uint slice = (idx / n_rt) % NSPLIT;
+    uint tok0 = idx / (n_rt * NSPLIT) * BN;
+    uint cnt = st.n;
+    if (tok0 >= cnt)
+        return;  // the whole workgroup (uniform): this token tile is past the chunk's end
+    uint k_beg = slice * KC, k_end = min(IN, k_beg + KC);
+    uint tr = t % 16u, tn = t / 16u;
+    FOR_J(DECL_J)
+    for (uint k0 = k_beg; k0 < k_end; k0 += BK) {
+        // X tile: BN tokens x 16 columns = 4 BN vec4. Constant trip counts with the bound tested inside: a loop that
+        // exits on the invocation id would make WGSL's uniformity analysis treat the barrier below as non-uniform.
+        for (uint it = 0u; it < (BN * 4u + 255u) / 256u; ++it) {
+            uint v = t + 256u * it;
+            if (v < BN * 4u) {
+                uint lt = v / 4u, lq = v % 4u;
+                vec4 xv = tok0 + lt < cnt ? x[((tok0 + lt) * IN + k0) / 4u + lq] : vec4(0.0);
+                xs[lq * 4u + 0u][lt] = xv.x;
+                xs[lq * 4u + 1u][lt] = xv.y;
+                xs[lq * 4u + 2u][lt] = xv.z;
+                xs[lq * 4u + 3u][lt] = xv.w;
+            }
+        }
+#ifdef F32W
+        for (uint it = 0u; it < (BM * BK + 255u) / 256u; ++it) {  // BM rows x 16 f32
+            uint v = t + 256u * it;
+            if (v < BM * BK) {
+                uint r = v / BK, q = v % BK;
+                ws[q][r] = row0 + r < ROWS ? wf[SCALE_OFF + (row0 + r) * IN + k0 + q] : 0.0;
+            }
+        }
+#else
+        if (FMT == 0u) {  // BM rows x 4 words of 4 u8
+            for (uint it = 0u; it < (BM * 4u + 255u) / 256u; ++it) {
+                uint v = t + 256u * it;
+                if (v < BM * 4u) {
+                    uint r = v / 4u, q = v % 4u;
+                    vec4 wv = row0 + r < ROWS ? unpack_u8x4(w[((row0 + r) * IN + k0) / 4u + q]) - ZP_AT(SCALE_OFF + row0 + r)
+                                              : vec4(0.0);
+                    ws[q * 4u + 0u][r] = wv.x;
+                    ws[q * 4u + 1u][r] = wv.y;
+                    ws[q * 4u + 2u][r] = wv.z;
+                    ws[q * 4u + 3u][r] = wv.w;
+                }
+            }
+        } else {  // BM rows x 2 words of 8 u4; 16 columns never straddle a group (FMT % 16 == 0)
+            for (uint it = 0u; it < (BM * 2u + 255u) / 256u; ++it) {
+                uint v = t + 256u * it;
+                if (v < BM * 2u) {
+                    uint r = v / 2u, q = v % 2u;
+                    vec4 lo = vec4(0.0), hi = vec4(0.0);
+                    if (row0 + r < ROWS) {
+                        uint u = w[((row0 + r) * IN + k0) / 8u + q];
+                        uint si = SCALE_OFF + (row0 + r) * (IN / FMT) + k0 / FMT;
+                        float s = sc[si], z = ZP_AT(si);
+                        lo = (unpack_u4_lo(u) - z) * s;
+                        hi = (unpack_u4_hi(u) - z) * s;
+                    }
+                    ws[q * 8u + 0u][r] = lo.x;
+                    ws[q * 8u + 1u][r] = lo.y;
+                    ws[q * 8u + 2u][r] = lo.z;
+                    ws[q * 8u + 3u][r] = lo.w;
+                    ws[q * 8u + 4u][r] = hi.x;
+                    ws[q * 8u + 5u][r] = hi.y;
+                    ws[q * 8u + 6u][r] = hi.z;
+                    ws[q * 8u + 7u][r] = hi.w;
+                }
+            }
+        }
+#endif
+        barrier();
+        for (uint k = 0u; k < BK; ++k) {
+            FOR_J(LOAD_A)
+            FOR_I(LOAD_B)
+            FOR_J(FMA_J)
+        }
+        barrier();  // the tiles are overwritten by the next step
+    }
+    FOR_J(STORE_J)
+}
