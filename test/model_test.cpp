@@ -85,7 +85,9 @@ struct Run {
 
 bool g_noeos = false;
 
-Run run(ov::CompiledModel& cm, const std::vector<int64_t>& prompt, int n_steps) {
+// force: feed these tokens instead of the device's own greedy picks (r.gen still records the picks)
+Run run(ov::CompiledModel& cm, const std::vector<int64_t>& prompt, int n_steps,
+        const std::vector<int64_t>* force = nullptr) {
     using Clock = std::chrono::steady_clock;
     Run r;
     ov::InferRequest req = cm.create_infer_request();
@@ -123,8 +125,10 @@ Run run(ov::CompiledModel& cm, const std::vector<int64_t>& prompt, int n_steps) 
         const int64_t next = std::max_element(last, last + V) - last;
         r.gen.push_back(next);
         pos += int64_t(n);
-        cur = {next};
-        if (!g_noeos && std::find(kEos.begin(), kEos.end(), next) != kEos.end())
+        const int64_t fed = force ? (*force)[size_t(step)] : next;
+        cur = {fed};
+        if (force ? size_t(step) + 1 >= force->size()
+                  : !g_noeos && std::find(kEos.begin(), kEos.end(), next) != kEos.end())
             break;
     }
     return r;
@@ -161,10 +165,11 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long] "
-                     "[kvf32 | kvf16] [noeos]\n  long: only the ~%zu-token long prompt\n"
+                     "[kvf32 | kvf16] [noeos] [forced]\n  long: only the ~%zu-token long prompt\n"
                      "  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n"
                      "  kvf16: KV_CACHE_PRECISION=f16 on the CPU reference (the precision VULKAN keeps Inkling's K/V in)\n"
-                     "  noeos: generate through end-of-sequence tokens\n",
+                     "  noeos: generate through end-of-sequence tokens\n"
+                     "  forced: VULKAN is fed the CPU's tokens; compare logits and top-1 at every step\n",
                      argv[0], kLongTokens);
         return 2;
     }
@@ -172,10 +177,11 @@ int main(int argc, char** argv) {
     const int n_steps = argc > 3 ? std::atoi(argv[3]) : 64;
     const bool long_mode = argc > 4 && std::string(argv[4]) == "long";
     const int only = argc > 4 && !long_mode ? std::atoi(argv[4]) : -1;
-    bool kv_f32 = false, kv_f16 = false;
+    bool kv_f32 = false, kv_f16 = false, forced = false;
     for (int i = 5; i < argc; ++i) {
         kv_f32 |= std::string(argv[i]) == "kvf32";
         kv_f16 |= std::string(argv[i]) == "kvf16";
+        forced |= std::string(argv[i]) == "forced";
         g_noeos |= std::string(argv[i]) == "noeos";
     }
     ov::Core core;
@@ -232,7 +238,8 @@ int main(int argc, char** argv) {
             continue;
         const std::vector<int64_t> ids = encode(prompts[pi]);
 
-        Run a = run(cpu, ids, n_steps), b = run(vk, ids, n_steps);
+        Run a = run(cpu, ids, n_steps);
+        Run b = forced ? run(vk, ids, n_steps, &a.gen) : run(vk, ids, n_steps);
         double maxdiff = 0;
         for (size_t i = 0; i < a.first.size(); ++i)
             maxdiff = std::max(maxdiff, double(std::fabs(a.first[i] - b.first[i])));
@@ -250,6 +257,26 @@ int main(int argc, char** argv) {
         size_t same = 0;
         while (same < a.gen.size() && same < b.gen.size() && a.gen[same] == b.gen[same])
             ++same;
+        if (forced) {
+            // every step saw the same inputs; a differing top-1 is reported with both devices' margins
+            same = std::min(a.gen.size(), b.gen.size()) - 1;
+            size_t agree = 0, n_f = std::min(a.gen.size(), b.gen.size());
+            for (size_t s = 0; s < n_f; ++s) {
+                if (a.gen[s] == b.gen[s]) {
+                    ++agree;
+                    continue;
+                }
+                const auto &ca = a.steps[s], &cb = b.steps[s];
+                double d = 0;
+                for (size_t i = 0; i < ca.size(); ++i)
+                    d = std::max(d, double(std::fabs(ca[i] - cb[i])));
+                const int64_t x = a.gen[s], y = b.gen[s];
+                std::printf("  forced step %zu: top-1 differs: CPU %lld by %.3g on CPU, VULKAN %lld by %.3g on VULKAN; "
+                            "this step's max|logit diff| %.4g\n",
+                            s + 1, (long long)x, double(ca[x] - ca[y]), (long long)y, double(cb[y] - cb[x]), d);
+            }
+            std::printf("  forced: top-1 agrees on %zu / %zu steps\n", agree, n_f);
+        }
         // steps 0 .. same saw the same tokens on both devices
         double maxall = 0, maxabs = 0;
         const size_t n_cmp = std::min({same + 1, a.steps.size(), b.steps.size()});
