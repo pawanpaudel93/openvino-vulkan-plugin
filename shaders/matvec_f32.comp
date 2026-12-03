@@ -1,0 +1,69 @@
+#version 450
+// Decode linear layer with plain f32 weights (Inkling-2: the router [E, H], the message gate projections [H, rank],
+// the relative-bias bank [d_rel, extent]); f32 accumulation. NB independent vectors share one weight:
+//   row-major W [ROWS][IN] (MODE bit 1 clear): y[b][r] (=|+=) sum_c W[r][c] * x[b][c]
+//     8 rows per workgroup, 32 invocations per row (strided over IN), shared-memory reduction
+//   transposed W [IN][ROWS] (MODE bit 1 set):  y[b][r] (=|+=) sum_c W[c][r] * x[b][c]
+//     one invocation per output row, a sequential sum over IN (coalesced across rows); meant for small IN
+// with x[b][c] = x[X_OFF + b * IN + c], y[b][r] = y[OUT_OFF + b * ROWS + r], W at W_OFF (in floats) of its buffer.
+// MODE bit 0: add into y instead of storing. Grid: NB * ceil(ROWS / 8) workgroups (row-major) or
+// NB * ceil(ROWS / 256) (transposed). No alignment needed (scalar loads).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer X { float x[]; };
+layout(std430, binding = 3) readonly buffer W { float w[]; };
+layout(std430, binding = 4) buffer Y { float y[]; };
+#define IN      p.u0.x
+#define ROWS    p.u0.y
+#define OUT_OFF p.u0.z
+#define W_OFF   p.u0.w
+#define MODE    p.u1.x
+#define X_OFF   p.u1.y
+#define NB      p.u1.z
+const uint TPR = 32u;   // invocations per row (row-major)
+const uint RPW = 8u;    // rows per workgroup (row-major)
+shared float red[256];
+
+void store(uint b, uint row, float v) {
+    uint o = OUT_OFF + b * ROWS + row;
+    y[o] = (MODE & 1u) != 0u ? y[o] + v : v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint g = wg_index();
+    if ((MODE & 2u) != 0u) {
+        uint per_b = (ROWS + 255u) / 256u;
+        uint b = g / per_b;
+        uint row = (g % per_b) * 256u + t;
+        if (b >= NB || row >= ROWS)
+            return;
+        uint xb = X_OFF + b * IN;
+        float acc = 0.0;
+        for (uint c = 0u; c < IN; ++c)
+            acc += w[W_OFF + c * ROWS + row] * x[xb + c];
+        store(b, row, acc);
+        return;
+    }
+    uint per_b = (ROWS + RPW - 1u) / RPW;
+    uint b = g / per_b;   // uniform across the workgroup
+    if (b >= NB)
+        return;
+    uint lane = t % TPR;
+    uint row = (g % per_b) * RPW + t / TPR;
+    float acc = 0.0;
+    if (row < ROWS) {
+        uint wb = W_OFF + row * IN, xb = X_OFF + b * IN;
+        for (uint c = lane; c < IN; c += TPR)
+            acc += w[wb + c] * x[xb + c];
+    }
+    red[t] = acc;
+    barrier();
+    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
+        if (lane < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    if (lane == 0u && row < ROWS)
+        store(b, row, red[t]);
+}

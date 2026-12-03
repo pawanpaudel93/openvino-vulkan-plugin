@@ -77,6 +77,17 @@ foreach(k ${ZP_KERNELS})
         COMMENT "glslc -DZP ${k}.comp")
     list(APPEND SPV_INCS ${out})
 endforeach()
+# Inkling-2 kernels (new sources). Built for every model, created only when used.
+set(INK_KERNELS matvec_f32)
+foreach(k ${INK_KERNELS})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
+    set(out ${SPV_DIR}/${k}.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
+        DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl
+        COMMENT "glslc ${k}.comp")
+    list(APPEND SPV_INCS ${out})
+endforeach()
 add_custom_target(kernels DEPENDS ${SPV_INCS})
 
 add_library(vkrt STATIC src/vkrt.cpp)

@@ -1,5 +1,6 @@
 // Kernel unit check: every Vulkan kernel against a CPU reference (double accumulation) on small random tensors.
 //   kernel_test            prints one line per check and "KERNELS PASS" / "KERNELS FAIL"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1039,6 +1040,61 @@ void test_gate_mul(Ctx& c, uint32_t len, uint32_t T, uint32_t cnt, bool prefill)
     check_untouched(tag.c_str(), all, y, n, T, len);
 }
 
+// ==== Inkling-2 kernels. Each CPU reference is written from the HF code (transformers 5.24.0,
+// models/inkling2_loop/modeling_inkling2_loop.py; line numbers below), in double unless a test says otherwise.
+
+void check_exact(bool ok, const std::string& name, const std::string& detail) {
+    std::printf("%-28s %s %s\n", name.c_str(), detail.c_str(), ok ? "OK" : "FAIL");
+    if (!ok)
+        ++failures;
+}
+
+// values in [from, to) of a buffer must still be `want` (a kernel wrote outside its range otherwise)
+void check_kept(const char* name, const std::vector<float>& got, const std::vector<float>& want, size_t from,
+                size_t to) {
+    for (size_t i = from; i < to; ++i)
+        if (got[i] != want[i]) {
+            std::printf("  %s wrote outside its range (index %zu)\n", name, i);
+            ++failures;
+            return;
+        }
+}
+
+// ---- D8 matvec_f32: nn.Linear with f32 weights: the router (HF 1158, 1167), the message gate projections (86-87,
+// 94-95; forget and message weights adjacent = one dispatch of 2H rows), the relative-bias bank (258, 267: per head
+// relative_states [d_rel] @ proj [d_rel][extent], the transposed form)
+void test_matvec_f32(Ctx& c, uint32_t in, uint32_t rows, uint32_t nb, bool trans, bool add) {
+    const uint32_t w_off = 5, x_off = 3, out_off = 7, tail = 4;
+    auto w = randf(w_off + size_t(rows) * in);
+    auto x = randf(x_off + size_t(nb) * in, -2, 2);
+    auto y0 = randf(out_off + size_t(nb) * rows + tail);
+    const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w), *by = c.buf("y", y0);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("matvec_f32");
+    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = out_off, d.params.u[3] = w_off;
+    d.params.u[4] = (add ? 1u : 0u) | (trans ? 2u : 0u), d.params.u[5] = x_off, d.params.u[6] = nb;
+    d.storage = {{bx}, {bw}, {by}};
+    d.groups = nb * (trans ? (rows + 255) / 256 : (rows + 7) / 8);
+    c.run({d}, 0, 0);
+    auto all = c.get<float>(by, y0.size());
+    std::vector<float> got(all.begin() + out_off, all.begin() + out_off + size_t(nb) * rows);
+    std::vector<double> want(size_t(nb) * rows);
+    for (uint32_t b = 0; b < nb; ++b)
+        for (uint32_t r = 0; r < rows; ++r) {
+            double acc = 0;
+            for (uint32_t k = 0; k < in; ++k)
+                acc += double(trans ? w[w_off + size_t(k) * rows + r] : w[w_off + size_t(r) * in + k]) *
+                       x[x_off + size_t(b) * in + k];
+            const size_t o = size_t(b) * rows + r;
+            want[o] = (add ? y0[out_off + o] : 0.0) + acc;
+        }
+    const std::string name = std::string("matvec_f32 ") + (trans ? "T " : "") + std::to_string(in) + "->" +
+                             std::to_string(rows) + " x" + std::to_string(nb) + (add ? " +=" : "");
+    report(name.c_str(), got, want, 1e-5);
+    check_kept(name.c_str(), all, y0, 0, out_off);
+    check_kept(name.c_str(), all, y0, out_off + size_t(nb) * rows, all.size());
+}
+
 }  // namespace
 
 int main() {
@@ -1170,6 +1226,17 @@ int main() {
         test_pf_mm_zp(c, 1024, 1001, 128, 70, 128, 0);
         test_pf_mm_zp(c, 1024, 99, 64, 1, 32, 1);
         test_pf_mm_zp(c, 16, 71, 32, 3, 0, 0);
+        // Inkling-2 (real shapes: H 2304, 24 heads / 8 KV heads of 128, K 4, 128 experts top-8, rank 64; plus odd sizes)
+        // D8 f32 linears: router 2304->128, gate projections 64->2304 / 64->4608 (forget + message adjacent),
+        // rel-bias bank per head (16 -> 1024 transposed, 24 heads), odd sizes and batches
+        test_matvec_f32(c, 2304, 128, 1, false, false);
+        test_matvec_f32(c, 64, 2304, 1, false, false);
+        test_matvec_f32(c, 64, 4608, 1, false, true);
+        test_matvec_f32(c, 2304, 127, 3, false, false);
+        test_matvec_f32(c, 7, 5, 2, false, true);
+        test_matvec_f32(c, 16, 1024, 24, true, false);
+        test_matvec_f32(c, 16, 1023, 3, true, true);
+        test_matvec_f32(c, 64, 300, 1, true, false);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;
