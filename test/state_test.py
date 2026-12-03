@@ -6,6 +6,8 @@
 # 4. get_state on VULKAN equals CPU's after the same prompt; 5. CPU's snapshot restored on VULKAN continues as CPU;
 # 6. reset() after set_state() starts from zero states; 7. a request taken over by another one restarts cleanly;
 # 8. a graph whose RoPE positions read position_ids is held to positions that continue the cache.
+# Inkling-2-Mini (its 192 conv states: past.<slot>.conv_k|conv_v|conv_attn|conv_mlp): the same checks; in 4 every conv
+# state carries attention's rounding (2e-3), and 8 runs on the graph as exported (its log scaling reads position_ids).
 import sys, numpy as np, openvino as ov
 mdir, plugin = sys.argv[1], sys.argv[2]
 core = ov.Core()
@@ -61,7 +63,8 @@ rec = lambda name: "conv" in name or "ssm" in name or "recurrent" in name
 # state names number each kind on its own (ssm.0 is the first DeltaNet layer): count the DeltaNet layers before the
 # first attention layer from the config's layer_types
 cfg = json.load(open(f"{mdir}/config.json")); cfg = cfg.get("text_config", cfg)
-n_before = cfg["layer_types"].index("full_attention")
+inkling = cfg.get("model_type", "").startswith("inkling2")
+n_before = 0 if inkling else cfg["layer_types"].index("full_attention")
 idx = lambda name: int(re.findall(r"\d+", name)[-1])
 cpu = core.compile_model(model, "CPU", {"INFERENCE_PRECISION_HINT": "f32", "DYNAMIC_QUANTIZATION_GROUP_SIZE": "0",
                                         "KV_CACHE_PRECISION": "f32"}).create_infer_request()
@@ -80,7 +83,7 @@ for st in vk.query_state():
         early, n_early = max(early, d), n_early + 1
     else:
         late, n_late = max(late, d), n_late + 1
-same = n_early > 0 and early <= 1e-4 and late <= 2e-3 and v0 == c0
+same = (inkling or n_early > 0) and early <= 1e-4 and late <= 2e-3 and v0 == c0
 ok &= same
 print(f"get_state VULKAN vs CPU: worst max|diff| / max(1, max|cpu|): {n_early} states before the first attention "
       f"layer ({n_before}) {early:.2e} (<= 1e-4), {n_late} after {late:.2e} (<= 2e-3) -> {'OK' if same else 'FAIL'}",
@@ -123,13 +126,14 @@ print(f"takeover: A again after B {first} (fresh {c0}) -> {'OK' if same else 'FA
 #    follows CPU with consecutive positions, and position_ids that do not continue the cache are refused
 from openvino import opset13 as op
 pm = core.read_model(f"{mdir}/openvino_model.xml")
-bc = [o for o in pm.get_ordered_ops() if o.get_type_name() == "Broadcast" and "aten::expand" in o.get_friendly_name()
-      and o.get_output_partial_shape(0).rank.get_length() == 3][0]
-row = bc.input(0).get_source_output()
-pid = [p for p in pm.get_parameters() if "position_ids" in p.output(0).get_names()][0]
-new_row = op.reshape(op.convert(pid, row.get_element_type()), op.constant(np.array([1, 1, -1], dtype=np.int64)), False)
-bc.input(0).replace_source_output(new_row.output(0))
-pm.validate_nodes_and_infer_types()
+if not inkling:
+    bc = [o for o in pm.get_ordered_ops() if o.get_type_name() == "Broadcast" and "aten::expand" in o.get_friendly_name()
+          and o.get_output_partial_shape(0).rank.get_length() == 3][0]
+    row = bc.input(0).get_source_output()
+    pid = [p for p in pm.get_parameters() if "position_ids" in p.output(0).get_names()][0]
+    new_row = op.reshape(op.convert(pid, row.get_element_type()), op.constant(np.array([1, 1, -1], dtype=np.int64)), False)
+    bc.input(0).replace_source_output(new_row.output(0))
+    pm.validate_nodes_and_infer_types()
 runs = {}
 for dev, cfg in [("CPU", {"INFERENCE_PRECISION_HINT": "f32", "KV_CACHE_PRECISION": "f32"}), ("VULKAN", {})]:
     r = core.compile_model(pm, dev, cfg).create_infer_request(); r.reset_state()

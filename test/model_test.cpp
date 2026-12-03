@@ -1,6 +1,7 @@
 // Model check: the same token ids through the OpenVINO runtime on CPU (f32, no dynamic quantization) as reference
 // and on VULKAN; stateful loop: prefill the templated prompt, then greedy steps.
 //   model_test <model_dir> <path to libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long] [kvf32]
+//              [noeos]
 // "long" runs only the long-prompt check: a fixed public-domain paragraph (the Gettysburg Address) repeated until the
 // chat-templated prompt reaches kLongTokens tokens, then a question about it. It is the playground's slow case
 // (~2,800 prompt tokens), so it exercises attention over long contexts; run it with OV_VULKAN_VERBOSE=1 for the
@@ -9,8 +10,10 @@
 // compute logits for that row only and the prefill time is the playground's.
 // "kvf32" also sets KV_CACHE_PRECISION=f32 on CPU: the f32 hint alone keeps the CPU plugin's u8-compressed KV cache,
 // which on its own flips near-ties in the reference (VULKAN keeps an f16 KV cache).
-// Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1, greedy common prefix,
-// and VULKAN decode ms/token (wall time around infer()).
+// "noeos" keeps generating through end-of-sequence tokens (a random-weight test model emits them anywhere).
+// Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1 and over every step both devices
+// computed from the same tokens (the greedy common prefix + 1), greedy common prefix, and VULKAN decode ms/token (wall
+// time around infer()).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -72,10 +75,13 @@ const size_t kLongTokens = 2800;
 
 struct Run {
     std::vector<float> first;  // step-1 logits
+    std::vector<std::vector<float>> steps;  // every step's (last-row) logits
     std::vector<int64_t> gen;
     double prefill_ms = 0, decode_ms = 0;
     size_t decode_steps = 0;
 };
+
+bool g_noeos = false;
 
 Run run(ov::CompiledModel& cm, const std::vector<int64_t>& prompt, int n_steps) {
     using Clock = std::chrono::steady_clock;
@@ -111,11 +117,12 @@ Run run(ov::CompiledModel& cm, const std::vector<int64_t>& prompt, int n_steps) 
         const float* last = logits.data<const float>() + (rows - 1) * V;
         if (step == 0)
             r.first.assign(last, last + V);
+        r.steps.emplace_back(last, last + V);
         const int64_t next = std::max_element(last, last + V) - last;
         r.gen.push_back(next);
         pos += int64_t(n);
         cur = {next};
-        if (std::find(kEos.begin(), kEos.end(), next) != kEos.end())
+        if (!g_noeos && std::find(kEos.begin(), kEos.end(), next) != kEos.end())
             break;
     }
     return r;
@@ -152,8 +159,9 @@ int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
                      "usage: %s <model_dir> <libopenvino_vulkan_plugin.so> [n_steps=64] [prompt index, -1 = all, long] "
-                     "[kvf32]\n  long: only the ~%zu-token long prompt\n"
-                     "  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n",
+                     "[kvf32] [noeos]\n  long: only the ~%zu-token long prompt\n"
+                     "  kvf32: also set KV_CACHE_PRECISION=f32 on the CPU reference\n"
+                     "  noeos: generate through end-of-sequence tokens\n",
                      argv[0], kLongTokens);
         return 2;
     }
@@ -161,7 +169,11 @@ int main(int argc, char** argv) {
     const int n_steps = argc > 3 ? std::atoi(argv[3]) : 64;
     const bool long_mode = argc > 4 && std::string(argv[4]) == "long";
     const int only = argc > 4 && !long_mode ? std::atoi(argv[4]) : -1;
-    const bool kv_f32 = argc > 5 && std::string(argv[5]) == "kvf32";
+    bool kv_f32 = false;
+    for (int i = 5; i < argc; ++i) {
+        kv_f32 |= std::string(argv[i]) == "kvf32";
+        g_noeos |= std::string(argv[i]) == "noeos";
+    }
     ov::Core core;
     try {
         core.register_plugin(argv[2], "VULKAN");
@@ -232,12 +244,19 @@ int main(int argc, char** argv) {
         size_t same = 0;
         while (same < a.gen.size() && same < b.gen.size() && a.gen[same] == b.gen[same])
             ++same;
+        // steps 0 .. same saw the same tokens on both devices
+        double maxall = 0;
+        const size_t n_cmp = std::min({same + 1, a.steps.size(), b.steps.size()});
+        for (size_t s = 0; s < n_cmp; ++s)
+            for (size_t i = 0; i < a.steps[s].size(); ++i)
+                maxall = std::max(maxall, double(std::fabs(a.steps[s][i] - b.steps[s][i])));
         const bool top1 = ta[0].first == tb[0].first;
         fails += !top1 || !ids_eq;
         std::printf("PROMPT %zu %-48.48s n_prompt=%zu\n", pi + 1, ("'" + (long_mode ? std::string("long: ") + kLongQuestion : prompts[pi]) + "'").c_str(), ids.size());
         std::printf("  CPU    top5 %s\n  VULKAN top5 %s\n", fmt(ta).c_str(), fmt(tb).c_str());
         std::printf("  step1 max|logit diff|=%.4g top1_equal=%d top5_ids_equal=%d (all 5 ranks: %d)\n", maxdiff, top1,
                     ids_eq, ids_eq_all);
+        std::printf("  max|logit diff| over %zu steps with the same inputs = %.4g\n", n_cmp, maxall);
         std::printf("  greedy common prefix %zu / %zu (CPU %zu tokens, VULKAN %zu tokens)%s\n", same,
                     std::min(a.gen.size(), b.gen.size()), a.gen.size(), b.gen.size(),
                     a.gen == b.gen ? " IDENTICAL" : "");
