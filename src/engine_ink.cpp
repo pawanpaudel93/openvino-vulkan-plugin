@@ -439,6 +439,22 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             z.params.u[4] = part.off, z.params.u[5] = q_off, z.params.u[6] = o_off;
             z.params.f[0] = eps, z.params.f[1] = float(1.0 / std::sqrt(double(H)));
             z.storage = {{bs}, {part.b}, {b_cn}, {out}};
+            // Bind the rows the shader reads, not the whole buffers: at a block boundary the partial state is a row of
+            // the block-state buffer (BS(stored), right after the nb rows read), and two whole-buffer bindings of one
+            // buffer make WebGPU hosts (unkernel's kwvk binds read-only SPIR-V buffers read_write) copy one aside and
+            // break the compute pass. The rows never overlap, so the ranges don't. Offsets are multiples of H * 4
+            // bytes (9216 for Inkling-2-Mini's H = 2304, 256 for the tiny H = 64), which meet every storage offset
+            // alignment (Vulkan allows at most 256, WebGPU asks 256); for an H that doesn't, or a partial state among
+            // the rows read (no visit order makes one), keep the whole buffers. nb == 0 reads no block state: bind
+            // router_out there (in no other binding here; a size of 0 would mean the whole buffer again).
+            constexpr VkDeviceSize kAlign = 256;
+            const VkDeviceSize row = VkDeviceSize(H) * 4;
+            const bool part_in_read = part.b == bs && part.off >= bs_off && part.off < bs_off + nb * H;
+            if (row % kAlign == 0 && !part_in_read) {
+                z.params.u[3] = 0, z.params.u[4] = 0;
+                z.storage[0] = nb ? Range{bs, VkDeviceSize(bs_off) * 4, VkDeviceSize(nb) * row} : Range{bro};
+                z.storage[1] = Range{part.b, VkDeviceSize(part.off) * 4, row};
+            }
             push(z, barrier);
         };
         // sconv in place on x[x_off ..] (+ r[r_off ..] when add)
@@ -449,7 +465,9 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             z.params.u[0] = c, z.params.u[1] = K, z.params.u[2] = w_off, z.params.u[3] = s_off;
             z.params.u[4] = x_off, z.params.u[5] = add ? 1 : 0, z.params.u[6] = add ? res.off : 0;
             z.params.f[0] = float(C.static_conv_div);
-            z.storage = {{x}, {b_cn}, {b_conv}, {add ? res.b : x}};
+            // r is read only when add: otherwise bind router_out, a buffer in no other binding here (x again would be a
+            // second binding of x's buffer, and b_cn a second one of the constants; WebGPU hosts copy either aside)
+            z.storage = {{x}, {b_cn}, {b_conv}, {add ? res.b : bro}};
             z.groups = (c + 255) / 256;
             push(z, barrier);
         };
@@ -673,9 +691,19 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             sconv(babr, 0, H, r.conv_attn, conv_off(v.slot, 2), !v.boundary, in);
             // -- mlp_input (a boundary visit's input is the newest block state), message gate, norm
             bres(stored + (v.boundary ? 1 : 0), 0, Loc{babr, 0}, r.mlp_q, 1, bmlp, 0);
-            if (msgs)
-                gates(r, ll, {{Loc{bmlp, 0}, 3, Loc{bmlp, 0}}});
-            rms({bmlp}, r.post_norm, {bxn});
+            // The mlp message gate writes out of place, into gated_in's first slot: in place on mlp_in (h and y one
+            // range) makes WebGPU hosts copy h aside and break the compute pass. gated_in is dead here: its only
+            // writer is the attention-input gates above, read only by the input RMSNorms of this same visit (src[c],
+            // before the projections); every later visit that reads it writes it first (gates before its RMSNorms),
+            // the final residual and lm_head never touch it, the prefill programs are prefixes of these same
+            // dispatches, and no state variable maps to it (m_state_at holds the conv states). mlp_in after the
+            // gate was read only by the post_norm RMSNorm below, which now reads the gate's output instead.
+            Range mlp_in{bmlp, 0, VkDeviceSize(H) * 4};
+            if (msgs) {
+                gates(r, ll, {{Loc{bmlp, 0}, 3, Loc{gin, 0}}});
+                mlp_in = rng(Loc{gin, 0});
+            }
+            rms(mlp_in, r.post_norm, {bxn});
             // -- router (f32) and experts
             mvf(bxn, 0, r.router, E, H, brl, 0);
             {
