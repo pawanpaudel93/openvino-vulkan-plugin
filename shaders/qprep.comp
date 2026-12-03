@@ -1,0 +1,46 @@
+#version 450
+// Inkling-2 query (and relative-state) preparation, per head, in place (HF Inkling2LoopScaledL2Clip /
+// Inkling2LoopLogScaledL2Clip, modeling_inkling2_loop.py 190-236):
+//   v = x[h] * scale[h]                                   learned per-head, per-dim scale
+//   v = v * min(THRESH / (|v|_2 + EPS), 1)                L2 clip (EPS = 1e-6 in HF)
+//   LOG: v = v * (1 + ALPHA * log(max((pos + 1) / NFLOOR, 1)))   log scaling (full-attention layers), pos = st.pos
+// x[X_OFF + h * HD + i] for NH heads of HD values; the scale [NH][HD] at S_OFF (floats) of the constants buffer.
+// One workgroup per head; any HD (strided by 256). Also fits the relative-position bias's 16-d states (D13).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) buffer X { float x[]; };
+layout(std430, binding = 3) readonly buffer N { float cn[]; };
+#define HD     p.u0.x
+#define NH     p.u0.y
+#define S_OFF  p.u0.z
+#define LOGSC  p.u0.w   // 1: apply the log scaling
+#define X_OFF  p.u1.x
+#define THRESH p.f0.x
+#define ALPHA  p.f0.y
+#define NFLOOR p.f0.z
+#define EPS    p.f0.w
+shared float red[256];
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint h = wg_index();
+    if (h >= NH)
+        return;
+    uint base = X_OFF + h * HD, sb = S_OFF + h * HD;
+    float ss = 0.0;
+    for (uint i = t; i < HD; i += 256u) {
+        float v = x[base + i] * cn[sb + i];
+        ss += v * v;
+    }
+    red[t] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    float f = min(THRESH / (sqrt(red[0]) + EPS), 1.0);
+    if (LOGSC == 1u)
+        f *= 1.0 + ALPHA * log(max(float(st.pos + 1u) / NFLOOR, 1.0));
+    for (uint i = t; i < HD; i += 256u)
+        x[base + i] = x[base + i] * cn[sb + i] * f;
+}

@@ -1095,6 +1095,54 @@ void test_matvec_f32(Ctx& c, uint32_t in, uint32_t rows, uint32_t nb, bool trans
     check_kept(name.c_str(), all, y0, out_off + size_t(nb) * rows, all.size());
 }
 
+// ---- D9 qprep: Inkling2LoopScaledL2Clip (HF 190-202) and Inkling2LoopLogScaledL2Clip (223-236, log scale 205-220):
+//   v = x * scale; v *= min(thr / (|v| + 1e-6), 1); full layers: v *= 1 + alpha * log(max((pos + 1) / n_floor, 1))
+// Heads alternate small / large norms so the clip is both hit and not hit; head 2 is all zeros (norm 0).
+void test_qprep(Ctx& c, uint32_t hd, uint32_t nh, uint32_t pos, bool logsc, float thr, float alpha, float nfloor) {
+    const uint32_t s_off = 6, x_off = 4;
+    std::vector<float> x(x_off + size_t(nh) * hd);
+    for (uint32_t h = 0; h < nh; ++h) {
+        const float m = h == 2 ? 0.f : (h % 2 ? 4.f : 0.5f);
+        auto v = randf(hd, -m, m);
+        std::copy(v.begin(), v.end(), x.begin() + x_off + size_t(h) * hd);
+    }
+    auto cn = randf(s_off + size_t(nh) * hd, 0.5f, 1.5f);
+    const Buffer *bx = c.buf("x", x), *bn = c.buf("n", cn);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("qprep");
+    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = s_off, d.params.u[3] = logsc ? 1 : 0, d.params.u[4] = x_off;
+    d.params.f[0] = thr, d.params.f[1] = alpha, d.params.f[2] = nfloor, d.params.f[3] = 1e-6f;
+    d.storage = {{bx}, {bn}};
+    d.groups = nh;
+    c.run({d}, 0, pos);
+    auto all = c.get<float>(bx, x.size());
+    std::vector<float> got(all.begin() + x_off, all.end());
+    std::vector<double> want(size_t(nh) * hd);
+    uint32_t clipped = 0;
+    const double tau = logsc ? 1.0 + double(alpha) * std::log(std::max((pos + 1.0) / nfloor, 1.0)) : 1.0;
+    for (uint32_t h = 0; h < nh; ++h) {
+        double ss = 0;
+        std::vector<double> v(hd);
+        for (uint32_t i = 0; i < hd; ++i) {
+            v[i] = double(x[x_off + size_t(h) * hd + i]) * cn[s_off + size_t(h) * hd + i];
+            ss += v[i] * v[i];
+        }
+        const double f = std::min(thr / (std::sqrt(ss) + 1e-6), 1.0);
+        clipped += f < 1.0;
+        for (uint32_t i = 0; i < hd; ++i)
+            want[size_t(h) * hd + i] = v[i] * f * tau;
+    }
+    char name[96];
+    std::snprintf(name, sizeof name, "qprep hd%u x%u pos %u%s (clip %u/%u)", hd, nh, pos, logsc ? " log" : "", clipped,
+                  nh);
+    report(name, got, want, 1e-5);
+    if (clipped == 0 || clipped == nh) {
+        std::printf("  %s: the clip must be both hit and not hit\n", name);
+        ++failures;
+    }
+    check_kept(name, all, x, 0, x_off);
+}
+
 }  // namespace
 
 int main() {
@@ -1237,6 +1285,17 @@ int main() {
         test_matvec_f32(c, 16, 1024, 24, true, false);
         test_matvec_f32(c, 16, 1023, 3, true, true);
         test_matvec_f32(c, 64, 300, 1, true, false);
+        // D9 q prep: sliding (no log) and full layers around the log-scaling floor (n_floor 8192: factor 1 up to
+        // position 8191), the tiny config's floor 4, and the relative states (d_rel 16, clip 8)
+        test_qprep(c, 128, 24, 0, false, 22.627416997969522f, 0.1f, 8192.f);
+        test_qprep(c, 128, 24, 5000, false, 22.627416997969522f, 0.1f, 8192.f);
+        for (uint32_t pos : {0u, 8190u, 8191u, 8192u, 50000u, 1000000u})
+            test_qprep(c, 128, 24, pos, true, 22.627416997969522f, 0.1f, 8192.f);
+        for (uint32_t pos : {2u, 3u, 4u, 100u})
+            test_qprep(c, 128, 6, pos, true, 22.627416997969522f, 0.1f, 4.f);
+        test_qprep(c, 16, 24, 77, false, 8.f, 0.1f, 8192.f);
+        test_qprep(c, 16, 24, 9000, true, 8.f, 0.1f, 8192.f);
+        test_qprep(c, 300, 5, 9000, true, 22.627416997969522f, 0.1f, 8192.f);  // head dim above 256
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;
