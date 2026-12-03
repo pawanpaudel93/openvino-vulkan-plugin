@@ -1742,6 +1742,8 @@ void test_msg_gate(Ctx& c, uint32_t H, uint32_t rank, bool inplace) {
     const auto& before = inplace ? h : y0;
     check_kept(name, all, before, 0, y_off);
     check_kept(name, all, before, y_off + H, all.size());
+}
+
 // ---- Inkling attention (D13 relative-position bias, D14 sink, D15 attention). The CPU references follow the HF
 // code (transformers 5.24.0, models/inkling2_loop/modeling_inkling2_loop.py), not the kernels:
 //   Inkling2LoopRelativePositionBias.forward (239-270): relative_states = linear(h).view(.., NH, DR), then the norm:
