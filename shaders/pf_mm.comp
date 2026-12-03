@@ -6,6 +6,10 @@
 // Tiled matrix x matrix: a workgroup computes 64 rows x 64 tokens, stepping over the input 16 columns at a time
 // through shared memory, so every weight is read once per 64-token tile instead of once per token.
 // 256 invocations, each owning 4 rows x 4 tokens. Shared memory: 2 x 16 x 64 floats = 8 KiB.
+// No private arrays: each of an invocation's 16 sums is its own variable (acc00 .. acc33: row j, token i), and the loops
+// over them are written out by the FOR_J / FOR_I macros. A private array indexed in a loop lands in slow memory on Metal
+// (WebGPU through kwvk): this kernel's 256-token chunk took 29.4 ms with the array, 4.5 ms without (dense layers, Brave,
+// M4 Max). Each sum keeps its order (ascending columns), so the results are the same bit for bit.
 // MODE 0: store; 1: add (fused residual add); 2: Y = swish(Y) * v (SwiGLU: the gate's output is already in Y).
 // -DZP (pf_mm_zp): u8 / u4 weights with a zero point per scale slot, subtracted as the tile is loaded.
 #include "common.glsl"
@@ -26,6 +30,33 @@ layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
 #endif
 shared float ws[BK][BM];
 shared float xs[BK][BN];
+
+// rows j (tr + 16 j) and tokens i (tn + 16 i) of an invocation, written out
+#define FOR_J(X)       X(0) X(1) X(2) X(3)
+#define FOR_I(X)       X(0) X(1) X(2) X(3)
+#define FOR_I_OF(X, j) X(j, 0) X(j, 1) X(j, 2) X(j, 3)
+#define DECL_JI(j, i)  float acc##j##i = 0.0;
+#define DECL_J(j)      FOR_I_OF(DECL_JI, j)
+#define LOAD_A(j)      float a##j = ws[k][tr + 16u * uint(j)];
+#define LOAD_B(i)      float b##i = xs[k][tn + 16u * uint(i)];
+#define FMA_JI(j, i)   acc##j##i += a##j * b##i;
+#define FMA_J(j)       FOR_I_OF(FMA_JI, j)
+#define STORE_JI(j, i) { uint tok = tok0 + tn + 16u * uint(i); if (tok < cnt) put(tok * ROWS + row, s * acc##j##i); }
+#define STORE_J(j)     { uint row = row0 + tr + 16u * uint(j); \
+                         if (row < ROWS) { float s = FMT == 0u ? sc[SCALE_OFF + row] : 1.0; FOR_I_OF(STORE_JI, j) } }
+
+void put(uint o, float v) {
+    if (MODE == 0u) {
+        y[o] = v;
+    } else if (MODE == 1u) {
+        y[o] += v;
+    } else {
+        float g = y[o];
+        // swish(g) = g * sigmoid(g); the clamp keeps exp() finite (as gateup.comp)
+        y[o] = g / (1.0 + exp(clamp(-g, -80.0, 80.0))) * v;
+    }
+}
+
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint n_rt = (ROWS + BM - 1u) / BM;
@@ -35,9 +66,7 @@ void main() {
     if (tok0 >= cnt)
         return;  // the whole workgroup: this token tile is past the chunk's end
     uint tr = t % 16u, tn = t / 16u;
-    float acc[16];
-    for (uint i = 0u; i < 16u; ++i)
-        acc[i] = 0.0;
+    FOR_J(DECL_J)
     // loaders: X tile 64 tokens x 16 columns = 256 vec4 (one each); W tile 64 rows x 16 columns
     uint lx_tok = t / 4u, lx_q = t % 4u;
     bool lx_ok = tok0 + lx_tok < cnt;
@@ -87,37 +116,11 @@ void main() {
         }
         barrier();
         for (uint k = 0u; k < BK; ++k) {
-            vec4 a = vec4(ws[k][tr], ws[k][tr + 16u], ws[k][tr + 32u], ws[k][tr + 48u]);
-            vec4 b = vec4(xs[k][tn], xs[k][tn + 16u], xs[k][tn + 32u], xs[k][tn + 48u]);
-            for (uint j = 0u; j < 4u; ++j) {
-                acc[j * 4u + 0u] += a[j] * b.x;
-                acc[j * 4u + 1u] += a[j] * b.y;
-                acc[j * 4u + 2u] += a[j] * b.z;
-                acc[j * 4u + 3u] += a[j] * b.w;
-            }
+            FOR_J(LOAD_A)
+            FOR_I(LOAD_B)
+            FOR_J(FMA_J)
         }
         barrier();  // the tiles are overwritten by the next step
     }
-    for (uint j = 0u; j < 4u; ++j) {
-        uint row = row0 + tr + 16u * j;
-        if (row >= ROWS)
-            continue;
-        float s = FMT == 0u ? sc[SCALE_OFF + row] : 1.0;
-        for (uint b = 0u; b < 4u; ++b) {
-            uint tok = tok0 + tn + 16u * b;
-            if (tok >= cnt)
-                continue;
-            uint o = tok * ROWS + row;
-            float v = s * acc[j * 4u + b];
-            if (MODE == 0u) {
-                y[o] = v;
-            } else if (MODE == 1u) {
-                y[o] += v;
-            } else {
-                float g = y[o];
-                // swish(g) = g * sigmoid(g); the clamp keeps exp() finite (as gateup.comp)
-                y[o] = g / (1.0 + exp(clamp(-g, -80.0, 80.0))) * v;
-            }
-        }
-    }
+    FOR_J(STORE_J)
 }
