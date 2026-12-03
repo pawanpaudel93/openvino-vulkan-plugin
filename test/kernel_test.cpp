@@ -1539,6 +1539,61 @@ void test_softcap(Ctx& c, uint32_t len) {
     check_kept("softcap", all, y, off + len, all.size());
 }
 
+// ---- D11 dynconv: Inkling2LoopDynamicShortConvolution (HF 396-455) for one token at a time: taps
+// static_weight.T.view(heads, -1, K) + weight_proj(input).view(heads, 1, K), windows flipped so tap l is l tokens
+// back (446), (sum + x) / sqrt(2K + 1) (454); the state is the conv cache (update_conv_state)
+void test_dynconv(Ctx& c, uint32_t ch, uint32_t nh, uint32_t k, uint32_t steps) {
+    const uint32_t w_off = 4, s_off = 3, x_off = 2, d_off = 5, km = k - 1;
+    auto cn = randf(w_off + size_t(k) * ch, -0.5f, 0.5f);  // static_weight [K][C]
+    auto s0 = randf(s_off + size_t(ch) * km + 2, -2, 2);
+    const Buffer *bn = c.buf("n", cn), *bs = c.buf("s", s0);
+    std::vector<std::vector<double>> st(ch);  // the last K-1 inputs, oldest first
+    for (uint32_t i = 0; i < ch; ++i)
+        for (uint32_t j = 0; j < km; ++j)
+            st[i].push_back(s0[s_off + size_t(i) * km + j]);
+    const std::string tag = "dynconv C" + std::to_string(ch) + " H" + std::to_string(nh) + " K" + std::to_string(k);
+    for (uint32_t t = 0; t < steps; ++t) {
+        auto x = randf(x_off + ch + 1, -3, 3);
+        auto dw = randf(d_off + size_t(nh) * k, -1, 1);  // weight_proj output [heads * K]
+        const Buffer *bx = c.buf("x", x), *bd = c.buf("d", dw);
+        Dispatch d;
+        d.kernel = &c.dev.kernel("dynconv");
+        d.params.u[0] = ch, d.params.u[1] = k, d.params.u[2] = nh, d.params.u[3] = w_off;
+        d.params.u[4] = s_off, d.params.u[5] = d_off, d.params.u[6] = x_off;
+        d.params.f[0] = float(std::sqrt(double(2 * k + 1)));
+        d.storage = {{bx}, {bn}, {bd}, {bs}};
+        d.groups = (ch + 255) / 256;
+        c.run({d}, 0, t);
+        auto all = c.get<float>(bx, x.size());
+        std::vector<float> got(all.begin() + x_off, all.begin() + x_off + ch);
+        std::vector<double> want(ch);
+        const uint32_t per = ch / nh;
+        for (uint32_t i = 0; i < ch; ++i) {
+            // context = cat(state, x); windows[..., lag] = context[K-1-lag]
+            std::vector<double> ctx(st[i]);
+            ctx.push_back(x[x_off + i]);
+            double o = 0;
+            for (uint32_t l = 0; l < k; ++l) {
+                const double wl = double(cn[w_off + size_t(l) * ch + i]) + dw[d_off + (i / per) * k + l];
+                o += wl * ctx[km - l];
+            }
+            want[i] = (o + x[x_off + i]) / std::sqrt(double(2 * k + 1));
+            st[i].assign(ctx.end() - km, ctx.end());
+        }
+        report((tag + " token " + std::to_string(t)).c_str(), got, want, 1e-5);
+        check_kept(tag.c_str(), all, x, 0, x_off);
+        check_kept(tag.c_str(), all, x, x_off + ch, all.size());
+    }
+    auto sall = c.get<float>(bs, s0.size());
+    std::vector<float> got(sall.begin() + s_off, sall.begin() + s_off + size_t(ch) * km);
+    std::vector<double> want;
+    for (uint32_t i = 0; i < ch; ++i)
+        want.insert(want.end(), st[i].begin(), st[i].end());
+    report((tag + " (state)").c_str(), got, want, 0);
+    check_kept((tag + " (state)").c_str(), sall, s0, 0, s_off);
+    check_kept((tag + " (state)").c_str(), sall, s0, s_off + size_t(ch) * km, sall.size());
+}
+
 }  // namespace
 
 int main() {
@@ -1710,6 +1765,10 @@ int main() {
         // D26 logits softcap over the real head's 200058 rows
         test_softcap(c, 200058);
         test_softcap(c, 1000);
+        // D11 dynamic k/v conv of the full layers (C 1024 = 8 heads x 128)
+        test_dynconv(c, 1024, 8, 4, 5);
+        test_dynconv(c, 96, 3, 3, 4);
+        test_dynconv(c, 64, 1, 2, 3);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

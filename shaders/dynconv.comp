@@ -1,0 +1,46 @@
+#version 450
+// Inkling-2 dynamic short convolution (keys and values of the full-attention layers), one decode token, in place
+// (HF Inkling2LoopDynamicShortConvolution, modeling_inkling2_loop.py 396-455): channel c belongs to head
+// h = c / (C / NH); its tap for backward distance l (l = 0 is the current token) is
+//   w_l = static[l][c] + dyn[h][l]
+// where static is static_weight [K][C] (HF 411, at W_OFF of the constants buffer) and dyn = weight_proj(input)
+// [NH][K] (the u8 projection's output, at D_OFF of its buffer, HF 430-432). With lag(l) the input l steps back:
+//   x[c] <- (sum_l w_l * lag(l) + x[c]) / DIV     DIV = sqrt(2K + 1) in HF
+//   lag(0) = x[c], lag(l) = state[c][K-1-l]       state [C][K-1] f32 at S_OFF, oldest first (as sconv.comp)
+//   state[c] <- the last K-1 inputs
+// Note the tap order is the reverse of sconv.comp's torch Conv1d weight. x at X_OFF. One invocation per channel,
+// K <= 8.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) buffer X { float x[]; };
+layout(std430, binding = 3) readonly buffer N { float cn[]; };
+layout(std430, binding = 4) readonly buffer D { float dw[]; };
+layout(std430, binding = 5) buffer CS { float cs[]; };
+#define C     p.u0.x
+#define K     p.u0.y
+#define NH    p.u0.z
+#define W_OFF p.u0.w
+#define S_OFF p.u1.x
+#define D_OFF p.u1.y
+#define X_OFF p.u1.z
+#define DIV   p.f0.x
+void main() {
+    uint c = wg_index() * 256u + gl_LocalInvocationID.x;
+    if (c >= C)
+        return;
+    uint km = K - 1u, sb = S_OFF + c * km, h = c / (C / NH), db = D_OFF + h * K;
+    float xc = x[X_OFF + c];
+    float win[8];
+    for (uint k = 0u; k < km; ++k)
+        win[k] = cs[sb + k];
+    float acc = 0.0;
+    for (uint l = 0u; l < K; ++l) {
+        float v = l == 0u ? xc : win[km - l];
+        acc += (cn[W_OFF + l * C + c] + dw[db + l]) * v;
+    }
+    x[X_OFF + c] = (acc + xc) / DIV;
+    for (uint k = 0u; k + 1u < km; ++k)
+        cs[sb + k] = win[k + 1u];
+    if (km > 0u)
+        cs[sb + km - 1u] = xc;
+}

@@ -78,7 +78,7 @@ foreach(k ${ZP_KERNELS})
     list(APPEND SPV_INCS ${out})
 endforeach()
 # Inkling-2 kernels (new sources; they also include ink.glsl). Built for every model, created only when used.
-set(INK_KERNELS matvec_f32 qprep sconv kvstore router softcap)
+set(INK_KERNELS matvec_f32 qprep sconv kvstore router softcap dynconv)
 foreach(k ${INK_KERNELS})
     set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
     set(out ${SPV_DIR}/${k}.spv.inc)

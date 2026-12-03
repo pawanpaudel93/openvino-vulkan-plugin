@@ -92,6 +92,9 @@ const uint32_t kSpvQprep[] = {
 const uint32_t kSpvSconv[] = {
 #include "sconv.spv.inc"
 };
+const uint32_t kSpvDynconv[] = {
+#include "dynconv.spv.inc"
+};
 const uint32_t kSpvKvstore[] = {
 #include "kvstore.spv.inc"
 };
@@ -130,6 +133,7 @@ const Embedded kEmbedded[] = {
     {"matvec_f32", kSpvMatvecF32, sizeof kSpvMatvecF32, 3},
     {"qprep", kSpvQprep, sizeof kSpvQprep, 2},
     {"sconv", kSpvSconv, sizeof kSpvSconv, 4},
+    {"dynconv", kSpvDynconv, sizeof kSpvDynconv, 4},
     {"kvstore", kSpvKvstore, sizeof kSpvKvstore, 4},
     {"router", kSpvRouter, sizeof kSpvRouter, 3},
     {"softcap", kSpvSoftcap, sizeof kSpvSoftcap, 1},
