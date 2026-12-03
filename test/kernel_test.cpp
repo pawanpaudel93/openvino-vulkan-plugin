@@ -1594,6 +1594,149 @@ void test_dynconv(Ctx& c, uint32_t ch, uint32_t nh, uint32_t k, uint32_t steps) 
     check_kept((tag + " (state)").c_str(), sall, s0, s_off + size_t(ch) * km, sall.size());
 }
 
+// ---- D3 / D4 blockres: Inkling2LoopBlockAttentionResidual (HF 828-853) and Inkling2LoopMessageAttentionResidual
+// (145-173): stacked = cat(block_states, partial); unweighted RMSNorm (67-76, eps 1e-6); eager_attention_forward
+// (111-142) with the learned queries, keys = values = the normed stack, scaling H^-0.5, f32 softmax
+void test_blockres(Ctx& c, uint32_t H, uint32_t nb, uint32_t nq, float qmag) {
+    const uint32_t bs_off = 3, p_off = 5, q_off = 7, o_off = 2, tail = 3;
+    std::vector<float> bsv(bs_off);
+    for (uint32_t n = 0; n < nb; ++n) {
+        auto r = randf(H, -0.7f * (n + 1), 0.7f * (n + 1));
+        bsv.insert(bsv.end(), r.begin(), r.end());
+    }
+    bsv.push_back(1.f);  // a non-empty buffer when nb = 0
+    auto part = randf(p_off + H, -5, 5);
+    auto cn = randf(q_off + size_t(nq) * H, -qmag, qmag);
+    auto o0 = randf(o_off + size_t(nq) * H + tail);
+    const Buffer *bb = c.buf("bs", bsv), *bp = c.buf("p", part), *bn = c.buf("n", cn), *bo = c.buf("o", o0);
+    const float scale = float(1.0 / std::sqrt(double(H)));
+    Dispatch d;
+    d.kernel = &c.dev.kernel("blockres");
+    d.params.u[0] = H, d.params.u[1] = nb, d.params.u[2] = nq, d.params.u[3] = bs_off;
+    d.params.u[4] = p_off, d.params.u[5] = q_off, d.params.u[6] = o_off;
+    d.params.f[0] = 1e-6f, d.params.f[1] = scale;
+    d.storage = {{bb}, {bp}, {bn}, {bo}};
+    c.run({d}, 0, 0);
+    auto all = c.get<float>(bo, o0.size());
+    std::vector<float> got(all.begin() + o_off, all.begin() + o_off + size_t(nq) * H);
+    // reference
+    const uint32_t N = nb + 1;
+    std::vector<std::vector<double>> s(N, std::vector<double>(H));
+    for (uint32_t n = 0; n < N; ++n) {
+        double ss = 0;
+        for (uint32_t i = 0; i < H; ++i) {
+            const double v = n < nb ? bsv[bs_off + size_t(n) * H + i] : part[p_off + i];
+            s[n][i] = v;
+            ss += v * v;
+        }
+        const double r = 1.0 / std::sqrt(ss / H + 1e-6);
+        for (auto& v : s[n])
+            v *= r;
+    }
+    std::vector<double> want(size_t(nq) * H);
+    double pmax = 0;
+    for (uint32_t q = 0; q < nq; ++q) {
+        std::vector<double> a(N);
+        double m = -1e300;
+        for (uint32_t n = 0; n < N; ++n) {
+            double dt = 0;
+            for (uint32_t i = 0; i < H; ++i)
+                dt += double(cn[q_off + size_t(q) * H + i]) * s[n][i];
+            a[n] = dt / std::sqrt(double(H));
+            m = std::max(m, a[n]);
+        }
+        double sum = 0;
+        for (auto& v : a)
+            sum += (v = std::exp(v - m));
+        for (uint32_t n = 0; n < N; ++n) {
+            pmax = std::max(pmax, a[n] / sum);
+            for (uint32_t i = 0; i < H; ++i)
+                want[size_t(q) * H + i] += a[n] / sum * s[n][i];
+        }
+    }
+    char name[96];
+    std::snprintf(name, sizeof name, "blockres H%u blocks %u q%u (max p %.3f)", H, nb, nq, pmax);
+    report(name, got, want, 1e-5);
+    check_kept(name, all, o0, 0, o_off);
+    check_kept(name, all, o0, o_off + size_t(nq) * H, all.size());
+}
+
+// ---- D5 msg_gate: Inkling2LoopMessageGate (HF 79-96) as recorded: msg_gate prep (the two unweighted RMSNorms,
+// concatenated), the u8 down_proj (matvec_zp), the f32 forget / message projections (one matvec_f32 over both,
+// adjacent), msg_gate mix ((1 - tanh f) * h + tanh g * m). `inplace`: the mix writes over h.
+void test_msg_gate(Ctx& c, uint32_t H, uint32_t rank, bool inplace) {
+    const uint32_t h_off = 3, m_off = 1, y_off = inplace ? h_off : 2, w_off = 5;
+    auto h = randf(h_off + H + 2, -3, 3), m = randf(m_off + H, -0.2f, 0.2f);
+    ZWeight down = make_zweight(rank, 2 * H, 0);
+    ScaleZp sz;
+    const uint32_t soff = sz.add(down, 3);
+    auto cn = randf(w_off + size_t(2) * H * rank, -0.004f, 0.004f);  // forget [H][rank], then message [H][rank]
+    auto y0 = randf(y_off + H + 2);
+    const Buffer *bh = c.buf("h", h), *bm = c.buf("m", m), *bn = c.buf("n", cn);
+    const Buffer *bw = c.buf("w", down.bytes), *bs = c.buf("s", sz.sc), *bz = c.buf("z", sz.zp_words());
+    const Buffer *bzin = c.buf("zin", nullptr, 2 * H * 4), *bzr = c.buf("zr", nullptr, rank * 4);
+    const Buffer* bfg = c.buf("fg", nullptr, 2 * H * 4);
+    const Buffer* by = inplace ? bh : c.buf("y", y0);
+    std::vector<Dispatch> ds(4);
+    ds[0].kernel = &c.dev.kernel("msg_gate");
+    ds[0].params.u[0] = H, ds[0].params.u[1] = 0, ds[0].params.u[2] = h_off, ds[0].params.u[3] = m_off;
+    ds[0].params.u[4] = 0, ds[0].params.u[5] = 0, ds[0].params.f[0] = 1e-6f;
+    ds[0].storage = {{bh}, {bm}, {bfg}, {bzin}};
+    ds[1].kernel = &c.dev.kernel("matvec_zp");
+    ds[1].params.u[0] = 2 * H, ds[1].params.u[1] = rank, ds[1].params.u[2] = 0, ds[1].params.u[3] = soff;
+    ds[1].storage = {{bzin}, {bw}, {bs}, {bzr}, {bz}};
+    ds[1].groups = (rank + 7) / 8;
+    ds[2].kernel = &c.dev.kernel("matvec_f32");
+    ds[2].params.u[0] = rank, ds[2].params.u[1] = 2 * H, ds[2].params.u[2] = 0, ds[2].params.u[3] = w_off;
+    ds[2].params.u[6] = 1;
+    ds[2].storage = {{bzr}, {bn}, {bfg}};
+    ds[2].groups = (2 * H + 7) / 8;
+    ds[3].kernel = &c.dev.kernel("msg_gate");
+    ds[3].params.u[0] = H, ds[3].params.u[1] = 1, ds[3].params.u[2] = h_off, ds[3].params.u[3] = m_off;
+    ds[3].params.u[4] = 0, ds[3].params.u[5] = y_off, ds[3].params.f[0] = 1e-6f;
+    ds[3].storage = {{bh}, {bm}, {bfg}, {by}};
+    ds[3].groups = (H + 255) / 256;
+    c.run(ds, 0, 0);
+    // reference (HF 89-96)
+    double sh = 0, sm = 0;
+    for (uint32_t i = 0; i < H; ++i)
+        sh += double(h[h_off + i]) * h[h_off + i], sm += double(m[m_off + i]) * m[m_off + i];
+    const double rh = 1.0 / std::sqrt(sh / H + 1e-6), rm = 1.0 / std::sqrt(sm / H + 1e-6);
+    std::vector<double> zin(2 * H);
+    std::vector<float> zin_f(2 * H);
+    for (uint32_t i = 0; i < H; ++i) {
+        zin[i] = h[h_off + i] * rh, zin[H + i] = m[m_off + i] * rm;
+        zin_f[i] = float(zin[i]), zin_f[H + i] = float(zin[H + i]);
+    }
+    std::vector<double> z(rank);
+    for (uint32_t r = 0; r < rank; ++r)
+        for (uint32_t i = 0; i < 2 * H; ++i)
+            z[r] += down.w(r, i) * zin[i];
+    std::vector<double> want(H);
+    double fmax = 0;
+    for (uint32_t i = 0; i < H; ++i) {
+        double fa = 0, ga = 0;
+        for (uint32_t r = 0; r < rank; ++r) {
+            fa += double(cn[w_off + size_t(i) * rank + r]) * z[r];
+            ga += double(cn[w_off + size_t(H + i) * rank + r]) * z[r];
+        }
+        const double f = std::tanh(fa), g = std::tanh(ga);
+        fmax = std::max(fmax, std::fabs(f));
+        want[i] = (1 - f) * h[h_off + i] + g * m[m_off + i];
+    }
+    const std::string tag = "msg_gate H" + std::to_string(H) + " r" + std::to_string(rank) + (inplace ? " in place" : "");
+    report((tag + " prep").c_str(), c.get<float>(bzin, 2 * H), zin, 1e-5);
+    report((tag + " down_proj").c_str(), c.get<float>(bzr, rank), z, 1e-5);
+    auto all = c.get<float>(by, inplace ? h.size() : y0.size());
+    std::vector<float> got(all.begin() + y_off, all.begin() + y_off + H);
+    char name[128];
+    std::snprintf(name, sizeof name, "%s out (max|tanh f| %.2f)", tag.c_str(), fmax);
+    report(name, got, want, 1e-5);
+    const auto& before = inplace ? h : y0;
+    check_kept(name, all, before, 0, y_off);
+    check_kept(name, all, before, y_off + H, all.size());
+}
+
 }  // namespace
 
 int main() {
@@ -1769,6 +1912,20 @@ int main() {
         test_dynconv(c, 1024, 8, 4, 5);
         test_dynconv(c, 96, 3, 3, 4);
         test_dynconv(c, 64, 1, 2, 3);
+        // D3 / D4 block attention residual (1 query: attention_input on sliding layers, mlp_input, final_input;
+        // 3: attention_input on full layers; 4: message_input) over 1..5 stacked states; D5 message gates
+        test_blockres(c, 2304, 0, 1, 4.f);
+        test_blockres(c, 2304, 1, 1, 4.f);
+        test_blockres(c, 2304, 4, 1, 4.f);
+        test_blockres(c, 2304, 3, 3, 4.f);
+        test_blockres(c, 2304, 4, 3, 4.f);
+        test_blockres(c, 2304, 2, 4, 4.f);
+        test_blockres(c, 2304, 4, 4, 60.f);  // sharp softmax
+        test_blockres(c, 1001, 4, 4, 4.f);
+        test_blockres(c, 64, 2, 2, 4.f);
+        test_msg_gate(c, 2304, 64, false);
+        test_msg_gate(c, 2304, 64, true);
+        test_msg_gate(c, 1000, 16, false);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;

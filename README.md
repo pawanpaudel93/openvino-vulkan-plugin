@@ -334,7 +334,12 @@ python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and
    chunks starting at 0, mid-cache and near position 4096, and int8 / int4 / SwiGLU matmuls. Every zero-point kernel
    (decode matvec int8 / int4, the lm_head's row parts, gate/up in every mix of u8, u4, i8 and i4, embedding, prefill
    matmul and embedding) is checked against the same reference with odd row counts and zero points of 0, the maximum
-   (255 / 15), the middle and random values.
+   (255 / 15), the middle and random values. The Inkling-2 kernels (not yet wired into a model: f32 matvec, query
+   prep, static and dynamic short convs, key clip / value norm / KV store, router, logits softcap, block attention
+   residual, message gates) are checked against references written from the Hugging Face `inkling2_loop` code, with
+   the clip thresholds hit and not hit, positions around the log-scaling floor, a ring KV slot, and router exact ties
+   (to the lower expert index) and near ties (any pick within 8 f32 ulps of the exact ranks is accepted, since the
+   last bit of each implementation's sigmoid decides those).
 2. **OpenVINO runtime, CPU vs VULKAN** (`model_test`): four chat-templated prompts give the same token ids on CPU
    (`INFERENCE_PRECISION_HINT=f32`, `DYNAMIC_QUANTIZATION_GROUP_SIZE=0`) and VULKAN, then 64 greedy steps. The long
    mode runs a ~2,870-token prompt and compares 16 greedy steps.

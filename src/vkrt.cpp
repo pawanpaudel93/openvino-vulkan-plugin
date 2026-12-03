@@ -104,6 +104,12 @@ const uint32_t kSpvRouter[] = {
 const uint32_t kSpvSoftcap[] = {
 #include "softcap.spv.inc"
 };
+const uint32_t kSpvBlockres[] = {
+#include "blockres.spv.inc"
+};
+const uint32_t kSpvMsgGate[] = {
+#include "msg_gate.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -137,6 +143,8 @@ const Embedded kEmbedded[] = {
     {"kvstore", kSpvKvstore, sizeof kSpvKvstore, 4},
     {"router", kSpvRouter, sizeof kSpvRouter, 3},
     {"softcap", kSpvSoftcap, sizeof kSpvSoftcap, 1},
+    {"blockres", kSpvBlockres, sizeof kSpvBlockres, 4},
+    {"msg_gate", kSpvMsgGate, sizeof kSpvMsgGate, 4},
 };
 
 [[noreturn]] void fail(const std::string& what, VkResult r) {

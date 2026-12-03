@@ -1,0 +1,64 @@
+#version 450
+// Inkling-2 message gate, one decode token, f32 (HF Inkling2LoopMessageGate, modeling_inkling2_loop.py 79-96):
+//   z  = down_proj(cat(rmsnorm(h), rmsnorm(m)))      rmsnorm unweighted, eps EPS; down_proj is a u8 linear [rank][2H]
+//   f  = tanh(forget_gate_proj(z)),  g = tanh(message_gate_proj(z))      f32 [H][rank] linears (matvec_f32)
+//   y  = (1 - f) * h + g * m
+// Two modes of this kernel bracket the linears:
+//   MODE 0 (prep, 1 workgroup):    y[Y_OFF + i] = h[i] * rh,  y[Y_OFF + H + i] = m[i] * rm   (the [2H] input of down_proj)
+//   MODE 1 (mix, ceil(H/256) wgs): y[Y_OFF + i] = (1 - tanh(fg[FG_OFF + i])) * h[i] + tanh(fg[FG_OFF + H + i]) * m[i]
+//     fg holds the two projections' raw outputs, forget first then message (one matvec_f32 when the two weights
+//     are adjacent, or two writing FG_OFF and FG_OFF + H).
+// h at H_OFF, m at M_OFF of their buffers. y must not overlap h or m in MODE 0; in MODE 1 y may be h itself (in place).
+#include "common.glsl"
+#include "ink.glsl"
+layout(local_size_x = 256) in;
+layout(std430, binding = 2) readonly buffer HB { float hb[]; };
+layout(std430, binding = 3) readonly buffer MB { float mb[]; };
+layout(std430, binding = 4) readonly buffer FG { float fg[]; };
+layout(std430, binding = 5) buffer Y { float y[]; };
+#define H      p.u0.x
+#define MODE   p.u0.y
+#define H_OFF  p.u0.z
+#define M_OFF  p.u0.w
+#define FG_OFF p.u1.x
+#define Y_OFF  p.u1.y
+#define EPS    p.f0.x
+shared float red[256];
+
+float reduce(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    if (MODE == 0u) {
+        float sh = 0.0, sm = 0.0;
+        for (uint i = t; i < H; i += 256u) {
+            float a = hb[H_OFF + i], b = mb[M_OFF + i];
+            sh += a * a;
+            sm += b * b;
+        }
+        float rh = 1.0 / sqrt(reduce(sh) / float(H) + EPS);
+        float rm = 1.0 / sqrt(reduce(sm) / float(H) + EPS);
+        for (uint i = t; i < H; i += 256u) {
+            y[Y_OFF + i] = hb[H_OFF + i] * rh;
+            y[Y_OFF + H + i] = mb[M_OFF + i] * rm;
+        }
+        return;
+    }
+    uint i = wg_index() * 256u + t;
+    if (i >= H)
+        return;
+    float f = ink_tanh(fg[FG_OFF + i]), g = ink_tanh(fg[FG_OFF + H + i]);
+    y[Y_OFF + i] = (1.0 - f) * hb[H_OFF + i] + g * mb[M_OFF + i];
+}
