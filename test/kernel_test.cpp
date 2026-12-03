@@ -1901,7 +1901,11 @@ int main() {
         test_kvstore(c, 128, 8, 64, 37, 0);
         test_kvstore(c, 128, 8, 64, 63, 0);
         test_kvstore(c, 128, 8, 1024, 1500, 1024);
-        test_kvstore(c, 128, 8, 1024, 1023, 1024);
+        // the ring across its wrap (slot = pos % 1024), and the same positions with RING 0 (slot = pos)
+        for (uint32_t pos : {1023u, 1024u, 3000u}) {
+            test_kvstore(c, 128, 8, 1024, pos, 1024);
+            test_kvstore(c, 128, 8, 3001, pos, 0);
+        }
         test_kvstore(c, 64, 4, 16, 5, 0);
         // D19 router (f32, top 8 of 128)
         test_router(c);
