@@ -36,13 +36,15 @@ void main() {
         uint per_b = (ROWS + 255u) / 256u;
         uint b = g / per_b;
         uint row = (g % per_b) * 256u + t;
-        if (b >= NB || row >= ROWS)
-            return;
-        uint xb = X_OFF + b * IN;
-        float acc = 0.0;
-        for (uint c = 0u; c < IN; ++c)
-            acc += w[W_OFF + c * ROWS + row] * x[xb + c];
-        store(b, row, acc);
+        // no early return here: row depends on the invocation, and WGSL's uniformity analysis (Tint, under kwvk)
+        // then treats the row-major path's barriers below as non-uniform too; the return after the if is uniform
+        if (b < NB && row < ROWS) {
+            uint xb = X_OFF + b * IN;
+            float acc = 0.0;
+            for (uint c = 0u; c < IN; ++c)
+                acc += w[W_OFF + c * ROWS + row] * x[xb + c];
+            store(b, row, acc);
+        }
         return;
     }
     uint per_b = (ROWS + RPW - 1u) / RPW;
