@@ -10,7 +10,11 @@
 // Q_OFF of the constants buffer (attention_input: 1 query on sliding layers, 3 on full layers; mlp_input and
 // final_input: 1; message_input: query[loop_layer] = 4 queries), out[q] at O_OFF + q * H.
 // NB + 1 <= 5 rows (NB <= 4), NQ <= 4. out must not overlap the block states or the partial state.
-// One workgroup: sums of squares and raw dot products in one pass, then one reduction each.
+// One workgroup: sums of squares and raw dot products in one pass, then one tree reduction each (pairs t, t + s for
+// s = 128 .. 1), run in batches: up to BK values share each level's barrier and its additions are spread over all 256
+// invocations. Each value keeps its own pairs and order, so the sums are the same bit for bit as reducing one value at
+// a time; but a decode token's 120 calls wait at up to 18 barriers each instead of up to 225 (one 9-barrier tree per
+// value): 27.2 -> 25.6 ms per decode step in Brave (M4 Max, kernels.html replay of the real program at pos 400).
 // No private arrays: every per-row / per-query value is its own variable (ss0 .. ss4, dt00 .. dt34, ...), and every
 // loop over rows or queries is written out by the FOR_* macros below with `n < N` / `q < NQ` guards. A private array
 // indexed by a runtime loop lands in slow memory on Metal (WebGPU through kwvk): this kernel took 4.19 ms per decode
@@ -48,25 +52,13 @@ layout(std430, binding = 5) writeonly buffer O { float o[]; };
 #define O_BASE O_OFF
 #endif
 const uint MAXN = 5u, MAXQ = 4u;
-shared float red[256];
+const uint BK = 13u;                // values per reduction batch: BK * 256 floats = 13 KiB of shared memory
+shared float rb[BK * 256u];         // a batch's values, value k at k * 256 + invocation
+shared float res_s[MAXN + MAXQ * MAXN];  // the reduced sums: row n at n, (q, n) at N + q * N + n
 shared float pr_s[MAXQ * MAXN];     // softmax weights p[q][n] * rn[n]
 
 float row_at(uint n, uint i) {
     return n < NB ? bs[BS_OFF + n * H + i] : part[P_OFF + i];
-}
-
-float reduce(float v) {
-    uint t = gl_LocalInvocationID.x;
-    red[t] = v;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (t < s)
-            red[t] += red[t + s];
-        barrier();
-    }
-    float r = red[0];
-    barrier();   // red is reused by the next reduction
-    return r;
 }
 
 // rows n = 0 .. MAXN - 1 and queries q = 0 .. MAXQ - 1, written out (keep in step with MAXN = 5, MAXQ = 4)
@@ -82,9 +74,14 @@ float reduce(float v) {
 #define SQ_ROW(n)     if (uint(n) < N) { xv##n = ROW_AT(uint(n), i); ss##n += xv##n * xv##n; }
 #define DOT_QN(q, n)  if (uint(n) < N) dt##q##n += qv * xv##n;
 #define DOT_Q(q)      if (uint(q) < NQ) { float qv = cn[Q_OFF + uint(q) * H + i]; FOR_ROWS_OF(DOT_QN, q) }
-// the reductions: 1 / rms per row, then the logits
-#define NORM_ROW(n)   if (uint(n) < N) rn##n = 1.0 / sqrt(reduce(ss##n) / float(H) + EPS);
-#define LOGIT_QN(q, n) if (uint(q) < NQ && uint(n) < N) a##q##n = SCALE * reduce(dt##q##n) * rn##n;
+// the reductions: every invocation's value of slot sl (row n: sl = n; (q, n): sl = N + q * N + n) into the batch
+// kb .. kb + cnt - 1 that holds it; then 1 / rms per row and the logits from the reduced sums
+#define BW_ROW(n)     if (uint(n) < N && uint(n) >= kb && uint(n) < kb + cnt) rb[(uint(n) - kb) * 256u + t] = ss##n;
+#define BW_QN(q, n)   if (uint(q) < NQ && uint(n) < N) { uint sl = N + uint(q) * N + uint(n); \
+                          if (sl >= kb && sl < kb + cnt) rb[(sl - kb) * 256u + t] = dt##q##n; }
+#define BW_Q(q)       FOR_ROWS_OF(BW_QN, q)
+#define NORM_ROW(n)   if (uint(n) < N) rn##n = 1.0 / sqrt(res_s[uint(n)] / float(H) + EPS);
+#define LOGIT_QN(q, n) if (uint(q) < NQ && uint(n) < N) a##q##n = SCALE * res_s[N + uint(q) * N + uint(n)] * rn##n;
 #define LOGIT_Q(q)    FOR_ROWS_OF(LOGIT_QN, q)
 // softmax over the rows of query q (thread 0): max from row 0 up, exp and sum in row order, weights into pr_s
 #define MAX_QN(q, n)  if (uint(n) > 0u && uint(n) < N) m = max(m, a##q##n);
@@ -120,6 +117,24 @@ void main() {
     for (uint i = t; i < H; i += 256u) {
         FOR_ROWS(SQ_ROW)
         FOR_QUERIES(DOT_Q)
+    }
+    uint K = N + NQ * N;   // values to reduce (uniform)
+    for (uint kb = 0u; kb < K; kb += BK) {
+        uint cnt = min(BK, K - kb);
+        FOR_ROWS(BW_ROW)
+        FOR_QUERIES(BW_Q)
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            // level s: rb[k][j] += rb[k][j + s] for every value k < cnt and j < s, split over the invocations
+            for (uint e = t; e < cnt * s; e += 256u) {
+                uint k = e / s, j = e - k * s;
+                rb[k * 256u + j] += rb[k * 256u + j + s];
+            }
+            barrier();
+        }
+        if (t < cnt)
+            res_s[kb + t] = rb[t * 256u];
+        barrier();   // res_s is complete, and rb may be rewritten by the next batch
     }
     FOR_ROWS(NORM_ROW)
     FOR_QUERIES(LOGIT_Q)
