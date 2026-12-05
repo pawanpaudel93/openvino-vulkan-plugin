@@ -11,6 +11,7 @@
 // (message_input, 4 queries each) before its first visit, from bs[pre_stored + 1 ..] and xmsg. Other visits alternate
 // between two buffers.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -336,14 +337,22 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     const Buffer* g2h = make("gate_in", 4 * 2 * H * 4);
     const Buffer* gz = make("gate_z", 4 * R * 4);
     const Buffer* gfg = make("gate_fg", 4 * 2 * H * 4);
-    const Buffer* bq = make("q", NH * HD * 4);
-    const Buffer* bk = make("k", NKV * HD * 4);
-    const Buffer* bv = make("v", NKV * HD * 4);
-    const Buffer* brel = make("rel", NH * DR * 4);
-    const Buffer* bsink = make("sink", NH * 4);
-    const Buffer* bog = make("o_gate", NH * HD * 4);
-    const Buffer* bkd = make("k_dyn", NKV * K * 4);
-    const Buffer* bvd = make("v_dyn", NKV * K * 4);
+    // The attention projections' outputs (q, k, v, rel, sink, o_gate, k_dyn, v_dyn) side by side in one buffer, each
+    // at an offset aligned for a range binding (256: WebGPU's minStorageBufferOffsetAlignment), so one dispatch can
+    // write them all (matvec_zp_multi); every kernel binds its own range. Ranges of one buffer never overlap, which
+    // WebGPU hosts accept in one dispatch (see bres below).
+    const VkDeviceSize palign = std::max<VkDeviceSize>(256, align);
+    VkDeviceSize proj_bytes = 0;
+    auto proj_sub = [&](VkDeviceSize floats) {
+        const Range r{nullptr, proj_bytes, std::max<VkDeviceSize>(floats * 4, 16)};
+        proj_bytes = align_up(proj_bytes + r.size, palign);
+        return r;
+    };
+    Range Rq = proj_sub(NH * HD), Rk = proj_sub(NKV * HD), Rv = proj_sub(NKV * HD), Rrel = proj_sub(NH * DR);
+    Range Rsink = proj_sub(NH), Rog = proj_sub(NH * HD), Rkd = proj_sub(NKV * K), Rvd = proj_sub(NKV * K);
+    const Buffer* bproj = make("proj", proj_bytes);
+    for (Range* r : {&Rq, &Rk, &Rv, &Rrel, &Rsink, &Rog, &Rkd, &Rvd})
+        r->buf = bproj;
     const Buffer* bbias = make("rel_bias", VkDeviceSize(NH) * REL_MAX * 4);
     const Buffer* batt = make("att", NH * HD * 4);
     const Buffer* bpart = make("attn_part", part_floats * 4);
@@ -358,11 +367,81 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     m_step = d.create_buffer("step", sizeof(vkrt::Step), Device::Mem::HostUpload, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     m_logits = d.create_buffer("logits", VkDeviceSize(V) * 4, Device::Mem::HostReadback, storage);
 
+    // ---- the attention projections of a layer, batched: they read xn3 (at the q, k, v inputs' offsets) and write
+    // the proj ranges, independent of each other. The asymmetric ones whose weights share a slab run as one
+    // matvec_zp_multi dispatch (job table in `proj_jobs`, written here); a slab with one of them, or a symmetric one,
+    // keeps its own matvec(_zp) dispatch as before. Per layer two variants: the q, k, v inputs at xn3 offsets 0, H, 2H
+    // (`sep`, full layers and three distinct inputs) or all three at 0.
+    struct PJob {
+        const Lin* l;
+        uint32_t in;  // 0 q, 1 k, 2 v input
+        uint32_t out_off;
+    };
+    struct PGroup {
+        std::vector<PJob> jobs;  // one job: a plain linear()
+        Range w;                 // the slab range the jobs' weights lie in (several jobs)
+        VkDeviceSize table = 0;  // job table offset in proj_jobs (bytes)
+        uint32_t groups = 0;
+    };
+    std::vector<std::array<std::vector<PGroup>, 2>> pgroups(P.layers.size());
+    std::vector<uint32_t> jobs_host;
+    for (size_t li = 0; li < P.layers.size(); ++li) {
+        const LRef& r = lr[li];
+        // today's dispatch order: q, k, v, rel, sink, (k_dyn, v_dyn), o_gate
+        std::vector<PJob> all = {{&r.q, 0, uint32_t(Rq.off / 4)},       {&r.k, 1, uint32_t(Rk.off / 4)},
+                                 {&r.v, 2, uint32_t(Rv.off / 4)},       {&r.rel, 0, uint32_t(Rrel.off / 4)},
+                                 {&r.sink, 0, uint32_t(Rsink.off / 4)}};
+        if (P.layers[li].full)
+            all.insert(all.end(), {{&r.kdyn, 1, uint32_t(Rkd.off / 4)}, {&r.vdyn, 2, uint32_t(Rvd.off / 4)}});
+        all.push_back({&r.og, 0, uint32_t(Rog.off / 4)});
+        for (int sep = 0; sep < 2; ++sep) {
+            std::vector<PGroup>& gs = pgroups[li][size_t(sep)];
+            std::map<size_t, size_t> by_slab;  // slab -> group (in order of first use)
+            for (const PJob& j : all) {
+                const Item& it = items[j.l->item];
+                const bool batch = j.l->zp && it.off % 16 == 0 && j.l->cols % 16 == 0 && (H * j.in * sep) % 4 == 0;
+                if (!batch) {
+                    gs.push_back({{j}, {}, 0, 0});
+                    continue;
+                }
+                auto f = by_slab.find(it.slab);
+                if (f == by_slab.end()) {
+                    f = by_slab.emplace(it.slab, gs.size()).first;
+                    gs.push_back({{}, Range{slabs[it.slab], it.off, 0}, 0, 0});
+                }
+                gs[f->second].jobs.push_back(j);
+            }
+            for (PGroup& g : gs) {
+                if (g.jobs.size() < 2 || !g.jobs[0].l->zp || g.w.buf == nullptr)
+                    continue;
+                VkDeviceSize lo = ~VkDeviceSize(0), hi = 0;
+                for (const PJob& j : g.jobs) {
+                    const Item& it = items[j.l->item];
+                    lo = std::min(lo, it.off), hi = std::max(hi, it.off + it.bytes);
+                }
+                g.w.off = lo, g.w.size = hi - lo;  // within one slab, so within one binding; lo is a slab offset
+                g.table = VkDeviceSize(jobs_host.size()) * 4;
+                for (const PJob& j : g.jobs) {
+                    const Item& it = items[j.l->item];
+                    jobs_host.insert(jobs_host.end(), {g.groups, H * j.in * uint32_t(sep) / 4,
+                                                       uint32_t((it.off - lo) / 16), j.l->rows, j.l->cols,
+                                                       j.l->scale_off, j.out_off, 0u});
+                    g.groups += (j.l->rows + 7) / 8;
+                }
+                jobs_host.resize(size_t(align_up(VkDeviceSize(jobs_host.size()) * 4, palign) / 4), 0u);
+            }
+        }
+    }
+    const Buffer* bjobs = make("proj_jobs", std::max<VkDeviceSize>(VkDeviceSize(jobs_host.size()) * 4, 16));
+    if (!jobs_host.empty())
+        d.upload(*bjobs, 0, jobs_host.data(), VkDeviceSize(jobs_host.size()) * 4);
+
     // ---- kernels
     const vkrt::Kernel& k_embed = d.kernel(P.embed.zp ? "embed_zp" : "embed");
     const vkrt::Kernel& k_norm = d.kernel("rmsnorm");
     const vkrt::Kernel& k_mv = d.kernel("matvec");
     const vkrt::Kernel& k_mvz = d.kernel("matvec_zp");
+    const vkrt::Kernel& k_mvzm = d.kernel("matvec_zp_multi");
     const vkrt::Kernel& k_mvf = d.kernel("matvec_f32");
     const vkrt::Kernel& k_qprep = d.kernel("qprep");
     const vkrt::Kernel& k_sconv = d.kernel("sconv");
@@ -471,7 +550,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             push(z, barrier);
         };
         // sconv in place on x[x_off ..] (+ r[r_off ..] when add)
-        auto sconv = [&](const Buffer* x, uint32_t x_off, uint32_t c, uint32_t w_off, uint32_t s_off, bool add,
+        auto sconv = [&](Range x, uint32_t x_off, uint32_t c, uint32_t w_off, uint32_t s_off, bool add,
                          Loc res, bool barrier = true) {
             Dispatch z;
             z.kernel = &k_sconv;
@@ -480,7 +559,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             z.params.f[0] = float(C.static_conv_div);
             // r is read only when add: otherwise bind router_out, a buffer in no other binding here (x again would be a
             // second binding of x's buffer, and b_cn a second one of the constants; WebGPU hosts copy either aside)
-            z.storage = {{x}, {b_cn}, {b_conv}, {add ? res.b : bro}};
+            z.storage = {x, {b_cn}, {b_conv}, {add ? res.b : bro}};
             z.groups = (c + 255) / 256;
             push(z, barrier);
         };
@@ -589,17 +668,30 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                     rms(rng(src[c]), r.input_norm, rng({xn3, c * H}), c == 2);
                 nq = rng({xn3, 0}), nk = rng({xn3, H}), nv = rng({xn3, 2 * H});
             }
-            // -- projections (all read the normalised inputs only)
-            linear(nq, r.q, bq, 0, false);
-            linear(nk, r.k, bk, 0, false);
-            linear(nv, r.v, bv, 0, false);
-            linear(nq, r.rel, brel, 0, false);
-            linear(nq, r.sink, bsink, 0, false);
-            if (L.full) {
-                linear(nk, r.kdyn, bkd, 0, false);
-                linear(nv, r.vdyn, bvd, 0, false);
+            // -- projections (all read the normalised inputs only): batched per weight slab (pgroups)
+            {
+                const bool sep = nk.off != nq.off;
+                if (nq.off != 0 || nk.off != (sep ? VkDeviceSize(H) * 4 : 0) ||
+                    nv.off != (sep ? VkDeviceSize(2) * H * 4 : 0))
+                    throw std::logic_error("projection inputs");
+                const std::vector<PGroup>& gs = pgroups[size_t(v.layer)][sep ? 1 : 0];
+                for (size_t gi = 0; gi < gs.size(); ++gi) {
+                    const PGroup& g = gs[gi];
+                    const bool last = gi + 1 == gs.size();
+                    if (g.jobs.size() == 1) {
+                        const PJob& j = g.jobs[0];
+                        linear(j.in == 0 ? nq : j.in == 1 ? nk : nv, *j.l, bproj, j.out_off, last);
+                        continue;
+                    }
+                    Dispatch z;
+                    z.kernel = &k_mvzm;
+                    z.params.u[0] = uint32_t(g.jobs.size());
+                    z.storage = {{xn3}, g.w, {b_scales}, {bproj}, {b_zp},
+                                 {bjobs, g.table, VkDeviceSize(g.jobs.size()) * 32}};
+                    z.groups = g.groups;
+                    push(z, last);
+                }
             }
-            linear(nq, r.og, bog, 0, true);
             // -- q scale / clip / log scaling; k, v short convs; relative-position bias
             {
                 Dispatch z;
@@ -608,7 +700,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 z.params.u[4] = 0;
                 z.params.f[0] = float(C.qk_clip), z.params.f[1] = float(C.log_alpha);
                 z.params.f[2] = float(C.log_floor), z.params.f[3] = float(C.clip_eps);
-                z.storage = {{bq}, {b_cn}};
+                z.storage = {Rq, {b_cn}};
                 z.groups = NH;
                 push(z, false);
             }
@@ -621,13 +713,13 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                     z.params.u[3] = c ? r.v_static : r.k_static, z.params.u[4] = conv_off(v.slot, c);
                     z.params.u[5] = 0, z.params.u[6] = 0;
                     z.params.f[0] = float(C.dynamic_conv_div);
-                    z.storage = {{c ? bv : bk}, {b_cn}, {c ? bvd : bkd}, {b_conv}};
+                    z.storage = {c ? Rv : Rk, {b_cn}, c ? Rvd : Rkd, {b_conv}};
                     z.groups = (KV + 255) / 256;
                     push(z, false);
                 }
             } else {
-                sconv(bk, 0, KV, r.k_conv, conv_off(v.slot, 0), false, {}, false);
-                sconv(bv, 0, KV, r.v_conv, conv_off(v.slot, 1), false, {}, false);
+                sconv(Rk, 0, KV, r.k_conv, conv_off(v.slot, 0), false, {}, false);
+                sconv(Rv, 0, KV, r.v_conv, conv_off(v.slot, 1), false, {}, false);
             }
             const uint32_t REL = L.full ? REL_FULL : WIN;
             {
@@ -636,7 +728,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 z.params.u[0] = NH, z.params.u[1] = DR, z.params.u[2] = REL;
                 z.params.f[0] = float(C.rel_clip), z.params.f[1] = L.full ? float(C.log_alpha) : 0.f;
                 z.params.f[2] = float(C.log_floor);
-                z.storage = {{brel},
+                z.storage = {Rrel,
                              {b_cn, VkDeviceSize(r.rel_scale) * 4, VkDeviceSize(NH) * DR * 4},
                              {b_cn, VkDeviceSize(r.rel_proj) * 4, VkDeviceSize(DR) * REL * 4},
                              {bbias}};
@@ -649,7 +741,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 z.kernel = &k_kvs;
                 z.params.u[0] = HD, z.params.u[1] = NKV, z.params.u[2] = 0, z.params.u[3] = 0, z.params.u[4] = 0;
                 z.params.f[0] = float(C.qk_clip), z.params.f[1] = eps, z.params.f[2] = float(C.clip_eps);
-                z.storage = {{bk}, {bv}, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}};
+                z.storage = {Rk, Rv, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}};
                 z.groups = 2 * NKV;
                 push(z);
             }
@@ -665,7 +757,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                     Dispatch a;
                     a.kernel = &k_attn1;
                     a.params = pr;
-                    a.storage = {{bq}, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}, {batt}, {bbias}, {bsink}};
+                    a.storage = {Rq, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}, {batt}, {bbias}, Rsink};
                     a.groups = NH;
                     push(a);
                 } else {
@@ -673,13 +765,13 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                     Dispatch a;
                     a.kernel = &k_attns;
                     a.params = pr;
-                    a.storage = {{bq}, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}, {bpart}, {bbias}};
+                    a.storage = {Rq, {kc[size_t(v.slot)]}, {vc[size_t(v.slot)]}, {bpart}, {bbias}};
                     a.groups = ap.split_workgroups;
                     push(a);
                     Dispatch m;
                     m.kernel = &k_merge;
                     m.params = pr;
-                    m.storage = {{bpart}, {batt}, {bsink}};
+                    m.storage = {{bpart}, {batt}, Rsink};
                     m.groups = NH;
                     push(m);
                 }
@@ -689,12 +781,12 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 Dispatch z;
                 z.kernel = &k_gm;
                 z.params.u[0] = NH * HD, z.params.u[1] = 0;
-                z.storage = {{batt}, {bog}};
+                z.storage = {{batt}, Rog};
                 z.groups = (NH * HD + 255) / 256;
                 push(z);
             }
             linear({batt}, r.o, babr, 0);
-            sconv(babr, 0, H, r.conv_attn, conv_off(v.slot, 2), !v.boundary, in);
+            sconv({babr}, 0, H, r.conv_attn, conv_off(v.slot, 2), !v.boundary, in);
             // -- mlp_input (a boundary visit's input is the newest block state), message gate, norm
             bres(stored + (v.boundary ? 1 : 0), 0, Loc{babr, 0}, r.mlp_q, 1, bmlp, 0);
             // The mlp message gate writes out of place, into gated_in's first slot: in place on mlp_in (h and y one
@@ -741,7 +833,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 push(z);
             }
             // -- post-MLP conv + the residual: the visit's output
-            sconv(out.b, out.off, H, r.conv_mlp, conv_off(v.slot, 3), true, Loc{babr, 0});
+            sconv({out.b}, out.off, H, r.conv_mlp, conv_off(v.slot, 3), true, Loc{babr, 0});
             cur = out;
         }
         n_pre = ds.size();
