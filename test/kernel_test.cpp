@@ -3441,6 +3441,43 @@ void test_sconv_multi(Ctx& c, uint32_t ch, uint32_t k, uint32_t steps, bool add)
     c.release_from(mark);
 }
 
+// blockres_multi: the message inputs of nj loop layers (nb block states bound by range, the partial state, 4 queries
+// each, layer j's queries and output 4H further on), one blockres per layer vs one dispatch
+void test_blockres_multi(Ctx& c, uint32_t H, uint32_t nb, uint32_t nq, uint32_t nj) {
+    const size_t mark = c.owned.size();
+    const uint32_t q_off = 7, o_off = 2;
+    auto bsv = randf(size_t(nb + 1) * H + 1, -2, 2), part = randf(H, -5, 5);
+    auto cn = randf(q_off + size_t(nj) * nq * H + 3, -4, 4), o0 = randf(o_off + size_t(nj) * nq * H + 3);
+    const Buffer *bb = c.buf("bs", bsv), *bp = c.buf("p", part), *bn = c.buf("n", cn);
+    const Buffer *oa = c.buf("oa", o0), *ob = c.buf("ob", o0);
+    const float scale = float(1.0 / std::sqrt(double(H)));
+    Dispatch d;
+    d.kernel = &c.dev.kernel("blockres");
+    d.params.u[0] = H, d.params.u[1] = nb, d.params.u[2] = nq, d.params.u[3] = 0, d.params.u[4] = 0;
+    d.params.f[0] = 1e-6f, d.params.f[1] = scale;
+    d.storage = {{bb, VkDeviceSize(H) * 4, VkDeviceSize(nb) * H * 4}, {bp}, {bn}, {oa}};  // rows 1 .. nb
+    if ((H * 4) % 256)  // not a range offset: the whole buffer, rows from BS_OFF
+        d.storage[0] = {bb}, d.params.u[3] = H;
+    std::vector<Dispatch> ds;
+    for (uint32_t j = 0; j < nj; ++j) {
+        d.params.u[5] = q_off + j * nq * H, d.params.u[6] = o_off + j * nq * H;
+        d.barrier_after = j + 1 == nj;
+        ds.push_back(d);
+    }
+    c.run(ds, 0, 0);
+    d.kernel = &c.dev.kernel("blockres_multi");
+    d.params.u[5] = q_off, d.params.u[6] = o_off;
+    d.params.u[7] = nj, d.params.u[8] = nq * H, d.params.u[9] = nq * H;
+    d.storage[3] = {ob};
+    d.groups = nj;
+    d.barrier_after = true;
+    c.run({d}, 0, 0);
+    bits_same("blockres_multi H" + std::to_string(H) + " blocks " + std::to_string(nb) + " q" + std::to_string(nq) +
+                  " x" + std::to_string(nj),
+              c.get<uint32_t>(ob, o0.size()), c.get<uint32_t>(oa, o0.size()));
+    c.release_from(mark);
+}
+
 int main() {
     try {
         Ctx c;
@@ -3598,6 +3635,12 @@ int main() {
         test_sconv_multi(c, 32, 4, 3, false);
         test_sconv_multi(c, 1001, 3, 2, false);
         test_sconv_multi(c, 300, 2, 2, true);
+        // blockres_multi: the message inputs of the 12 loop layers (real H 2304, 4 queries; 1 .. 3 block states read),
+        // tiny H 64, odd H, 2 layers
+        test_blockres_multi(c, 2304, 1, 4, 12);
+        test_blockres_multi(c, 2304, 3, 4, 12);
+        test_blockres_multi(c, 64, 2, 4, 12);
+        test_blockres_multi(c, 1001, 4, 3, 2);
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);

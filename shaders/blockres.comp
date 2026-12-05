@@ -24,6 +24,9 @@
 // block n of token tok at BS_OFF + n * BS_NS + tok * TS; the partial state at P_OFF + tok * TS; out[q] at
 // O_OFF + q * O_QS + tok * TS (O_QS = T * H gives [NQ][T][H]). ROW = 1 (the prefill logits program): one workgroup
 // does token st.row into output token row 0. The same math per token as the decode kernel, so the same bits.
+// -DMULTI (blockres_multi, decode): NJ calls on the same block states and partial state in one dispatch, workgroup j
+// doing call j with its queries at Q_OFF + j * QS and its output at O_OFF + j * OS (the message inputs of every loop
+// layer), exactly as the single kernel would, so the same bits. Params: u1.w NJ, u2.x QS, u2.y OS.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer BS { float bs[]; };
@@ -50,6 +53,16 @@ layout(std430, binding = 5) writeonly buffer O { float o[]; };
 #define O_QS   H
 #define ROW_AT(n, i) row_at(n, i)
 #define O_BASE O_OFF
+#endif
+#ifdef MULTI
+#ifdef PF
+#error "MULTI is a decode variant"
+#endif
+// the call's query and output offsets: locals of main, set first
+#undef Q_OFF
+#undef O_BASE
+#define Q_OFF  mj_q
+#define O_BASE mj_o
 #endif
 const uint MAXN = 5u, MAXQ = 4u;
 const uint BK = 13u;                // values per reduction batch: BK * 256 floats = 13 KiB of shared memory
@@ -96,6 +109,12 @@ float row_at(uint n, uint i) {
 
 void main() {
     uint t = gl_LocalInvocationID.x;
+#ifdef MULTI
+    uint mj_j = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;   // uniform across the workgroup
+    if (mj_j >= p.u1.w)
+        return;
+    uint mj_q = p.u1.y + mj_j * p.u2.x, mj_o = p.u1.z + mj_j * p.u2.y;
+#endif
 #ifdef PF
     uint tok, otok;
     if (ROW == 1u) {

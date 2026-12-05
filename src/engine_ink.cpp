@@ -484,6 +484,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     const vkrt::Kernel& k_router = d.kernel("router");
     const vkrt::Kernel& k_cap = d.kernel("softcap");
     const vkrt::Kernel& k_bres = d.kernel("blockres");
+    const vkrt::Kernel& k_bresm = d.kernel("blockres_multi");
     const vkrt::Kernel& k_msg = d.kernel("msg_gate");
     const vkrt::Kernel& k_msgm = d.kernel("msg_gate_multi");
     const vkrt::Kernel& k_rb = d.kernel("relbias");
@@ -558,10 +559,16 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             z.groups = (rows + 7) / 8;
             push(z, barrier);
         };
+        // nj > 1: nj calls in one blockres_multi dispatch, call j with queries at q_off + j * qs, output at o_off + j * os
         auto bres = [&](uint32_t nb, uint32_t bs_off, Loc part, uint32_t q_off, uint32_t nq, const Buffer* out,
-                        uint32_t o_off, bool barrier = true) {
+                        uint32_t o_off, bool barrier = true, uint32_t nj = 1, uint32_t qs = 0, uint32_t os = 0) {
             Dispatch z;
             z.kernel = &k_bres;
+            if (nj > 1) {
+                z.kernel = &k_bresm;
+                z.params.u[7] = nj, z.params.u[8] = qs, z.params.u[9] = os;
+                z.groups = nj;
+            }
             z.params.u[0] = H, z.params.u[1] = nb, z.params.u[2] = nq, z.params.u[3] = bs_off;
             z.params.u[4] = part.off, z.params.u[5] = q_off, z.params.u[6] = o_off;
             z.params.f[0] = eps, z.params.f[1] = float(1.0 / std::sqrt(double(H)));
@@ -728,9 +735,10 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 // this pass's messages, for every loop layer: message_input over the previous pass's block states
                 // after its first one, and its output
                 const uint32_t pre_stored = uint32_t(v.stored_before);
-                for (uint32_t ll = 0; ll < loop_len; ++ll)
-                    bres(uint32_t(v.msg_stack - 1), (pre_stored + 1) * H, Loc{xmsg, 0}, off_msg_q + ll * 4 * H, 4,
-                         bmsgs, ll * 4 * H, ll + 1 == loop_len);
+                // one blockres_multi dispatch: the same block states and xmsg, query and output step 4H per layer
+                if (loop_len)
+                    bres(uint32_t(v.msg_stack - 1), (pre_stored + 1) * H, Loc{xmsg, 0}, off_msg_q, 4, bmsgs, 0, true,
+                         loop_len, 4 * H, 4 * H);
             }
             if (v.boundary && !(in == BS(int(stored))))
                 refuse("visit of layer " + std::to_string(v.layer) + " pass " + std::to_string(v.pass) +
