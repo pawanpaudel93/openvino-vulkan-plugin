@@ -2667,6 +2667,14 @@ void test_chunk_moe(Ctx& c, const ChunkMoeCase& mc) {
     c.run(ds, 0, 0, n);
     auto plan = c.get<uint32_t>(bplan, mp.words);
     auto out = c.get<float>(by, size_t(T) * H);
+    // bits hashes of pf_moe's outputs, h (gate / up), d (down) over the plan's gathered rows, and y (combined): a
+    // change of pf_moe's blocking must print the same hashes as the kernel before it (diff two kernel_test logs)
+    {
+        const uint32_t G = mp.p[E];
+        print_bits(("pf_moe h " + tag).c_str(), c.get<float>(bh, size_t(G) * I));
+        print_bits(("pf_moe d " + tag).c_str(), c.get<float>(bd, size_t(G) * H));
+        print_bits(("pf_moe y " + tag).c_str(), out);
+    }
     // the plan, exactly (regions as far as n tokens fill them)
     {
         size_t bad = 0, first = 0;

@@ -27,11 +27,15 @@
 // (Inkling: FMT = IN, one group per row). IN % 16 == 0.
 // Layout: a workgroup computes BM = 128 rows x BN = 32 gathered rows (a tile of the plan), stepping over the input
 // BK = 16 columns at a time. 256 invocations = 8 groups of 32 (group g = t / 32, lane l = t % 32; no subgroup
-// operations). Group g owns token quad g (tokens tok0 + 4 g .. + 3); lane l owns rows row0 + l + 32 j (j < 4). So each
-// invocation computes 4 rows x 4 tokens (16 sums).
-// Weights in registers: each step, a lane reads its 4 rows' two packed words (16 columns) and their scale / zero point
-// straight from W into registers and dequantizes them there; no weight tile in shared memory. Each dequantized weight
-// feeds 4 FMAs (the group's 4 tokens); the 8 groups read the same words (cache hits).
+// operations). The tile's 32 gathered rows split into 4 token groups of NT = 8, the 128 rows into 2 row parts of 64:
+// group g takes token group tg = g % 4 (tokens tok0 + 8 tg .. + 7) and row part rp = g / 4; lane l owns rows
+// row0 + 64 rp + l + 32 j (j < NR = 2). So each invocation computes 2 rows x 8 tokens (16 sums).
+// Weights in registers: each step, a lane reads its 2 rows' two packed words (16 columns) straight from W into
+// registers and dequantizes them there; no weight tile in shared memory. A row's scale / zero point is loaded only at a
+// group boundary (k0 % FMT == 0; Inkling: FMT = IN, so once) and kept in registers. Each dequantized weight feeds 8
+// FMAs (the group's 8 tokens, two broadcast vec4 reads of xs); the 4 groups of a row part read the same words (cache
+// hits). (Before: 4 rows x 4 tokens per invocation; this blocking took the Brave chunk replay's pf_moe from 1119 to
+// 918 ms per 512-token chunk, the same bits.)
 // X tile in shared memory: xs[b][k][tq] = gathered rows 4 tq .. 4 tq + 3 of column k0 + k (32 rows x 16 columns, 32
 // load items of a token quad x 4 columns; rows past the tile's live count load as zeros without a global read). Every
 // lane of a group reads the same xs address (a broadcast). The tile is double-buffered: step k's buffer is k & 1, the
@@ -47,6 +51,8 @@
 #define ZP
 #include "common.glsl"
 #include "q4.glsl"
+#define NR 2
+#define NT 8
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer X { vec4 x[]; };     // [T][IN] (gathered through the plan) or [T K][IN]
 layout(std430, binding = 3) readonly buffer W { uint w[]; };     // u4 [E][ROWS][IN / 2 bytes]
@@ -112,28 +118,38 @@ void load_x(uint t, uint b, uint k0, uint tok0, uint cnt, uint base) {
     }
 }
 
-#define FOR_J(X)        X(0) X(1) X(2) X(3)
+#define FOR_J(X)        X(0) X(1)
+#define FOR_JA(X, a)    X(0, a) X(1, a)
+#define FOR_JQB(X, q, b) X(0, q, b) X(1, q, b)
 // row j of the lane: r<j> = rb + 32 j, live when < ROWS, global row gr<j> of expert e
 #define ROW_J(j)        uint r##j = rb + 32u * uint(j); bool ok##j = r##j < ROWS; uint gr##j = erow + r##j;
-// the 4 sums of row j, one per token of the group's quad
-#define DECL_ACC(j)     float acc##j##0 = 0.0, acc##j##1 = 0.0, acc##j##2 = 0.0, acc##j##3 = 0.0;
-// one step's weights of row j in registers: words a<j>0, a<j>1 (columns k0 .. + 7, k0 + 8 .. + 15), scale s<j> and
-// zero point z<j> of the step's group (k0 / FMT). Rows past ROWS: 0 words, s = z = 0 -> 0.0 weights (never stored).
-#define DECL_W(j)       uint a##j##0 = 0u, a##j##1 = 0u; float s##j = 0.0, z##j = 0.0;
-#define LOAD_W(j)       if (ok##j) { uint wi = (gr##j * IN + k0) / 8u; a##j##0 = w[wi]; a##j##1 = w[wi + 1u]; \
-                                     uint si = SCALE_OFF + gr##j * (IN / FMT) + k0 / FMT; s##j = sc[si]; z##j = ZP_AT(si); }
+// the NT sums of row j: acc<j>_<t>
+#define DECL_Q0(j)      float acc##j##_0 = 0.0, acc##j##_1 = 0.0, acc##j##_2 = 0.0, acc##j##_3 = 0.0;
+#define DECL_Q1(j)      float acc##j##_4 = 0.0, acc##j##_5 = 0.0, acc##j##_6 = 0.0, acc##j##_7 = 0.0;
+#define DECL_ACC(j)     DECL_Q0(j) DECL_Q1(j)
+// scale s<j> / zero point z<j> of row j's current group, kept across steps (loaded at k0 % FMT == 0);
+// rows past ROWS: 0 words, s = z = 0 -> 0.0 weights (never stored)
+#define DECL_SZ(j)      float s##j = 0.0, z##j = 0.0;
+#define LOAD_SZ(j)      if (ok##j) { uint si = SCALE_OFF + gr##j * (IN / FMT) + k0 / FMT; s##j = sc[si]; z##j = ZP_AT(si); }
+// one step's words of row j (columns k0 .. + 7, k0 + 8 .. + 15)
+#define DECL_W(j)       uint a##j##0 = 0u, a##j##1 = 0u;
+#define LOAD_W(j)       if (ok##j) { uint wi = (gr##j * IN + k0) / 8u; a##j##0 = w[wi]; a##j##1 = w[wi + 1u]; }
 // column 8 q + b / 4 of the step, row j: (float(q) - zp) * scale of nibble b of word q
 #define DQ_J(j, q, b)   float wv##j = (float(bitfieldExtract(a##j##q, b, 4)) - z##j) * s##j;
-// acc<j><c> += weight * x of token c
-#define FMA_J4(j, xv)   acc##j##0 += wv##j * xv.x; acc##j##1 += wv##j * xv.y; acc##j##2 += wv##j * xv.z; acc##j##3 += wv##j * xv.w;
-#define FMA_C(k)        { vec4 xa = xs[cur][k][g]; FMA_J4(0, xa) FMA_J4(1, xa) FMA_J4(2, xa) FMA_J4(3, xa) }
-#define COL(k, q, b)    { DQ_J(0, q, b) DQ_J(1, q, b) DQ_J(2, q, b) DQ_J(3, q, b) FMA_C(k) }
+// acc<j>_<t> += weight * x for the 4 tokens of quad q of the group (one broadcast vec4 read)
+#define FQ_0(j, xa)     acc##j##_0 += wv##j * xa.x; acc##j##_1 += wv##j * xa.y; acc##j##_2 += wv##j * xa.z; acc##j##_3 += wv##j * xa.w;
+#define FQ_1(j, xa)     acc##j##_4 += wv##j * xa.x; acc##j##_5 += wv##j * xa.y; acc##j##_6 += wv##j * xa.z; acc##j##_7 += wv##j * xa.w;
+#define FMA_Q(k, q)     { vec4 xa = xs[cur][k][gq + uint(q)]; FOR_JA(FQ_##q, xa) }
+#define FMA_C(k)        FMA_Q(k, 0) FMA_Q(k, 1)
+#define COL(k, q, b)    { FOR_JQB(DQ_J, q, b) FMA_C(k) }
 #define COLS8(q, c0) \
     COL(c0 + 0u, q, 0)  COL(c0 + 1u, q, 4)  COL(c0 + 2u, q, 8)  COL(c0 + 3u, q, 12) \
     COL(c0 + 4u, q, 16) COL(c0 + 5u, q, 20) COL(c0 + 6u, q, 24) COL(c0 + 7u, q, 28)
-// token c of the group's quad, row j (tokens past the count not stored)
-#define PUT(j, c)       { uint tok = ttok + uint(c); if (tok < cnt) put((base + tok) * ROWS + r##j, acc##j##c, base + tok); }
-#define STORE_J(j)      if (ok##j) { PUT(j, 0) PUT(j, 1) PUT(j, 2) PUT(j, 3) }
+// token t of the group, row j (tokens past the count not stored)
+#define PUT(j, t)       { uint tok = ttok + uint(t); if (tok < cnt) put((base + tok) * ROWS + r##j, acc##j##_##t, base + tok); }
+#define PUTQ_0(j)       PUT(j, 0) PUT(j, 1) PUT(j, 2) PUT(j, 3)
+#define PUTQ_1(j)       PUT(j, 4) PUT(j, 5) PUT(j, 6) PUT(j, 7)
+#define STORE_J(j)      if (ok##j) { PUTQ_0(j) PUTQ_1(j) }
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -152,13 +168,17 @@ void main() {
     uint cnt = live ? plan[e + 1u] - base : 0u;
     live = live && tok0 < cnt;
     uint erow = e * ROWS;
-    uint lane = t % 32u, g = t / 32u;
-    uint rb = row0 + lane;     // the lane's rows rb + 32 j
-    uint ttok = tok0 + 4u * g;  // the group's first token in the expert's rows
+    const uint NTG = 32u / uint(NT);  // token groups per tile
+    uint lane = t % 32u, g = t / 32u, tg = g % NTG, rp = g / NTG;
+    uint rp0 = row0 + 32u * uint(NR) * rp;  // the group's first row
+    uint rb = rp0 + lane;                   // the lane's rows rb + 32 j
+    uint ttok = tok0 + uint(NT) * tg;       // the group's first token in the expert's rows
+    uint gq = tg * (uint(NT) / 4u);         // the group's first token quad in xs
     // the group has a live token and a live row: uniform within the group (the padding skip); guards work only
-    bool glive = live && ttok < cnt && rb - lane < ROWS;
+    bool glive = live && ttok < cnt && rp0 < ROWS;
     FOR_J(ROW_J)
     FOR_J(DECL_ACC)
+    FOR_J(DECL_SZ)
     if (live)
         load_x(t, 0u, 0u, tok0, cnt, base);
     barrier();
@@ -166,6 +186,9 @@ void main() {
         uint cur = (k0 / BK) & 1u;
         FOR_J(DECL_W)
         if (glive) {
+            if (k0 % FMT == 0u) {
+                FOR_J(LOAD_SZ)
+            }
             FOR_J(LOAD_W)
         }
         // the next step's X into the other buffer (last read in the previous step, before the barrier that ended it)
