@@ -3334,6 +3334,38 @@ void test_msg_gate_multi(Ctx& c, uint32_t H, uint32_t nj, uint32_t hs) {
     c.release_from(mark);
 }
 
+// rmsnorm_multi: nj norms of x[(1 + j * xs_h) * H ..] (xs_h 0: one input for all; x bound by range per norm, as the
+// engine's rms() does) with their own weights, into y[j * H]
+void test_rmsnorm_multi(Ctx& c, uint32_t H, uint32_t nj, uint32_t xs_h) {
+    const size_t mark = c.owned.size();
+    auto x = randf(size_t(2 + nj) * H, -3, 3), nw = randf(size_t(4) * H + 11, 0.5f, 1.5f), y0 = randf(size_t(nj) * H + 5);
+    const uint32_t w[4] = {0, 11 + H, 3, 2 * H + 1};  // the norms' weights, overlapping or not, unaligned
+    const Buffer *bx = c.buf("x", x), *bn = c.buf("nw", nw), *ya = c.buf("ya", y0), *yb = c.buf("yb", y0);
+    std::vector<Dispatch> ds;
+    for (uint32_t j = 0; j < nj; ++j) {
+        Dispatch d;
+        d.kernel = &c.dev.kernel("rmsnorm");
+        d.params.u[0] = H, d.params.u[1] = w[j], d.params.f[0] = 1e-6f;
+        d.storage = {{bx, VkDeviceSize(1 + j * xs_h) * H * 4, VkDeviceSize(H) * 4}, {bn},
+                     {ya, VkDeviceSize(j) * H * 4, VkDeviceSize(H) * 4}};
+        d.barrier_after = j + 1 == nj;
+        ds.push_back(d);
+    }
+    c.run(ds, 0, 0);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("rmsnorm_multi");
+    d.params.u[0] = H, d.params.u[1] = nj, d.params.u[4] = H, d.params.u[5] = xs_h * H, d.params.u[6] = 0;
+    d.params.u[7] = H, d.params.f[0] = 1e-6f;
+    for (uint32_t j = 0; j < nj; ++j)
+        d.params.u[8 + j] = w[j];
+    d.storage = {{bx}, {bn}, {yb}};
+    d.groups = nj;
+    c.run({d}, 0, 0);
+    bits_same("rmsnorm_multi H" + std::to_string(H) + " x" + std::to_string(nj) + " xs " + std::to_string(xs_h * H),
+              c.get<uint32_t>(yb, y0.size()), c.get<uint32_t>(ya, y0.size()));
+    c.release_from(mark);
+}
+
 int main() {
     try {
         Ctx c;
@@ -3473,6 +3505,13 @@ int main() {
         test_msg_gate_multi(c, 64, 3, 64);
         test_msg_gate_multi(c, 1001, 2, 1001);
         test_msg_gate_multi(c, 300, 4, 0);
+        // rmsnorm_multi: the q, k, v input norms (full layers: three weights; sliding layers with three inputs: one),
+        // real H 2304, tiny H 64, H 320 (not a multiple of 256), a shared input, 2 and 4 norms
+        test_rmsnorm_multi(c, 2304, 3, 1);
+        test_rmsnorm_multi(c, 2304, 3, 0);
+        test_rmsnorm_multi(c, 64, 3, 1);
+        test_rmsnorm_multi(c, 320, 2, 1);
+        test_rmsnorm_multi(c, 320, 4, 1);
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);

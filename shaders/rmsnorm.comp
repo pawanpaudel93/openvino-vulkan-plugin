@@ -1,5 +1,8 @@
 #version 450
 // RMSNorm as the IR computes it: y = x * (1 / sqrt(mean(x^2) + eps)) * w. One workgroup, shared-memory reduction.
+// -DMULTI (rmsnorm_multi): NJ independent norms in one dispatch, workgroup j does norm j exactly as the single kernel
+// does (the same bits): x at X0 + j * XS, y at Y0 + j * YS, its weights at W[j] (x, y bound whole).
+//   Params: u0.x LEN, u0.y NJ (<= 4), u1 = (X0, XS, Y0, YS), u2 = W[0 .. 3], f0.x EPS.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer X { float x[]; };
@@ -9,6 +12,28 @@ layout(std430, binding = 4) writeonly buffer Y { float y[]; };
 #define W_OFF p.u0.y
 #define EPS   p.f0.x
 shared float red[256];
+#ifdef MULTI
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint j = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;   // uniform across the workgroup
+    if (j >= p.u0.y)
+        return;
+    uint xo = p.u1.x + j * p.u1.y, yo = p.u1.z + j * p.u1.w, wo = p.u2[j];
+    float acc = 0.0;
+    for (uint i = t; i < LEN; i += 256u)
+        acc += x[xo + i] * x[xo + i];
+    red[t] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    float r = 1.0 / sqrt(red[0] / float(LEN) + EPS);
+    for (uint i = t; i < LEN; i += 256u)
+        y[yo + i] = x[xo + i] * r * nw[wo + i];
+}
+#else
 void main() {
     uint t = gl_LocalInvocationID.x;
     float acc = 0.0;
@@ -25,3 +50,4 @@ void main() {
     for (uint i = t; i < LEN; i += 256u)
         y[i] = x[i] * r * nw[W_OFF + i];
 }
+#endif

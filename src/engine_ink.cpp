@@ -470,6 +470,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     // ---- kernels
     const vkrt::Kernel& k_embed = d.kernel(P.embed.zp ? "embed_zp" : "embed");
     const vkrt::Kernel& k_norm = d.kernel("rmsnorm");
+    const vkrt::Kernel& k_normm = d.kernel("rmsnorm_multi");
     const vkrt::Kernel& k_mv = d.kernel("matvec");
     const vkrt::Kernel& k_mvz = d.kernel("matvec_zp");
     const vkrt::Kernel& k_mvzm = d.kernel("matvec_zp_multi");
@@ -742,17 +743,32 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                     src[c] = Loc{gin, c * H};
             }
             Range nq, nk, nv;
+            // the three norms into xn3[c * H] (weights w[c]): one rmsnorm_multi dispatch when the inputs share a
+            // buffer (not xn3) and their offsets step evenly, else three rmsnorm dispatches
+            auto rms3 = [&](const uint32_t (&w)[3]) {
+                const uint32_t xs = src[1].off - src[0].off;
+                if (src[1].b == src[0].b && src[2].b == src[0].b && src[0].b != xn3 && src[2].off - src[1].off == xs) {
+                    Dispatch z;
+                    z.kernel = &k_normm;
+                    z.params.u[0] = H, z.params.u[1] = 3;
+                    z.params.u[4] = src[0].off, z.params.u[5] = xs, z.params.u[6] = 0, z.params.u[7] = H;
+                    z.params.u[8] = w[0], z.params.u[9] = w[1], z.params.u[10] = w[2], z.params.f[0] = eps;
+                    z.storage = {{src[0].b}, {b_cn}, {xn3}};
+                    z.groups = 3;
+                    push(z, true);
+                    return;
+                }
+                for (uint32_t c = 0; c < 3; ++c)
+                    rms(rng(src[c]), w[c], rng({xn3, c * H}), c == 2);
+            };
             if (L.full) {
-                rms(rng(src[0]), r.qn, rng({xn3, 0}), false);
-                rms(rng(src[1]), r.kn, rng({xn3, H}), false);
-                rms(rng(src[2]), r.vn, rng({xn3, 2 * H}));
+                rms3({r.qn, r.kn, r.vn});
                 nq = rng({xn3, 0}), nk = rng({xn3, H}), nv = rng({xn3, 2 * H});
             } else if (src[0] == src[1] && src[1] == src[2]) {
                 rms(rng(src[0]), r.input_norm, rng({xn3, 0}));
                 nq = nk = nv = rng({xn3, 0});
             } else {
-                for (uint32_t c = 0; c < 3; ++c)
-                    rms(rng(src[c]), r.input_norm, rng({xn3, c * H}), c == 2);
+                rms3({r.input_norm, r.input_norm, r.input_norm});
                 nq = rng({xn3, 0}), nk = rng({xn3, H}), nv = rng({xn3, 2 * H});
             }
             // -- projections (all read the normalised inputs only): batched per weight slab (pgroups)
