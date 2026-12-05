@@ -3366,6 +3366,39 @@ void test_rmsnorm_multi(Ctx& c, uint32_t H, uint32_t nj, uint32_t xs_h) {
     c.release_from(mark);
 }
 
+// matvec_f32_multi: nj row-major calls [rows][in], x[j * in ..] -> y[j * rows ..] (as the message gates' forget and
+// message projections: x gate_z, y gate_fg), each with its own weights at unaligned offsets of one buffer
+void test_matvec_f32_multi(Ctx& c, uint32_t in, uint32_t rows, uint32_t nj) {
+    const size_t mark = c.owned.size();
+    const size_t wn = size_t(rows) * in;
+    const uint32_t w[3] = {5, uint32_t(2 * wn + 9), uint32_t(wn + 7)};
+    auto x = randf(size_t(nj) * in + 3), wt = randf(3 * wn + 16), y0 = randf(size_t(nj) * rows + 4);
+    const Buffer *bx = c.buf("x", x), *bw = c.buf("w", wt), *ya = c.buf("ya", y0), *yb = c.buf("yb", y0);
+    std::vector<Dispatch> ds;
+    for (uint32_t j = 0; j < nj; ++j) {
+        Dispatch d;
+        d.kernel = &c.dev.kernel("matvec_f32");
+        d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = j * rows, d.params.u[3] = w[j];
+        d.params.u[4] = 0, d.params.u[5] = j * in, d.params.u[6] = 1;
+        d.storage = {{bx}, {bw}, {ya}};
+        d.groups = (rows + 7) / 8;
+        d.barrier_after = j + 1 == nj;
+        ds.push_back(d);
+    }
+    c.run(ds, 0, 0);
+    Dispatch d;
+    d.kernel = &c.dev.kernel("matvec_f32_multi");
+    d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = 0, d.params.u[3] = w[0];
+    d.params.u[4] = 0, d.params.u[5] = 0, d.params.u[6] = 1, d.params.u[7] = nj;
+    d.params.u[8] = in, d.params.u[9] = rows, d.params.u[10] = w[1], d.params.u[11] = w[2];
+    d.storage = {{bx}, {bw}, {yb}};
+    d.groups = nj * ((rows + 7) / 8);
+    c.run({d}, 0, 0);
+    bits_same("matvec_f32_multi " + std::to_string(in) + "->" + std::to_string(rows) + " x" + std::to_string(nj),
+              c.get<uint32_t>(yb, y0.size()), c.get<uint32_t>(ya, y0.size()));
+    c.release_from(mark);
+}
+
 int main() {
     try {
         Ctx c;
@@ -3512,6 +3545,12 @@ int main() {
         test_rmsnorm_multi(c, 64, 3, 1);
         test_rmsnorm_multi(c, 320, 2, 1);
         test_rmsnorm_multi(c, 320, 4, 1);
+        // matvec_f32_multi: the gates' forget + message projections (2H <- rank: real 4608 <- 64, tiny 128 <- 8),
+        // odd rows (a partial workgroup per call), 2 calls
+        test_matvec_f32_multi(c, 64, 4608, 3);
+        test_matvec_f32_multi(c, 8, 128, 3);
+        test_matvec_f32_multi(c, 37, 1001, 3);
+        test_matvec_f32_multi(c, 64, 13, 2);
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);

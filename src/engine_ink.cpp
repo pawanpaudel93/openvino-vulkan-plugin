@@ -475,6 +475,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     const vkrt::Kernel& k_mvz = d.kernel("matvec_zp");
     const vkrt::Kernel& k_mvzm = d.kernel("matvec_zp_multi");
     const vkrt::Kernel& k_mvf = d.kernel("matvec_f32");
+    const vkrt::Kernel& k_mvfm = d.kernel("matvec_f32_multi");
     const vkrt::Kernel& k_qprep = d.kernel("qprep");
     const vkrt::Kernel& k_sconv = d.kernel("sconv");
     const vkrt::Kernel& k_dconv = d.kernel("dynconv");
@@ -659,8 +660,21 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                     linear(Range{g2h, VkDeviceSize(i) * 2 * H * 4, VkDeviceSize(2) * H * 4}, r.msg_down[gs[i].g], gz,
                            uint32_t(i) * R, i + 1 == gs.size());
             }
-            for (size_t i = 0; i < gs.size(); ++i)  // forget then message: [2H][rank]
-                mvf(gz, uint32_t(i) * R, r.msg_fg[gs[i].g], 2 * H, R, gfg, uint32_t(i) * 2 * H, i + 1 == gs.size());
+            if (gs.size() == 2 || gs.size() == 3) {  // forget then message: [2H][rank], one matvec_f32_multi
+                Dispatch z;
+                z.kernel = &k_mvfm;
+                z.params.u[0] = R, z.params.u[1] = 2 * H, z.params.u[2] = 0, z.params.u[3] = r.msg_fg[gs[0].g];
+                z.params.u[4] = 0, z.params.u[5] = 0, z.params.u[6] = 1, z.params.u[7] = uint32_t(gs.size());
+                z.params.u[8] = R, z.params.u[9] = 2 * H, z.params.u[10] = r.msg_fg[gs[1].g];
+                z.params.u[11] = gs.size() == 3 ? r.msg_fg[gs[2].g] : 0;
+                z.storage = {{gz}, {b_cn}, {gfg}};
+                z.groups = uint32_t(gs.size()) * ((2 * H + 7) / 8);
+                push(z, true);
+            } else {
+                for (size_t i = 0; i < gs.size(); ++i)  // forget then message: [2H][rank]
+                    mvf(gz, uint32_t(i) * R, r.msg_fg[gs[i].g], 2 * H, R, gfg, uint32_t(i) * 2 * H,
+                        i + 1 == gs.size());
+            }
             if (gate_strides(gs, ll, true, st)) {
                 Dispatch z;
                 z.kernel = &k_msgm;

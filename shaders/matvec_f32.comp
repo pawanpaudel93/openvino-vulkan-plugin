@@ -8,6 +8,10 @@
 // with x[b][c] = x[X_OFF + b * IN + c], y[b][r] = y[OUT_OFF + b * ROWS + r], W at W_OFF (in floats) of its buffer.
 // MODE bit 0: add into y instead of storing. Grid: NB * ceil(ROWS / 8) workgroups (row-major) or
 // NB * ceil(ROWS / 256) (transposed). No alignment needed (scalar loads).
+// -DMULTI (matvec_f32_multi): NJ <= 3 such calls in one dispatch (same IN, ROWS, NB, MODE), call j with X_OFF + j * XS,
+// OUT_OFF + j * OS and its own W_OFF (W_OFF, W1, W2), each with the grid above, call j's workgroups after call j-1's.
+// Each workgroup does exactly what the single kernel's would for its call, so the bits are the same.
+//   Params: u1.w NJ, u2 = (XS, OS, W1, W2).
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer X { float x[]; };
@@ -23,6 +27,18 @@ layout(std430, binding = 4) buffer Y { float y[]; };
 const uint TPR = 32u;   // invocations per row (row-major)
 const uint RPW = 8u;    // rows per workgroup (row-major)
 shared float red[256];
+#ifdef MULTI
+// the call's output offset (store() reads it; data only) and, as locals of main (uniform for WGSL's analysis), its
+// input and weight offsets and the workgroup index within the call
+uint mj_o;
+#undef OUT_OFF
+#undef X_OFF
+#undef W_OFF
+#define OUT_OFF mj_o
+#define X_OFF   mj_x
+#define W_OFF   mj_w
+#define wg_index() mj_wg
+#endif
 
 void store(uint b, uint row, float v) {
     uint o = OUT_OFF + b * ROWS + row;
@@ -31,6 +47,16 @@ void store(uint b, uint row, float v) {
 
 void main() {
     uint t = gl_LocalInvocationID.x;
+#ifdef MULTI
+    uint mj_g = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint mj_per = NB * ((MODE & 2u) != 0u ? (ROWS + 255u) / 256u : (ROWS + RPW - 1u) / RPW);
+    uint mj_j = mj_g / mj_per;   // uniform across the workgroup
+    if (mj_j >= p.u1.w)
+        return;
+    uint mj_wg = mj_g - mj_j * mj_per;
+    uint mj_x = p.u1.y + mj_j * p.u2.x, mj_w = mj_j == 0u ? p.u0.w : (mj_j == 1u ? p.u2.z : p.u2.w);
+    mj_o = p.u0.z + mj_j * p.u2.y;
+#endif
     uint g = wg_index();
     if ((MODE & 2u) != 0u) {
         uint per_b = (ROWS + 255u) / 256u;

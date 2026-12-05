@@ -154,7 +154,7 @@ list(APPEND SPV_INCS ${out})
 # <k>_multi: Inkling-2 decode kernels that run several independent calls (jobs) in one dispatch, from the same
 # sources with -DMULTI, each job's workgroups doing exactly the single kernel's math (the same bits); as for -DZP, the
 # kernels above do not change
-set(MULTI_KERNELS msg_gate rmsnorm)
+set(MULTI_KERNELS msg_gate rmsnorm matvec_f32)
 foreach(k ${MULTI_KERNELS})
     set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
     set(out ${SPV_DIR}/${k}_multi.spv.inc)
