@@ -667,7 +667,8 @@ void print_bits(const char* name, const std::vector<float>& v) {
 }
 
 // pf_mm_zp (64 x 64 tiles) and pf_mm_zpr (128 x 64 tiles, weights in registers: Inkling's chunk) on the same inputs,
-// each vs the CPU; the same sum order, so both print the same bits hash
+// each vs the CPU; the same sum order, so the same bits: pf_mm_zpr's whole [T][rows] output is compared with pf_mm_zp's
+// word for word (PFMMZPR-VS-ZP; a blocking change of pf_mm_zpr must keep it), and both print the same bits hash
 void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group, uint32_t mode) {
     ZWeight w = make_zweight(rows, in, group);
     ScaleZp sz;
@@ -682,6 +683,7 @@ void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt,
             const double v = ref_zdot(w, r, x.data() + size_t(t) * in), y = y0[size_t(t) * rows + r];
             want.push_back(mode == 0 ? v : mode == 1 ? y + v : y / (1.0 + std::exp(-y)) * v);
         }
+    std::vector<float> zp_all;  // pf_mm_zp's output
     for (const char* k : {"pf_mm_zp", "pf_mm_zpr"}) {
         const uint32_t bm = std::string(k) == "pf_mm_zpr" ? 128 : 64;  // row tile
         c.dev.upload(*by, 0, y0.data(), y0.size() * 4);
@@ -699,6 +701,17 @@ void test_pf_mm_zp(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt,
         report(name.c_str(), got, want, 1e-5);
         check_untouched(name.c_str(), all, y0, cnt, T, rows);
         print_bits(name.c_str(), all);
+        if (std::string(k) == "pf_mm_zp") {
+            zp_all = all;
+            continue;
+        }
+        size_t nd = 0;
+        for (size_t i = 0; i < all.size(); ++i)
+            nd += std::memcmp(&all[i], &zp_all[i], 4) != 0;
+        std::printf("PFMMZPR-VS-ZP %s: %zu/%zu differ  [%s]\n", nd ? "BITS-DIFF" : "BITS-SAME", nd, all.size(),
+                    name.c_str());
+        if (nd)
+            ++failures;
     }
 }
 
