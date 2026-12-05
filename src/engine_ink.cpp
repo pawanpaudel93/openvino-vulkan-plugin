@@ -482,6 +482,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     const vkrt::Kernel& k_cap = d.kernel("softcap");
     const vkrt::Kernel& k_bres = d.kernel("blockres");
     const vkrt::Kernel& k_msg = d.kernel("msg_gate");
+    const vkrt::Kernel& k_msgm = d.kernel("msg_gate_multi");
     const vkrt::Kernel& k_rb = d.kernel("relbias");
     const vkrt::Kernel& k_attn1 = d.kernel("attn_ink");
     const vkrt::Kernel& k_attns = d.kernel("attn_split_ink");
@@ -601,15 +602,48 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             int g;
             Loc y;
         };
+        // msg_gate_multi: the gates' dispatches of one mode as one, when every gate's h is in one buffer (and y, MODE 1)
+        // and each offset steps by a fixed amount from gate to gate; otherwise one msg_gate per gate
+        auto gate_strides = [&](const std::vector<Gate>& gs, uint32_t ll, bool mode1, std::array<uint32_t, 4>& st) {
+            if (gs.size() < 2)
+                return false;
+            for (size_t i = 0; i < gs.size(); ++i)
+                if (gs[i].h.b != gs[0].h.b || (mode1 && gs[i].y.b != gs[0].y.b))
+                    return false;
+            auto at = [&](size_t i) -> std::array<uint32_t, 4> {
+                return {gs[i].h.off, (ll * 4 + uint32_t(gs[i].g)) * H, mode1 ? uint32_t(i) * 2 * H : 0u,
+                        mode1 ? gs[i].y.off : uint32_t(i) * 2 * H};
+            };
+            for (int k = 0; k < 4; ++k)
+                st[size_t(k)] = at(1)[size_t(k)] - at(0)[size_t(k)];
+            for (size_t i = 0; i < gs.size(); ++i)
+                for (int k = 0; k < 4; ++k)
+                    if (at(i)[size_t(k)] != at(0)[size_t(k)] + uint32_t(i) * st[size_t(k)])
+                        return false;
+            return true;
+        };
         auto gates = [&](const LRef& r, uint32_t ll, const std::vector<Gate>& gs) {
-            for (size_t i = 0; i < gs.size(); ++i) {
+            std::array<uint32_t, 4> st{};
+            if (gate_strides(gs, ll, false, st)) {
                 Dispatch z;
-                z.kernel = &k_msg;
-                z.params.u[0] = H, z.params.u[1] = 0, z.params.u[2] = gs[i].h.off;
-                z.params.u[3] = (ll * 4 + uint32_t(gs[i].g)) * H, z.params.u[4] = 0;
-                z.params.u[5] = uint32_t(i) * 2 * H, z.params.f[0] = eps;
-                z.storage = {{gs[i].h.b}, {bmsgs}, {gfg}, {g2h}};
-                push(z, i + 1 == gs.size());
+                z.kernel = &k_msgm;
+                z.params.u[0] = H, z.params.u[1] = 0, z.params.u[2] = gs[0].h.off;
+                z.params.u[3] = (ll * 4 + uint32_t(gs[0].g)) * H, z.params.u[4] = 0, z.params.u[5] = 0;
+                z.params.u[6] = st[0], z.params.u[7] = st[1], z.params.u[8] = st[2], z.params.u[9] = st[3];
+                z.params.u[10] = uint32_t(gs.size()), z.params.f[0] = eps;
+                z.storage = {{gs[0].h.b}, {bmsgs}, {gfg}, {g2h}};
+                z.groups = uint32_t(gs.size());
+                push(z, true);
+            } else {
+                for (size_t i = 0; i < gs.size(); ++i) {
+                    Dispatch z;
+                    z.kernel = &k_msg;
+                    z.params.u[0] = H, z.params.u[1] = 0, z.params.u[2] = gs[i].h.off;
+                    z.params.u[3] = (ll * 4 + uint32_t(gs[i].g)) * H, z.params.u[4] = 0;
+                    z.params.u[5] = uint32_t(i) * 2 * H, z.params.f[0] = eps;
+                    z.storage = {{gs[i].h.b}, {bmsgs}, {gfg}, {g2h}};
+                    push(z, i + 1 == gs.size());
+                }
             }
             const PGroup& md = msg_jobs[size_t(&r - lr.data())];
             if (gs.size() == 3 && md.groups && gs[0].g == 0 && gs[1].g == 1 && gs[2].g == 2) {
@@ -626,6 +660,18 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             }
             for (size_t i = 0; i < gs.size(); ++i)  // forget then message: [2H][rank]
                 mvf(gz, uint32_t(i) * R, r.msg_fg[gs[i].g], 2 * H, R, gfg, uint32_t(i) * 2 * H, i + 1 == gs.size());
+            if (gate_strides(gs, ll, true, st)) {
+                Dispatch z;
+                z.kernel = &k_msgm;
+                z.params.u[0] = H, z.params.u[1] = 1, z.params.u[2] = gs[0].h.off;
+                z.params.u[3] = (ll * 4 + uint32_t(gs[0].g)) * H, z.params.u[4] = 0, z.params.u[5] = gs[0].y.off;
+                z.params.u[6] = st[0], z.params.u[7] = st[1], z.params.u[8] = st[2], z.params.u[9] = st[3];
+                z.params.u[10] = uint32_t(gs.size()), z.params.f[0] = eps;
+                z.storage = {{gs[0].h.b}, {bmsgs}, {gfg}, {gs[0].y.b}};
+                z.groups = uint32_t(gs.size()) * ((H + 255) / 256);
+                push(z, true);
+                return;
+            }
             for (size_t i = 0; i < gs.size(); ++i) {
                 Dispatch z;
                 z.kernel = &k_msg;

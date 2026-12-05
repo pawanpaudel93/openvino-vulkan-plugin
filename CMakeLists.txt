@@ -151,6 +151,19 @@ add_custom_command(OUTPUT ${out}
     DEPENDS ${CMAKE_SOURCE_DIR}/shaders/pf_sconv.comp ${CMAKE_SOURCE_DIR}/shaders/common.glsl
     COMMENT "glslc -DDYN pf_sconv.comp")
 list(APPEND SPV_INCS ${out})
+# <k>_multi: Inkling-2 decode kernels that run several independent calls (jobs) in one dispatch, from the same
+# sources with -DMULTI, each job's workgroups doing exactly the single kernel's math (the same bits); as for -DZP, the
+# kernels above do not change
+set(MULTI_KERNELS msg_gate)
+foreach(k ${MULTI_KERNELS})
+    set(src ${CMAKE_SOURCE_DIR}/shaders/${k}.comp)
+    set(out ${SPV_DIR}/${k}_multi.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DMULTI -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out} ${src}
+        DEPENDS ${src} ${CMAKE_SOURCE_DIR}/shaders/common.glsl ${CMAKE_SOURCE_DIR}/shaders/ink.glsl
+        COMMENT "glslc -DMULTI ${k}.comp")
+    list(APPEND SPV_INCS ${out})
+endforeach()
 add_custom_target(kernels DEPENDS ${SPV_INCS})
 
 add_library(vkrt STATIC src/vkrt.cpp)

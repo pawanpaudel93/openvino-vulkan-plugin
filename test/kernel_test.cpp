@@ -3290,6 +3290,50 @@ void test_matvec_zp_multi(Ctx& c, const std::string& tag, const std::vector<MJob
     report((name + " vs CPU").c_str(), g, want, 1e-5);
 }
 
+// ---- <k>_multi (Inkling decode kernels, several independent calls in one dispatch): the batched dispatch must give
+// the same bits as one dispatch per call (recorded as the engine does, no barrier between them), over the whole output
+// buffers. Offsets are given per call; the strides are the differences, as the engine passes them.
+
+// msg_gate_multi: nj gates, h at h0 + j * hs (hs 0: one input for all), m at m0 + j * H (a loop layer's messages),
+// MODE 0 into y[j * 2H], MODE 1 from fg[j * 2H] into y[y0 + j * H]
+void test_msg_gate_multi(Ctx& c, uint32_t H, uint32_t nj, uint32_t hs) {
+    const size_t mark = c.owned.size();
+    const uint32_t h0 = 5, m0 = 3 * H, y1 = 7;
+    auto h = randf(h0 + size_t(nj) * H + 3, -3, 3), m = randf(m0 + size_t(nj) * H + 1, -0.2f, 0.2f);
+    auto fg = randf(size_t(nj) * 2 * H + 2, -4, 4);
+    auto y0 = randf(size_t(nj) * 2 * H + 9);
+    const Buffer *bh = c.buf("h", h), *bm = c.buf("m", m), *bfg = c.buf("fg", fg);
+    const std::string tag = "msg_gate_multi H" + std::to_string(H) + " x" + std::to_string(nj) + " hs " +
+                            std::to_string(hs);
+    for (uint32_t mode = 0; mode < 2; ++mode) {
+        const Buffer *ya = c.buf("ya", y0), *yb = c.buf("yb", y0);
+        std::vector<Dispatch> ds;
+        for (uint32_t j = 0; j < nj; ++j) {
+            Dispatch d;
+            d.kernel = &c.dev.kernel("msg_gate");
+            d.params.u[0] = H, d.params.u[1] = mode, d.params.u[2] = h0 + j * hs, d.params.u[3] = m0 + j * H;
+            d.params.u[4] = mode ? j * 2 * H : 0, d.params.u[5] = mode ? y1 + j * H : j * 2 * H;
+            d.params.f[0] = 1e-6f;
+            d.storage = {{bh}, {bm}, {bfg}, {ya}};
+            d.groups = mode ? (H + 255) / 256 : 1;
+            d.barrier_after = j + 1 == nj;
+            ds.push_back(d);
+        }
+        c.run(ds, 0, 0);
+        Dispatch d;
+        d.kernel = &c.dev.kernel("msg_gate_multi");
+        d.params.u[0] = H, d.params.u[1] = mode, d.params.u[2] = h0, d.params.u[3] = m0;
+        d.params.u[4] = 0, d.params.u[5] = mode ? y1 : 0;
+        d.params.u[6] = hs, d.params.u[7] = H, d.params.u[8] = mode ? 2 * H : 0, d.params.u[9] = mode ? H : 2 * H;
+        d.params.u[10] = nj, d.params.f[0] = 1e-6f;
+        d.storage = {{bh}, {bm}, {bfg}, {yb}};
+        d.groups = nj * (mode ? (H + 255) / 256 : 1);
+        c.run({d}, 0, 0);
+        bits_same(tag + " MODE " + std::to_string(mode), c.get<uint32_t>(yb, y0.size()), c.get<uint32_t>(ya, y0.size()));
+    }
+    c.release_from(mark);
+}
+
 int main() {
     try {
         Ctx c;
@@ -3422,6 +3466,13 @@ int main() {
         // the message gates' down projections (rank 64 <- 2H 4608, inputs side by side at 2H), and the tiny model's
         test_matvec_zp_multi(c, "msg_down", {{64, 4608, 0}, {64, 4608, 1}, {64, 4608, 2}});
         test_matvec_zp_multi(c, "msg_down tiny", {{8, 128, 0}, {8, 128, 1}, {8, 128, 2}});
+        // msg_gate_multi: the 3 attention-input gates of a loop layer (inputs side by side or one shared input),
+        // real H 2304 (9 workgroups per gate in MODE 1), tiny H 64, an H that is not a multiple of 256, 2 and 4 gates
+        test_msg_gate_multi(c, 2304, 3, 2304);
+        test_msg_gate_multi(c, 2304, 3, 0);
+        test_msg_gate_multi(c, 64, 3, 64);
+        test_msg_gate_multi(c, 1001, 2, 1001);
+        test_msg_gate_multi(c, 300, 4, 0);
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);

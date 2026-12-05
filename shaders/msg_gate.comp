@@ -14,6 +14,11 @@
 //   MODE 1: ceil(T * H / 256) workgroups over the flat index i = tok * H + j < st.n * H; token tok's projections at
 //           fg[FG_OFF + tok * FG_TS + j] (forget) and fg[FG_OFF + tok * FG_TS + H + j] (message).
 // The same math per token as the decode kernel, so the same bits.
+// -DMULTI (msg_gate_multi): NJ independent gates of one mode in one dispatch (the 3 attention-input gates of a loop
+// layer); gate j uses H_OFF + j * HS, M_OFF + j * MS, FG_OFF + j * FS, Y_OFF + j * YS (offsets mod 2^32) and its own
+// workgroups: 1 (MODE 0) or ceil(H/256) (MODE 1) per gate, gate j's first at j times that. Each workgroup does exactly
+// what the decode kernel's would for that gate, so the same bits.
+//   Params: u1.z HS, u1.w MS, u2.x FS, u2.y YS, u2.z NJ.
 #include "common.glsl"
 #include "ink.glsl"
 layout(local_size_x = 256) in;
@@ -38,6 +43,22 @@ layout(std430, binding = 5) buffer Y { float y[]; };
 #define M0     M_OFF
 #define Y0     Y_OFF
 #endif
+#ifdef MULTI
+#ifdef PF
+#error "MULTI is a decode variant"
+#endif
+// this workgroup's gate: its offsets and its workgroup index within the gate (locals of main, set first; locals, not
+// private globals, so WGSL's uniformity analysis sees them uniform)
+#undef H_OFF
+#undef M_OFF
+#undef FG_OFF
+#undef Y_OFF
+#define H_OFF  mj_h
+#define M_OFF  mj_m
+#define FG_OFF mj_fg
+#define Y_OFF  mj_y
+#define wg_index() mj_wg
+#endif
 shared float red[256];
 
 float reduce(float v) {
@@ -56,6 +77,16 @@ float reduce(float v) {
 
 void main() {
     uint t = gl_LocalInvocationID.x;
+#ifdef MULTI
+    uint mj_g = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint mj_per = MODE == 0u ? 1u : (H + 255u) / 256u;
+    uint mj_j = mj_g / mj_per;   // uniform across the workgroup
+    if (mj_j >= p.u2.z)
+        return;
+    uint mj_wg = mj_g - mj_j * mj_per;
+    uint mj_h = p.u0.z + mj_j * p.u1.z, mj_m = p.u0.w + mj_j * p.u1.w;
+    uint mj_fg = p.u1.x + mj_j * p.u2.x, mj_y = p.u1.y + mj_j * p.u2.y;
+#endif
     if (MODE == 0u) {
 #ifdef PF
         uint tok = wg_index();
