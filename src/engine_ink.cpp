@@ -478,6 +478,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     const vkrt::Kernel& k_mvfm = d.kernel("matvec_f32_multi");
     const vkrt::Kernel& k_qprep = d.kernel("qprep");
     const vkrt::Kernel& k_sconv = d.kernel("sconv");
+    const vkrt::Kernel& k_sconvm = d.kernel("sconv_multi");
     const vkrt::Kernel& k_dconv = d.kernel("dynconv");
     const vkrt::Kernel& k_kvs = d.kernel("kvstore");
     const vkrt::Kernel& k_router = d.kernel("router");
@@ -834,6 +835,18 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                     z.groups = (KV + 255) / 256;
                     push(z, false);
                 }
+            } else if (Rv.off > Rk.off) {
+                // the k and v convs in one sconv_multi dispatch: x binds proj from k's range to the end of v's
+                Dispatch z;
+                z.kernel = &k_sconvm;
+                z.params.u[0] = KV, z.params.u[1] = K, z.params.u[2] = r.k_conv, z.params.u[3] = conv_off(v.slot, 0);
+                z.params.u[4] = 0, z.params.u[5] = 0, z.params.u[6] = 0;
+                z.params.u[8] = r.v_conv, z.params.u[9] = conv_off(v.slot, 1);
+                z.params.u[10] = uint32_t((Rv.off - Rk.off) / 4), z.params.u[11] = 0;
+                z.params.f[0] = float(C.static_conv_div);
+                z.storage = {Range{bproj, Rk.off, Rv.off + Rv.size - Rk.off}, {b_cn}, {b_conv}, {bro}};
+                z.groups = 2 * ((KV + 255) / 256);
+                push(z, false);
             } else {
                 sconv(Rk, 0, KV, r.k_conv, conv_off(v.slot, 0), false, {}, false);
                 sconv(Rv, 0, KV, r.v_conv, conv_off(v.slot, 1), false, {}, false);

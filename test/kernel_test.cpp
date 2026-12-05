@@ -3399,6 +3399,48 @@ void test_matvec_f32_multi(Ctx& c, uint32_t in, uint32_t rows, uint32_t nj) {
     c.release_from(mark);
 }
 
+// sconv_multi: the k and v convs of a sliding layer, x in two 256-byte-aligned ranges of one buffer (as proj's k and
+// v), states at two offsets of one buffer, own weights each; `steps` tokens, then all of x and the states compared
+void test_sconv_multi(Ctx& c, uint32_t ch, uint32_t k, uint32_t steps, bool add) {
+    const size_t mark = c.owned.size();
+    const uint32_t km = k - 1, x1 = 64 + (ch + 63) / 64 * 64, nx = x1 + (ch + 63) / 64 * 64 + 64;  // floats
+    const uint32_t w[2] = {3, 3 + ch * k + 5}, so[2] = {1, 1 + ch * km}, ro[2] = {2, 2 + ch};
+    auto cn = randf(w[1] + size_t(ch) * k + 1), s0 = randf(so[1] + size_t(ch) * km + 3, -2, 2);
+    auto r = randf(ro[1] + ch + 1);
+    const Buffer *bn = c.buf("n", cn), *br = c.buf("r", r), *sa = c.buf("sa", s0), *sb = c.buf("sb", s0);
+    const float div = float(std::sqrt(double(k + 1)));
+    const std::string tag = "sconv_multi C" + std::to_string(ch) + " K" + std::to_string(k) + (add ? " +res" : "");
+    for (uint32_t t = 0; t < steps; ++t) {
+        auto x = randf(nx, -3, 3);
+        const Buffer *xa = c.buf("xa", x), *xb = c.buf("xb", x);
+        std::vector<Dispatch> ds;
+        for (uint32_t j = 0; j < 2; ++j) {
+            Dispatch d;
+            d.kernel = &c.dev.kernel("sconv");
+            d.params.u[0] = ch, d.params.u[1] = k, d.params.u[2] = w[j], d.params.u[3] = so[j];
+            d.params.u[4] = 0, d.params.u[5] = add ? 1 : 0, d.params.u[6] = ro[j];
+            d.params.f[0] = div;
+            d.storage = {{xa, VkDeviceSize(j ? x1 : 64) * 4, VkDeviceSize(ch) * 4}, {bn}, {sa}, {br}};
+            d.groups = (ch + 255) / 256;
+            d.barrier_after = j == 1;
+            ds.push_back(d);
+        }
+        c.run(ds, 0, 7 + t);
+        Dispatch d;
+        d.kernel = &c.dev.kernel("sconv_multi");
+        d.params.u[0] = ch, d.params.u[1] = k, d.params.u[2] = w[0], d.params.u[3] = so[0];
+        d.params.u[4] = 0, d.params.u[5] = add ? 1 : 0, d.params.u[6] = ro[0];
+        d.params.u[8] = w[1], d.params.u[9] = so[1], d.params.u[10] = x1 - 64, d.params.u[11] = ro[1];
+        d.params.f[0] = div;
+        d.storage = {{xb, 64 * 4, VkDeviceSize(x1 - 64 + ch) * 4}, {bn}, {sb}, {br}};
+        d.groups = 2 * ((ch + 255) / 256);
+        c.run({d}, 0, 7 + t);
+        bits_same(tag + " token " + std::to_string(t), c.get<uint32_t>(xb, nx), c.get<uint32_t>(xa, nx));
+    }
+    bits_same(tag + " (states)", c.get<uint32_t>(sb, s0.size()), c.get<uint32_t>(sa, s0.size()));
+    c.release_from(mark);
+}
+
 int main() {
     try {
         Ctx c;
@@ -3551,6 +3593,11 @@ int main() {
         test_matvec_f32_multi(c, 8, 128, 3);
         test_matvec_f32_multi(c, 37, 1001, 3);
         test_matvec_f32_multi(c, 64, 13, 2);
+        // sconv_multi: the k, v convs of a sliding layer (real C = n_kv * hd 1024, tiny 32, K 4), odd C, K 2, +res
+        test_sconv_multi(c, 1024, 4, 3, false);
+        test_sconv_multi(c, 32, 4, 3, false);
+        test_sconv_multi(c, 1001, 3, 2, false);
+        test_sconv_multi(c, 300, 2, 2, true);
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);
