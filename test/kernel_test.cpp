@@ -3478,6 +3478,51 @@ void test_blockres_multi(Ctx& c, uint32_t H, uint32_t nb, uint32_t nq, uint32_t 
     c.release_from(mark);
 }
 
+// dynconv_multi: the k and v convs of a full layer, laid out as in proj: x (k, v) and the dynamic weights (k_dyn,
+// v_dyn) in 256-byte-aligned ranges of ONE buffer (two bindings of it, ranges apart), states at two offsets of one
+// buffer, own static weights each; `steps` tokens, then the whole buffer and the states compared
+void test_dynconv_multi(Ctx& c, uint32_t ch, uint32_t nh, uint32_t k, uint32_t steps) {
+    const size_t mark = c.owned.size();
+    auto up = [](uint32_t n) { return (n + 63) / 64 * 64; };
+    const uint32_t km = k - 1, xk = 64, xv = xk + up(ch), dk = xv + up(ch), dv = dk + up(nh * k), np = dv + up(nh * k);
+    const uint32_t w[2] = {4, 4 + k * ch + 3}, so[2] = {3, 3 + ch * km};
+    auto cn = randf(w[1] + size_t(k) * ch + 1, -0.5f, 0.5f), s0 = randf(so[1] + size_t(ch) * km + 2, -2, 2);
+    const Buffer *bn = c.buf("n", cn), *sa = c.buf("sa", s0), *sb = c.buf("sb", s0);
+    const float div = float(std::sqrt(double(2 * k + 1)));
+    const std::string tag = "dynconv_multi C" + std::to_string(ch) + " H" + std::to_string(nh) + " K" + std::to_string(k);
+    for (uint32_t t = 0; t < steps; ++t) {
+        auto pv = randf(np, -3, 3);
+        const Buffer *pa = c.buf("pa", pv), *pb = c.buf("pb", pv);
+        std::vector<Dispatch> ds;
+        for (uint32_t j = 0; j < 2; ++j) {
+            Dispatch d;
+            d.kernel = &c.dev.kernel("dynconv");
+            d.params.u[0] = ch, d.params.u[1] = k, d.params.u[2] = nh, d.params.u[3] = w[j];
+            d.params.u[4] = so[j], d.params.u[5] = 0, d.params.u[6] = 0;
+            d.params.f[0] = div;
+            d.storage = {{pa, VkDeviceSize(j ? xv : xk) * 4, VkDeviceSize(ch) * 4}, {bn},
+                         {pa, VkDeviceSize(j ? dv : dk) * 4, VkDeviceSize(nh) * k * 4}, {sa}};
+            d.groups = (ch + 255) / 256;
+            d.barrier_after = j == 1;
+            ds.push_back(d);
+        }
+        c.run(ds, 0, t);
+        Dispatch d;
+        d.kernel = &c.dev.kernel("dynconv_multi");
+        d.params.u[0] = ch, d.params.u[1] = k, d.params.u[2] = nh, d.params.u[3] = w[0];
+        d.params.u[4] = so[0], d.params.u[5] = 0, d.params.u[6] = 0;
+        d.params.u[8] = w[1], d.params.u[9] = so[1], d.params.u[10] = dv - dk, d.params.u[11] = xv - xk;
+        d.params.f[0] = div;
+        d.storage = {{pb, VkDeviceSize(xk) * 4, VkDeviceSize(xv - xk + ch) * 4}, {bn},
+                     {pb, VkDeviceSize(dk) * 4, VkDeviceSize(dv - dk + nh * k) * 4}, {sb}};
+        d.groups = 2 * ((ch + 255) / 256);
+        c.run({d}, 0, t);
+        bits_same(tag + " token " + std::to_string(t), c.get<uint32_t>(pb, np), c.get<uint32_t>(pa, np));
+    }
+    bits_same(tag + " (states)", c.get<uint32_t>(sb, s0.size()), c.get<uint32_t>(sa, s0.size()));
+    c.release_from(mark);
+}
+
 int main() {
     try {
         Ctx c;
@@ -3641,6 +3686,11 @@ int main() {
         test_blockres_multi(c, 2304, 3, 4, 12);
         test_blockres_multi(c, 64, 2, 4, 12);
         test_blockres_multi(c, 1001, 4, 3, 2);
+        // dynconv_multi: the k, v convs of a full layer (real C 1024 with 8 kv heads, tiny 32 with 2, K 4), C 96 with 3 heads K 3, one head K 2
+        test_dynconv_multi(c, 1024, 8, 4, 3);
+        test_dynconv_multi(c, 32, 2, 4, 3);
+        test_dynconv_multi(c, 96, 3, 3, 2);
+        test_dynconv_multi(c, 64, 1, 2, 2);
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);

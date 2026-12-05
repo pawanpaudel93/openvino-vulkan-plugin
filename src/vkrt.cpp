@@ -152,6 +152,9 @@ const uint32_t kSpvSconvMulti[] = {
 const uint32_t kSpvBlockresMulti[] = {
 #include "blockres_multi.spv.inc"
 };
+const uint32_t kSpvDynconvMulti[] = {
+#include "dynconv_multi.spv.inc"
+};
 // Inkling-2 prefill chunk kernels: the per-token kernels above built with -DPF, and the chunk convs / copy
 const uint32_t kSpvQprepPf[] = {
 #include "qprep_pf.spv.inc"
@@ -261,6 +264,7 @@ const Embedded kEmbedded[] = {
     {"matvec_f32_multi", kSpvMatvecF32Multi, sizeof kSpvMatvecF32Multi, 3},
     {"sconv_multi", kSpvSconvMulti, sizeof kSpvSconvMulti, 4},
     {"blockres_multi", kSpvBlockresMulti, sizeof kSpvBlockresMulti, 4},
+    {"dynconv_multi", kSpvDynconvMulti, sizeof kSpvDynconvMulti, 4},
     {"pf_sconv", kSpvPfSconv, sizeof kSpvPfSconv, 4},
     {"pf_dynconv", kSpvPfDynconv, sizeof kSpvPfDynconv, 4},
     {"pf_copy", kSpvPfCopy, sizeof kSpvPfCopy, 2},

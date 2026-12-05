@@ -10,6 +10,9 @@
 //   state[c] <- the last K-1 inputs
 // Note the tap order is the reverse of sconv.comp's torch Conv1d weight. x at X_OFF. One invocation per channel,
 // K <= 8.
+// -DMULTI (dynconv_multi): two such convs in one dispatch (the k and v convs of a full layer: same C, K, NH, DIV),
+// conv 1 with W_OFF, S_OFF, D_OFF, X_OFF from u2 = (W1, S1, D1, X1), its ceil(C/256) workgroups after conv 0's. Each
+// workgroup does exactly what the single kernel's would for its conv, so the bits are the same.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) buffer X { float x[]; };
@@ -24,7 +27,30 @@ layout(std430, binding = 5) buffer CS { float cs[]; };
 #define D_OFF p.u1.y
 #define X_OFF p.u1.z
 #define DIV   p.f0.x
+#ifdef MULTI
+// the conv's offsets and the workgroup index within it: locals of main, set first
+#undef W_OFF
+#undef S_OFF
+#undef D_OFF
+#undef X_OFF
+#define W_OFF mj_w
+#define S_OFF mj_s
+#define D_OFF mj_d
+#define X_OFF mj_x
+#define wg_index() mj_wg
+#endif
 void main() {
+#ifdef MULTI
+    uint mj_g = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint mj_per = (C + 255u) / 256u;
+    uint mj_j = mj_g / mj_per;   // uniform across the workgroup
+    if (mj_j >= 2u)
+        return;
+    uint mj_wg = mj_g - mj_j * mj_per;
+    bool mj_1 = mj_j == 1u;
+    uint mj_w = mj_1 ? p.u2.x : p.u0.w, mj_s = mj_1 ? p.u2.y : p.u1.x;
+    uint mj_d = mj_1 ? p.u2.z : p.u1.y, mj_x = mj_1 ? p.u2.w : p.u1.z;
+#endif
     uint c = wg_index() * 256u + gl_LocalInvocationID.x;
     if (c >= C)
         return;

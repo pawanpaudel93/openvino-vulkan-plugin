@@ -480,6 +480,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     const vkrt::Kernel& k_sconv = d.kernel("sconv");
     const vkrt::Kernel& k_sconvm = d.kernel("sconv_multi");
     const vkrt::Kernel& k_dconv = d.kernel("dynconv");
+    const vkrt::Kernel& k_dconvm = d.kernel("dynconv_multi");
     const vkrt::Kernel& k_kvs = d.kernel("kvstore");
     const vkrt::Kernel& k_router = d.kernel("router");
     const vkrt::Kernel& k_cap = d.kernel("softcap");
@@ -831,7 +832,21 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 push(z, false);
             }
             const uint32_t KV = NKV * HD;
-            if (L.full) {
+            if (L.full && Rv.off > Rk.off && Rvd.off > Rkd.off && Rkd.off >= Rv.off + Rv.size) {
+                // the k and v convs in one dynconv_multi dispatch: x binds proj from k's range to the end of v's,
+                // the dynamic weights from k_dyn's to the end of v_dyn's (after v: the two ranges do not overlap)
+                Dispatch z;
+                z.kernel = &k_dconvm;
+                z.params.u[0] = KV, z.params.u[1] = K, z.params.u[2] = NKV;
+                z.params.u[3] = r.k_static, z.params.u[4] = conv_off(v.slot, 0), z.params.u[5] = 0, z.params.u[6] = 0;
+                z.params.u[8] = r.v_static, z.params.u[9] = conv_off(v.slot, 1);
+                z.params.u[10] = uint32_t((Rvd.off - Rkd.off) / 4), z.params.u[11] = uint32_t((Rv.off - Rk.off) / 4);
+                z.params.f[0] = float(C.dynamic_conv_div);
+                z.storage = {Range{bproj, Rk.off, Rv.off + Rv.size - Rk.off}, {b_cn},
+                             Range{bproj, Rkd.off, Rvd.off + Rvd.size - Rkd.off}, {b_conv}};
+                z.groups = 2 * ((KV + 255) / 256);
+                push(z, false);
+            } else if (L.full) {
                 for (int c = 0; c < 2; ++c) {
                     Dispatch z;
                     z.kernel = &k_dconv;
