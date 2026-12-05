@@ -78,6 +78,15 @@ foreach(k ${ZP_KERNELS})
         COMMENT "glslc -DZP ${k}.comp")
     list(APPEND SPV_INCS ${out})
 endforeach()
+# matvec_zp_multi: matvec.comp with -DZP -DMULTI, several independent matvec_zp linears in one dispatch (Inkling's
+# attention projections); as for -DZP, the kernels above do not change
+set(out ${SPV_DIR}/matvec_zp_multi.spv.inc)
+add_custom_command(OUTPUT ${out}
+    COMMAND ${GLSLC} --target-env=vulkan1.2 -O -DZP -DMULTI -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out}
+            ${CMAKE_SOURCE_DIR}/shaders/matvec.comp
+    DEPENDS ${CMAKE_SOURCE_DIR}/shaders/matvec.comp ${CMAKE_SOURCE_DIR}/shaders/common.glsl
+    COMMENT "glslc -DZP -DMULTI matvec.comp")
+list(APPEND SPV_INCS ${out})
 # Inkling-2 kernels (new sources; they also include ink.glsl). Built for every model, created only when used.
 set(INK_KERNELS matvec_f32 qprep sconv kvstore router softcap dynconv blockres msg_gate pf_sconv pf_copy)
 foreach(k ${INK_KERNELS})

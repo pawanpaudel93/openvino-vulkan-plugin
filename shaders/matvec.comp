@@ -4,6 +4,12 @@
 // 8 rows per workgroup, 32 invocations per row, each reading 16 int8 weights (one uvec4) per step; the 32 partial
 // sums are reduced in shared memory (no subgroup ops under kwvk). MODE 1 adds into y (fused residual add).
 // -DZP (matvec_zp): u8 weights with a zero point per row, W[r, c] = q[r, c] - zp[SCALE_OFF + r].
+// -DZP -DMULTI (matvec_zp_multi): N matvec_zp linears in one dispatch (they must not depend on each other), each with
+// its own input, weights, rows, columns, scale and output offsets from a job table; a workgroup serves the 8 rows of
+// one job, with every row's arithmetic exactly matvec_zp's (same reads, same accumulation order: the same bits).
+//   Params: u0.x = number of jobs (<= 16). Binding 7: the job table, two uvec4 per job:
+//     (first workgroup, x offset in vec4s, w offset in uvec4s, rows), (columns, scale offset, y offset, 0)
+//   the first workgroups are the prefix sums of (rows + 7) / 8 (job 0's is 0); MODE is 0 (y = ...).
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
@@ -15,6 +21,12 @@ layout(std430, binding = 5) buffer Y { float y[]; };
 #define OUT_OFF   p.u0.z
 #define SCALE_OFF p.u0.w
 #define MODE      p.u1.x
+#ifdef MULTI
+#ifndef ZP
+#error "MULTI is built with ZP only"
+#endif
+layout(std430, binding = 7) readonly buffer J { uvec4 job[]; };
+#endif
 const uint TPR = 32u;   // invocations per row
 const uint RPW = 8u;    // rows per workgroup
 shared float red[256];
@@ -32,6 +44,37 @@ float dot16(uvec4 q, uint xi) {
 }
 #endif
 
+#ifdef MULTI
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t % TPR;
+    uint wg = wg_index();
+    uint ji = 0u;  // the job of this workgroup (workgroup-uniform)
+    for (uint i = 1u; i < p.u0.x; ++i)
+        if (wg >= job[2u * i].x)
+            ji = i;
+    uvec4 ja = job[2u * ji], jb = job[2u * ji + 1u];
+    uint rows = ja.w;
+    uint row = (wg - ja.x) * RPW + t / TPR;
+    float acc = 0.0;
+    if (row < rows) {
+        uint n16 = jb.x / 16u;
+        uint base = ja.z + row * n16;
+        vec4 z = vec4(ZP_AT(jb.y + row));
+        for (uint j = lane; j < n16; j += TPR)
+            acc += dot16(w[base + j], ja.y + 4u * j, z);
+    }
+    red[t] = acc;
+    barrier();
+    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
+        if (lane < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    if (lane == 0u && row < rows)
+        y[jb.z + row] = sc[jb.y + row] * red[t];
+}
+#else
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint lane = t % TPR;
@@ -62,3 +105,4 @@ void main() {
         y[o] = MODE == 1u ? y[o] + v : v;
     }
 }
+#endif

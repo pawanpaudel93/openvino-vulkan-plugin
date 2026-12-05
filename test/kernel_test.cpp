@@ -3212,6 +3212,84 @@ void test_pf_chunk_kernels(Ctx& c) {
 
 }  // namespace
 
+// ---- matvec_zp_multi: N matvec_zp linears in one dispatch (a job table, as engine_ink.cpp records Inkling's attention
+// projections) must give the same bits as one matvec_zp dispatch per linear, over the whole output buffer (the gaps
+// between the outputs included), and match the CPU reference. Weights at 256-byte-aligned offsets of one slab bound
+// from the first job's offset (not the slab's start); inputs and outputs at different offsets of one buffer each.
+struct MJob {
+    uint32_t rows, cols, in;  // in: which of the 3 inputs
+};
+
+void test_matvec_zp_multi(Ctx& c, const std::string& tag, const std::vector<MJob>& js) {
+    uint32_t xs = 0;  // floats per input slot
+    for (const MJob& j : js)
+        xs = std::max(xs, (j.cols + 63) / 64 * 64);
+    auto x = randf(size_t(3) * xs);
+    std::vector<ZWeight> ws;
+    ScaleZp sz;
+    std::vector<uint32_t> soff, woff, yoff;
+    std::vector<uint8_t> slab(256, 0x5a);  // the jobs start at 256: the binding's offset is not the slab's start
+    uint32_t ylen = 64;                    // the outputs start at 64 floats
+    for (size_t i = 0; i < js.size(); ++i) {
+        ws.push_back(make_zweight(js[i].rows, js[i].cols, 0));
+        soff.push_back(sz.add(ws.back(), uint32_t(3 + i)));
+        woff.push_back(uint32_t(slab.size()));
+        slab.insert(slab.end(), ws.back().bytes.begin(), ws.back().bytes.end());
+        slab.resize((slab.size() + 255) / 256 * 256, 0x5a);
+        yoff.push_back(ylen);
+        ylen = (ylen + js[i].rows + 63) / 64 * 64;
+    }
+    auto y0 = randf(ylen);
+    const Buffer *bx = c.buf("x", x), *bw = c.buf("w", slab), *bs = c.buf("s", sz.sc), *bz = c.buf("z", sz.zp_words());
+    const Buffer *ysep = c.buf("ysep", y0), *ybat = c.buf("ybat", y0);
+    // one matvec_zp per job, inputs and weights bound by range as the engine's linear() does
+    std::vector<Dispatch> ds(js.size());
+    for (size_t i = 0; i < js.size(); ++i) {
+        Dispatch& d = ds[i];
+        d.kernel = &c.dev.kernel("matvec_zp");
+        d.params.u[0] = js[i].cols, d.params.u[1] = js[i].rows, d.params.u[2] = yoff[i], d.params.u[3] = soff[i];
+        d.storage = {{bx, VkDeviceSize(js[i].in) * xs * 4, VkDeviceSize(js[i].cols) * 4},
+                     {bw, woff[i], VkDeviceSize(ws[i].bytes.size())},
+                     {bs},
+                     {ysep},
+                     {bz}};
+        d.groups = (js[i].rows + 7) / 8;
+        d.barrier_after = i + 1 == js.size();
+    }
+    c.run(ds, 0, 0);
+    // the batched dispatch: job table (first workgroup, x / 4, w / 16, rows), (cols, scale, y, 0)
+    std::vector<uint32_t> table;
+    uint32_t groups = 0;
+    for (size_t i = 0; i < js.size(); ++i) {
+        table.insert(table.end(), {groups, js[i].in * xs / 4, (woff[i] - 256) / 16, js[i].rows, js[i].cols, soff[i],
+                                   yoff[i], 0u});
+        groups += (js[i].rows + 7) / 8;
+    }
+    std::vector<uint32_t> padded(64, 0xdeadbeefu);  // the table at offset 256 of its buffer
+    padded.insert(padded.end(), table.begin(), table.end());
+    const Buffer* bt = c.buf("jobs", padded);
+    Dispatch m;
+    m.kernel = &c.dev.kernel("matvec_zp_multi");
+    m.params.u[0] = uint32_t(js.size());
+    m.storage = {{bx}, {bw, 256, VkDeviceSize(slab.size() - 256)}, {bs}, {ybat}, {bz}, {bt, 256, table.size() * 4}};
+    m.groups = groups;
+    c.run({m}, 0, 0);
+    std::string name = "matvec_zp_multi " + tag + " (" + std::to_string(js.size()) + " jobs:";
+    for (const MJob& j : js)
+        name += " " + std::to_string(j.cols) + "->" + std::to_string(j.rows);
+    name += ")";
+    bits_same(name + " vs matvec_zp", c.get<uint32_t>(ybat, ylen), c.get<uint32_t>(ysep, ylen));
+    auto got = c.get<float>(ybat, ylen);
+    std::vector<float> g;
+    std::vector<double> want;
+    for (size_t i = 0; i < js.size(); ++i)
+        for (uint32_t r = 0; r < js[i].rows; ++r) {
+            g.push_back(got[yoff[i] + r]);
+            want.push_back(ref_zdot(ws[i], r, x.data() + size_t(js[i].in) * xs));
+        }
+    report((name + " vs CPU").c_str(), g, want, 1e-5);
+}
+
 int main() {
     try {
         Ctx c;
@@ -3328,6 +3406,19 @@ int main() {
         test_gateup_zp(c, 1024, 1001, 32, false, 0, true);
         test_gateup_zp(c, 1024, 1001, 0, false, 128, true);
         test_embed_zp(c, 1001, 1024, 0);
+        // matvec_zp_multi (Inkling's attention projections in one dispatch) vs one matvec_zp per job: the real shapes
+        // (H 2304: q / o_gate 3072, k / v 1024, rel 384, sink 24, k_dyn / v_dyn 32 rows) of a sliding layer (one
+        // input) and a full one (q, k, v inputs); odd row counts (partial workgroups); row counts that are all
+        // multiples of 8 (no partial workgroup: every job ends exactly at a workgroup edge); mixed column counts;
+        // a single job
+        test_matvec_zp_multi(c, "sliding", {{3072, 2304, 0}, {1024, 2304, 0}, {1024, 2304, 0}, {384, 2304, 0},
+                                            {24, 2304, 0}, {3072, 2304, 0}});
+        test_matvec_zp_multi(c, "full", {{3072, 2304, 0}, {1024, 2304, 1}, {1024, 2304, 2}, {384, 2304, 0},
+                                         {24, 2304, 0}, {32, 2304, 1}, {32, 2304, 2}, {3072, 2304, 0}});
+        test_matvec_zp_multi(c, "odd rows", {{7, 64, 0}, {1, 64, 1}, {9, 64, 2}, {15, 64, 0}, {3, 64, 1}});
+        test_matvec_zp_multi(c, "rows % 8 == 0", {{8, 128, 0}, {16, 128, 1}, {64, 128, 2}});
+        test_matvec_zp_multi(c, "mixed cols", {{13, 16, 0}, {100, 1024, 1}, {5, 48, 2}, {1001, 2304, 0}});
+        test_matvec_zp_multi(c, "single job", {{1001, 1024, 1}});
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);

@@ -85,6 +85,10 @@ const uint32_t kSpvPfEmbedZp[] = {
 const uint32_t kSpvPfMmZp[] = {
 #include "pf_mm_zp.spv.inc"
 };
+// matvec.comp with -DZP -DMULTI: several independent matvec_zp linears in one dispatch (a job table, one more binding)
+const uint32_t kSpvMatvecZpMulti[] = {
+#include "matvec_zp_multi.spv.inc"
+};
 // Inkling attention: relbias.comp, and attn / attn_split / attn_merge / pf_attn built with -DINK (bias, sink,
 // window, KV ring)
 const uint32_t kSpvRelbias[] = {
@@ -214,6 +218,7 @@ const Embedded kEmbedded[] = {
     {"matvec_q4_zp", kSpvMatvecQ4Zp, sizeof kSpvMatvecQ4Zp, 5},
     {"gateup_mix_zp", kSpvGateupMixZp, sizeof kSpvGateupMixZp, 6},
     {"pf_embed_zp", kSpvPfEmbedZp, sizeof kSpvPfEmbedZp, 5}, {"pf_mm_zp", kSpvPfMmZp, sizeof kSpvPfMmZp, 5},
+    {"matvec_zp_multi", kSpvMatvecZpMulti, sizeof kSpvMatvecZpMulti, 6},
     // Inkling-2
     {"matvec_f32", kSpvMatvecF32, sizeof kSpvMatvecF32, 3},
     {"qprep", kSpvQprep, sizeof kSpvQprep, 2},
