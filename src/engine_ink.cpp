@@ -432,6 +432,37 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
             }
         }
     }
+    // The message gates' down projections of the attention inputs (gates 0, 1, 2 of a loop layer, side by side: input
+    // g2h[i * 2H ..], output gate_z[i * R ..]) as one matvec_zp_multi dispatch, when the three are asymmetric and
+    // their weights share a slab; otherwise (msg_jobs[layer].groups == 0) three matvec(_zp) dispatches as before.
+    std::vector<PGroup> msg_jobs(P.layers.size());
+    for (size_t li = 0; li < P.layers.size(); ++li) {
+        if (!P.layers[li].loop)
+            continue;
+        const LRef& r = lr[li];
+        const size_t slab = items[r.msg_down[0].item].slab;
+        bool ok = (2 * H) % 4 == 0;
+        VkDeviceSize lo = ~VkDeviceSize(0), hi = 0;
+        for (int g = 0; g < 3; ++g) {
+            const Lin& l = r.msg_down[g];
+            const Item& it = items[l.item];
+            ok = ok && l.zp && it.slab == slab && it.off % 16 == 0 && l.cols % 16 == 0;
+            lo = std::min(lo, it.off), hi = std::max(hi, it.off + it.bytes);
+        }
+        if (!ok)
+            continue;
+        PGroup& g = msg_jobs[li];
+        g.w = Range{slabs[slab], lo, hi - lo};
+        g.table = VkDeviceSize(jobs_host.size()) * 4;
+        for (uint32_t i = 0; i < 3; ++i) {
+            const Lin& l = r.msg_down[i];
+            g.jobs.push_back({&l, 0, i * R});
+            jobs_host.insert(jobs_host.end(), {g.groups, i * 2 * H / 4, uint32_t((items[l.item].off - lo) / 16), l.rows,
+                                               l.cols, l.scale_off, i * R, 0u});
+            g.groups += (l.rows + 7) / 8;
+        }
+        jobs_host.resize(size_t(align_up(VkDeviceSize(jobs_host.size()) * 4, palign) / 4), 0u);
+    }
     const Buffer* bjobs = make("proj_jobs", std::max<VkDeviceSize>(VkDeviceSize(jobs_host.size()) * 4, 16));
     if (!jobs_host.empty())
         d.upload(*bjobs, 0, jobs_host.data(), VkDeviceSize(jobs_host.size()) * 4);
@@ -580,9 +611,19 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
                 z.storage = {{gs[i].h.b}, {bmsgs}, {gfg}, {g2h}};
                 push(z, i + 1 == gs.size());
             }
-            for (size_t i = 0; i < gs.size(); ++i)
-                linear(Range{g2h, VkDeviceSize(i) * 2 * H * 4, VkDeviceSize(2) * H * 4}, r.msg_down[gs[i].g], gz,
-                       uint32_t(i) * R, i + 1 == gs.size());
+            const PGroup& md = msg_jobs[size_t(&r - lr.data())];
+            if (gs.size() == 3 && md.groups && gs[0].g == 0 && gs[1].g == 1 && gs[2].g == 2) {
+                Dispatch z;  // the three down projections in one dispatch (msg_jobs)
+                z.kernel = &k_mvzm;
+                z.params.u[0] = 3;
+                z.storage = {{g2h}, md.w, {b_scales}, {gz}, {b_zp}, {bjobs, md.table, VkDeviceSize(3) * 32}};
+                z.groups = md.groups;
+                push(z, true);
+            } else {
+                for (size_t i = 0; i < gs.size(); ++i)
+                    linear(Range{g2h, VkDeviceSize(i) * 2 * H * 4, VkDeviceSize(2) * H * 4}, r.msg_down[gs[i].g], gz,
+                           uint32_t(i) * R, i + 1 == gs.size());
+            }
             for (size_t i = 0; i < gs.size(); ++i)  // forget then message: [2H][rank]
                 mvf(gz, uint32_t(i) * R, r.msg_fg[gs[i].g], 2 * H, R, gfg, uint32_t(i) * 2 * H, i + 1 == gs.size());
             for (size_t i = 0; i < gs.size(); ++i) {

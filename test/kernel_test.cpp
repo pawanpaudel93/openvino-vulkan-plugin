@@ -3419,6 +3419,9 @@ int main() {
         test_matvec_zp_multi(c, "rows % 8 == 0", {{8, 128, 0}, {16, 128, 1}, {64, 128, 2}});
         test_matvec_zp_multi(c, "mixed cols", {{13, 16, 0}, {100, 1024, 1}, {5, 48, 2}, {1001, 2304, 0}});
         test_matvec_zp_multi(c, "single job", {{1001, 1024, 1}});
+        // the message gates' down projections (rank 64 <- 2H 4608, inputs side by side at 2H), and the tiny model's
+        test_matvec_zp_multi(c, "msg_down", {{64, 4608, 0}, {64, 4608, 1}, {64, 4608, 2}});
+        test_matvec_zp_multi(c, "msg_down tiny", {{8, 128, 0}, {8, 128, 1}, {8, 128, 2}});
         test_embed_zp(c, 1001, 1024, 1);
         test_embed_zp(c, 1001, 1024, 2);
         test_embed_zp(c, 1001, 1024, 777);
