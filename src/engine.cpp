@@ -603,6 +603,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             ds1.push_back(ds[i]);
         }
     }
+    if (vkrt::dump_program_wanted()) {
+        vkrt::dump_program(d, "decode_split", ds);  // positions >= the split threshold
+        vkrt::dump_program(d, "decode", ds1);       // below it: single-pass attention
+    }
     m_full1 = std::make_unique<vkrt::Program>(d, m_step, ds1, &m_logits);
     std::vector<Dispatch> pre1(ds1.begin(), ds1.begin() + n_prefill1);
     m_prefill1 = std::make_unique<vkrt::Program>(d, m_step, pre1, nullptr);
