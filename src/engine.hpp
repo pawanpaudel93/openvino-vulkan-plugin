@@ -115,7 +115,7 @@ constexpr uint32_t kChunkInk = 512;
 
 // Debug switches read from the environment (README "Usage"): OV_VULKAN_CHUNK=0 builds no batched prefill program
 // (every prompt token one decode step, for A/B runs); OV_VULKAN_MIN_CHUNK=<n> (n >= 1) replaces Inkling's
-// kMinBatchedInk.
+// kMinBatchedInk, and for the other models kMinBatched (and drops kMinBatchedPosInt4).
 bool chunk_disabled();
 int64_t min_chunk_override();  // 0: not set
 

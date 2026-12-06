@@ -3,7 +3,15 @@
 // Same tiling as matvec.comp.
 #include "common.glsl"
 layout(local_size_x = 256) in;
+#ifdef NORM
+// -DNORM (gateup_norm): the RMSNorm in front fused in: xn = rmsnorm(x) * nw[u1.x ..] (eps f0.x),
+// computed by each workgroup into shared memory with rmsnorm.comp's arithmetic, then read from there (IN <= 2048)
+layout(std430, binding = 2) readonly buffer X { float xf[]; };
+layout(std430, binding = 7) readonly buffer N { float nw[]; };
+shared vec4 x[512];
+#else
 layout(std430, binding = 2) readonly buffer X { vec4 x[]; };
+#endif
 layout(std430, binding = 3) readonly buffer WG { uvec4 wg[]; };
 layout(std430, binding = 4) readonly buffer WU { uvec4 wu[]; };
 layout(std430, binding = 5) readonly buffer S { float sc[]; };
@@ -25,6 +33,28 @@ float dot16(uvec4 q, uint xi) {
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint lane = t % TPR;
+#ifdef NORM
+    {
+        float acc = 0.0;
+        for (uint i = t; i < IN; i += 256u)
+            acc += xf[i] * xf[i];
+        redg[t] = acc;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (t < s)
+                redg[t] += redg[t + s];
+            barrier();
+        }
+        float r = 1.0 / sqrt(redg[0] / float(IN) + p.f0.x);
+        uint o = p.u1.x;
+        for (uint i = t; i < IN / 4u; i += 256u) {
+            uint e = 4u * i;
+            x[i] = vec4(xf[e] * r * nw[o + e], xf[e + 1u] * r * nw[o + e + 1u], xf[e + 2u] * r * nw[o + e + 2u],
+                        xf[e + 3u] * r * nw[o + e + 3u]);
+        }
+        barrier();
+    }
+#endif
     uint row = wg_index() * RPW + t / TPR;
     float ag = 0.0, au = 0.0;
     if (row < ROWS) {

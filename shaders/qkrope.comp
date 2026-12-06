@@ -8,13 +8,27 @@
 // GPU sin/cos precision issues at large positions).
 #include "common.glsl"
 layout(local_size_x = 256) in;
+#ifdef PACKED
+// qkrope_packed (-DPACKED): q, k and v are one buffer (q at 0, k at u1.z, v at u1.w floats) bound once, as WebGPU
+// allows a buffer bound for writing only once per dispatch (separate ranges of it would cost kwvk copies)
 layout(std430, binding = 2) buffer Q { float q[]; };
-layout(std430, binding = 3) readonly buffer K { float k[]; };
-layout(std430, binding = 4) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer N { float nw[]; };
+layout(std430, binding = 4) readonly buffer R { vec2 rope[]; };
+layout(std430, binding = 5) writeonly buffer KC { uint kc[]; };
+layout(std430, binding = 6) writeonly buffer VC { uint vc[]; };
+#define k(i) q[p.u1.z + (i)]
+#define v(i) q[p.u1.w + (i)]
+#else
+layout(std430, binding = 2) buffer Q { float q[]; };
+layout(std430, binding = 3) readonly buffer K { float kb[]; };
+layout(std430, binding = 4) readonly buffer V { float vb[]; };
 layout(std430, binding = 5) readonly buffer N { float nw[]; };
 layout(std430, binding = 6) readonly buffer R { vec2 rope[]; };    // [n_ctx][rot/2] (cos, sin)
 layout(std430, binding = 7) writeonly buffer KC { uint kc[]; };   // [n_ctx][NKV][HD/2] packed f16 pairs
 layout(std430, binding = 8) writeonly buffer VC { uint vc[]; };
+#define k(i) kb[i]
+#define v(i) vb[i]
+#endif
 #define HD     p.u0.x
 #define NH     p.u0.y
 #define NKV    p.u0.z
@@ -33,7 +47,7 @@ void main() {
     uint half_hd = HD / 2u;
     float val = 0.0;
     if (t < HD)
-        val = is_q ? q[head * HD + t] : k[head * HD + t];
+        val = is_q ? q[head * HD + t] : k(head * HD + t);
     red[t] = val * val;
     barrier();
     for (uint s = 128u; s > 0u; s >>= 1u) {
@@ -61,6 +75,6 @@ void main() {
     } else if (t < half_hd) {
         uint slot = (st.pos * NKV + head) * half_hd + t;
         kc[slot] = packHalf2x16(vec2(so[2u * t], so[2u * t + 1u]));
-        vc[slot] = packHalf2x16(vec2(v[head * HD + 2u * t], v[head * HD + 2u * t + 1u]));
+        vc[slot] = packHalf2x16(vec2(v(head * HD + 2u * t), v(head * HD + 2u * t + 1u)));
     }
 }

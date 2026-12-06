@@ -357,9 +357,12 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     // activations (device-local, written by kernels, never read by the host)
     const Buffer* x = make("x", H * 4);
     const Buffer* xn = make("xn", H * 4);
-    const Buffer* q = make("q", NH * HD * 4);
-    const Buffer* k = make("k", NKV * HD * 4);
-    const Buffer* v = make("v", NKV * HD * 4);
+    // q, k and v: three ranges of one buffer, so one dispatch (matvec_qkv) can write all three
+    const VkDeviceSize al = d.storage_align();
+    const VkDeviceSize q_bytes = VkDeviceSize(NH) * HD * 4, kv_act = VkDeviceSize(NKV) * HD * 4;
+    const VkDeviceSize k_at = (q_bytes + al - 1) / al * al, v_at = (k_at + kv_act + al - 1) / al * al;
+    const Buffer* qkv_act = make("q_k_v", v_at + kv_act);
+    const Range q{qkv_act, 0, q_bytes}, k{qkv_act, k_at, kv_act}, v{qkv_act, v_at, kv_act};
     const Buffer* att = make("att", NH * HD * 4);
     const Buffer* h = make("h", F * 4);
     // hybrid: the output gate, the DeltaNet projections (qkv -> conv outputs in place, z, a, b) and its output
@@ -405,10 +408,21 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const vkrt::Kernel& k_norm = d.kernel("rmsnorm");
     const vkrt::Kernel& k_mv = d.kernel("matvec");
     const vkrt::Kernel& k_gu = d.kernel("gateup");
-    const vkrt::Kernel& k_rope = d.kernel("qkrope");
+    const vkrt::Kernel& k_rope_packed = d.kernel("qkrope_packed");
     const vkrt::Kernel& k_attn1 = d.kernel("attn");
     const vkrt::Kernel& k_attn = d.kernel("attn_split");
     const vkrt::Kernel& k_merge = d.kernel("attn_merge");
+    // The FFN RMSNorm fused into gateup (gateup_norm): its input must fit the kernel's shared memory (H <= 2048
+    // floats). Not fused in front of q/k/v or the lm_head: there every one of many more workgroups would redo the
+    // norm, which measured slower than the separate rmsnorm dispatch (Brave, M4 Max, kernel replay).
+    const bool fuse_norm = H <= 2048 && H % 16 == 0;
+    // matvec_qkv and gateup_norm: int8 per-row symmetric weights only (no groups, no zero points), rows % 8 == 0
+    auto plain_lin = [&](const Lin& l) { return H % 16 == 0 && l.group == 0 && !l.zp && l.rows % 8 == 0; };
+    const vkrt::Kernel& k_qkv = d.kernel("matvec_qkv");
+    const vkrt::Kernel* k_gu_norm = fuse_norm ? &d.kernel("gateup_norm") : nullptr;
+    // qkrope fused into single-pass attention (attn_rope): plain (not Inkling) attention, head_dim <= 256 and a
+    // multiple of 8 (it reads K 8 halves and V 4 halves at a time)
+    const vkrt::Kernel* k_attn_rope = HD <= 256 && HD % 8 == 0 ? &d.kernel("attn_rope") : nullptr;
     // attention partials, reused by every layer (the merge reads them before the next layer's split writes them)
     const Buffer* part = make("attn_part", ap.part_floats * 4);
     bool any_int4 = false;
@@ -417,8 +431,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                                 &l.out})
             any_int4 |= x->group != 0;
     m_int4 = any_int4;
-    m_min_batched = kMinBatched;
-    m_min_batched_pos = any_int4 ? kMinBatchedPosInt4 : 0;
+    m_min_batched = min_chunk_override() ? min_chunk_override() : kMinBatched;
+    m_min_batched_pos = min_chunk_override() || !any_int4 ? 0 : kMinBatchedPosInt4;
     // int4 kernels are created only for models that have int4 weights (int8 models build exactly what they did)
     const vkrt::Kernel* k_mv4 = any_int4 ? &d.kernel("matvec_q4") : nullptr;
     const vkrt::Kernel* k_gu_mix = any_int4 ? &d.kernel("gateup_mix") : nullptr;
@@ -473,7 +487,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         z.storage = {{in}, {b_norms}, {out}};
         ds.push_back(z);
     };
-    auto matvec = [&](const Buffer* in, Range w, uint32_t scale_off, uint32_t rows, uint32_t cols, const Buffer* out,
+    auto matvec = [&](const Buffer* in, Range w, uint32_t scale_off, uint32_t rows, uint32_t cols, Range out,
                       uint32_t out_off, uint32_t add, bool barrier) {
         Dispatch z;
         z.kernel = &k_mv;
@@ -489,7 +503,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         ds.back().kernel = k;
         ds.back().storage.push_back({b_zp});
     };
-    auto linear = [&](const Buffer* in, const Lin& l, const Buffer* out, uint32_t add, bool barrier) {
+    auto linear = [&](const Buffer* in, const Lin& l, Range out, uint32_t add, bool barrier) {
         matvec(in, W(l.item), l.scale_off, l.rows, l.cols, out, 0, add, barrier);
         if (l.group) {  // same bindings and params, plus the group size, on the int4 kernel
             ds.back().kernel = k_mv4;
@@ -512,27 +526,42 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     }
     for (size_t l = 0; l < lrefs.size(); ++l) {
         const LayerRefs& r = lrefs[l];
-        rmsnorm(x, r.attn_norm, xn);
         if (r.mixer == Mixer::DeltaNet) {
-            linear(xn, r.qkv, qkv, 0, false);  // the four projections only read xn
-            linear(xn, r.z, zb, 0, false);
-            linear(xn, r.a, ab, 0, false);
-            linear(xn, r.b, bb, 0, true);
+            rmsnorm(x, r.attn_norm, xn);
+            linear(xn, r.qkv, {qkv}, 0, false);  // the four projections only read xn
+            linear(xn, r.z, {zb}, 0, false);
+            linear(xn, r.a, {ab}, 0, false);
+            linear(xn, r.b, {bb}, 0, true);
             ds.push_back(conv_dispatch(qkv, r, 0));
             ds.push_back(deltanet_dispatch(qkv, ab, bb, zb, core, r, 0));
-            linear(core, r.out, x, 1, true);  // x += out_proj(core)
+            linear(core, r.out, {x}, 1, true);  // x += out_proj(core)
         } else {
-            linear(xn, r.q, q, 0, false);  // q, k, v (and the gate) only read xn: no barriers between them
-            if (r.mixer == Mixer::GatedAttention)
-                linear(xn, r.qg, gt, 0, false);
-            linear(xn, r.k, k, 0, false);
-            linear(xn, r.v, v, 0, true);
+            if (r.mixer == Mixer::Attention && plain_lin(r.q) && plain_lin(r.k) && plain_lin(r.v)) {
+                // the attention RMSNorm, then q, k, v in one dispatch (matvec_qkv) writing the q_k_v buffer
+                rmsnorm(x, r.attn_norm, xn);
+                Dispatch z;
+                z.kernel = &k_qkv;
+                z.params.u[0] = H, z.params.u[1] = r.q.rows, z.params.u[2] = r.k.rows, z.params.u[3] = r.v.rows;
+                z.params.u[4] = r.q.scale_off, z.params.u[5] = r.k.scale_off, z.params.u[6] = r.v.scale_off;
+                z.storage = {{xn}, W(r.q.item), {b_scales}, {qkv_act, 0, v_at + kv_act}, W(r.k.item), W(r.v.item)};
+                z.groups = (r.q.rows + r.k.rows + r.v.rows) / 8;
+                ds.push_back(z);
+            } else {
+                rmsnorm(x, r.attn_norm, xn);
+                linear(xn, r.q, q, 0, false);  // q, k, v (and the gate) only read xn: no barriers between them
+                if (r.mixer == Mixer::GatedAttention)
+                    linear(xn, r.qg, {gt}, 0, false);
+                linear(xn, r.k, k, 0, false);
+                linear(xn, r.v, v, 0, true);
+            }
             Dispatch z;
-            z.kernel = &k_rope;
             z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = NKV, z.params.u[3] = r.q_norm;
             z.params.u[4] = r.k_norm, z.params.u[5] = hp.rot_dim == hp.head_dim ? 0 : uint32_t(hp.rot_dim);
             z.params.f[0] = eps;
-            z.storage = {{q}, {k}, {v}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
+            // q, k, v as one binding (qkrope_packed): WebGPU binds a buffer that is written only once per dispatch
+            z.kernel = &k_rope_packed;
+            z.params.u[6] = uint32_t(k_at / 4), z.params.u[7] = uint32_t(v_at / 4);
+            z.storage = {{qkv_act, 0, v_at + kv_act}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
             z.groups = NH + NKV;
             ds.push_back(z);
             Dispatch a;
@@ -550,17 +579,25 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             ds.push_back(mg);
             if (r.mixer == Mixer::GatedAttention)
                 ds.push_back(gate_dispatch(att, gt, 1, 0));  // att *= sigmoid(gate)
-            linear(att, r.o, x, 1, true);  // x += o_proj(att): the residual add is fused
+            linear(att, r.o, {x}, 1, true);  // x += o_proj(att): the residual add is fused
         }
-        rmsnorm(x, r.ffn_norm, xn);
         Dispatch g;
         g.kernel = &k_gu;
         g.params.u[0] = H, g.params.u[1] = F, g.params.u[2] = r.gate.scale_off, g.params.u[3] = r.up.scale_off;
+        const bool fuse_gu = fuse_norm && plain_lin(r.gate) && plain_lin(r.up);
+        if (fuse_gu) {  // the FFN RMSNorm fused in (gateup_norm)
+            g.kernel = k_gu_norm;
+            g.params.u[4] = r.ffn_norm, g.params.f[0] = eps;
+        } else {
+            rmsnorm(x, r.ffn_norm, xn);
+        }
         if (r.gate.group || r.up.group) {  // int4 in either: the mixed-format kernel
             g.kernel = k_gu_mix;
             g.params.u[4] = r.gate.group, g.params.u[5] = r.up.group;
         }
-        g.storage = {{xn}, W(r.gate.item), W(r.up.item), {b_scales}, {h}};
+        g.storage = {{fuse_gu ? x : xn}, W(r.gate.item), W(r.up.item), {b_scales}, {h}};
+        if (fuse_gu)
+            g.storage.push_back({b_norms});
         g.groups = (F + 7) / 8;
         ds.push_back(g);
         if (r.gate.zp || r.up.zp) {  // zero points in either: the mixed-format kernel with zero points
@@ -568,12 +605,12 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             ds.back().params.u[8] = r.gate.zp, ds.back().params.u[9] = r.up.zp;
             with_zp(k_gu_zp);
         }
-        linear(h, r.down, x, 1, true);  // x += down_proj(swiglu)
+        linear(h, r.down, {x}, 1, true);  // x += down_proj(swiglu)
     }
     const size_t n_prefill = ds.size();
     rmsnorm(x, final_norm_off, xn);
     for (size_t i = 0; i < lm_parts.size(); ++i) {
-        matvec(xn, W(lm_parts[i].item), lm_soff + lm_parts[i].row_begin, lm_parts[i].rows, H, &m_logits,
+        matvec(xn, W(lm_parts[i].item), lm_soff + lm_parts[i].row_begin, lm_parts[i].rows, H, {&m_logits},
                lm_parts[i].row_begin, 0, i + 1 == lm_parts.size());
         if (M.lm_head.zp)
             with_zp(k_mvz);
@@ -590,7 +627,24 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     for (size_t i = 0; i < ds.size(); ++i) {
         if (i == n_prefill)
             n_prefill1 = ds1.size();
-        if (ds[i].kernel == &k_attn) {
+        if (k_attn_rope && ds[i].kernel == &k_rope_packed && i + 2 < ds.size() && ds[i + 1].kernel == &k_attn) {
+            // qkrope + attn_split + attn_merge -> one attn_rope (qkrope fused into the single-pass attention)
+            const Dispatch& rp = ds[i];
+            Dispatch a = ds[i + 1];
+            a.kernel = k_attn_rope;
+            a.params.u[3] = a.params.u[4] = 0;
+            a.params.u[4] = rp.params.u[3];  // q norm offset
+            a.params.u[5] = rp.params.u[4];  // k norm offset
+            a.params.u[6] = rp.params.u[5];  // ROT
+            a.params.u[7] = rp.params.u[6], a.params.u[8] = rp.params.u[7];  // where k and v are in q_k_v
+            a.params.f[1] = rp.params.f[0];
+            a.storage = {rp.storage[0], rp.storage[3], rp.storage[4], ds[i + 2].storage[1], rp.storage[1],
+                         rp.storage[2]};
+            a.groups = NH;
+            a.barrier_after = true;
+            ds1.push_back(a);
+            i += 2;  // the split and the merge
+        } else if (ds[i].kernel == &k_attn) {
             Dispatch a = ds[i];
             a.kernel = &k_attn1;
             a.params.u[3] = a.params.u[4] = 0;

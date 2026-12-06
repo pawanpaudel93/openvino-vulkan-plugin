@@ -8,11 +8,29 @@
 // score = q.k * SCALE + bias[h][pos - key] (0 at distances >= REL), keys limited to the last WIN positions
 // (pos - key < WIN; WIN 0 = all of [0, pos]), and a per-head sink logit joining the softmax with a zero value
 // (the online softmax starts at M = sink, S = 1). K/V of position `key` live in slot key % RING (RING 0: slot key).
+//
+// attn_rope (-DROPE, not with INK): qkrope.comp fused in front, one dispatch fewer per layer. Binding 2 is the q_k_v
+// buffer (q at 0, k at K_AT, v at V_AT floats); each workgroup normalizes and rotates its query head and its KV head's
+// key exactly as qkrope.comp does (the same bits), the first query head of each KV group stores the position's K/V into
+// the cache, and every workgroup uses its own copy of the position's (f16-rounded) K/V instead of reading that slot,
+// so no workgroup waits for another's store. Params as attn plus u1 = (q norm offset, k norm offset, ROT, K_AT),
+// u2.x = V_AT, f0.y = the norm eps.
 #include "common.glsl"
 layout(local_size_x = 256) in;
+#ifdef ROPE
+layout(std430, binding = 2) readonly buffer Q { float q[]; };      // the q_k_v buffer
+layout(std430, binding = 3) buffer KC { uvec4 kc4[]; };   // the K cache read 8 halves at a time (HD % 8 == 0)
+layout(std430, binding = 4) buffer VC { uvec2 vc2[]; };   // the V cache read 4 halves at a time
+layout(std430, binding = 6) readonly buffer N { float nw[]; };
+layout(std430, binding = 7) readonly buffer R { vec2 rope[]; };
+shared float sv[256];
+shared uint kcur[128];
+shared uint vcur[128];
+#else
 layout(std430, binding = 2) readonly buffer Q { float q[]; };
 layout(std430, binding = 3) readonly buffer KC { uint kc[]; };
 layout(std430, binding = 4) readonly buffer VC { uint vc[]; };
+#endif
 layout(std430, binding = 5) writeonly buffer O { float o[]; };
 #define HD    p.u0.x
 #define NH    p.u0.y
@@ -29,17 +47,72 @@ const float NEG = -1e30;
 shared float qs[256];
 shared float ps[256];
 shared float red[256];
+#ifdef ROPE
+shared vec4 acc_s[256];
+#else
 shared vec2 acc_s[256];
+#endif
+#ifdef ROPE
+// qkrope.comp's arithmetic for one head (val = its HD values, nw_off its norm weights): the result in qs[0, HD)
+void norm_rope(uint t, float val, uint nw_off) {
+    uint HDv = p.u0.x;
+    red[t] = val * val;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s)
+            red[t] += red[t + s];
+        barrier();
+    }
+    float r = 1.0 / sqrt(red[0] / float(HDv) + p.f0.y);
+    if (t < HDv)
+        sv[t] = val * r * nw[nw_off + t];
+    barrier();
+    uint rot = p.u1.z == 0u ? HDv : p.u1.z, half_rot = rot / 2u;
+    if (t < half_rot) {
+        vec2 cs = rope[st.pos * half_rot + t];
+        float a = sv[t], b = sv[t + half_rot];
+        qs[t] = a * cs.x - b * cs.y;
+        qs[t + half_rot] = b * cs.x + a * cs.y;
+    } else if (t >= rot && t < HDv) {
+        qs[t] = sv[t];
+    }
+    barrier();
+}
+#endif
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint h = wg_index();
     uint kvh = h / (NH / NKV);
     uint half_hd = HD / 2u;
+#ifdef ROPE
+    // V accumulation: each invocation holds 4 of the head's dims (half_hd / 2 invocations per key), so twice the
+    // groups split the keys (8 for head_dim 128) and each walks half as many
+    uint G = 512u / half_hd;
+    uint grp = t / (half_hd / 2u), pr = t % (half_hd / 2u);
+#else
     uint G = 256u / half_hd;       // invocation groups splitting the keys during the V accumulation
     uint grp = t / half_hd, pr = t % half_hd;
+#endif
+#ifdef ROPE
+    // the KV head's key first (qs holds it for a moment), then this query head into qs
+    norm_rope(t, t < HD ? q[p.u1.w + kvh * HD + t] : 0.0, p.u1.y);
+    if (t < half_hd) {
+        uint vo = p.u2.x + kvh * HD + 2u * t;
+        kcur[t] = packHalf2x16(vec2(qs[2u * t], qs[2u * t + 1u]));
+        vcur[t] = packHalf2x16(vec2(q[vo], q[vo + 1u]));
+    }
+    barrier();
+    if (h % (NH / NKV) == 0u && t < half_hd / 4u)
+        kc4[(st.pos * NKV + kvh) * (half_hd / 4u) + t] =
+            uvec4(kcur[4u * t], kcur[4u * t + 1u], kcur[4u * t + 2u], kcur[4u * t + 3u]);
+    if (h % (NH / NKV) == 0u && t < half_hd / 2u)
+        vc2[(st.pos * NKV + kvh) * (half_hd / 2u) + t] = uvec2(vcur[2u * t], vcur[2u * t + 1u]);
+    norm_rope(t, t < HD ? q[h * HD + t] : 0.0, p.u1.x);
+#else
     if (t < HD)
         qs[t] = q[h * HD + t];
     barrier();
+#endif
 #ifdef INK
     // keys lo .. st.pos (L of them); index i < L is position lo + i, held in slot (lo + i) % RING
     uint lo = WIN != 0u && st.pos >= WIN ? st.pos + 1u - WIN : 0u;
@@ -49,7 +122,11 @@ void main() {
     uint L = st.pos + 1u;
     float M = NEG, S = 0.0;
 #endif
+#ifdef ROPE
+    vec4 acc = vec4(0.0);
+#else
     vec2 acc = vec2(0.0);
+#endif
     for (uint t0 = 0u; t0 < L; t0 += 256u) {
         uint key = t0 + t;
         float s = NEG;
@@ -61,10 +138,23 @@ void main() {
             uint base = (key * NKV + kvh) * half_hd;
 #endif
             float d = 0.0;
+#ifdef ROPE
+            // the same products and sums in the same order as below, 4 uints (8 halves) per load
+            for (uint j4 = 0u; j4 < half_hd / 4u; ++j4) {
+                uvec4 w = key == st.pos ? uvec4(kcur[4u * j4], kcur[4u * j4 + 1u], kcur[4u * j4 + 2u], kcur[4u * j4 + 3u])
+                                        : kc4[base / 4u + j4];
+                for (uint c = 0u; c < 4u; ++c) {
+                    uint j = 4u * j4 + c;
+                    vec2 kk = unpackHalf2x16(w[c]);
+                    d += qs[2u * j] * kk.x + qs[2u * j + 1u] * kk.y;
+                }
+            }
+#else
             for (uint j = 0u; j < half_hd; ++j) {
                 vec2 kk = unpackHalf2x16(kc[base + j]);
                 d += qs[2u * j] * kk.x + qs[2u * j + 1u] * kk.y;
             }
+#endif
 #ifdef INK
             s = d * SCALE + (dist < REL ? bias[h * REL + dist] : 0.0);
 #else
@@ -93,6 +183,10 @@ void main() {
 #ifdef INK
                 uint vpos = lo + t0 + i;
                 acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]);
+#elif defined(ROPE)
+                uint vk = t0 + i;
+                uvec2 w = vk == st.pos ? uvec2(vcur[2u * pr], vcur[2u * pr + 1u]) : vc2[(vk * NKV + kvh) * (half_hd / 2u) + pr];
+                acc += pv * vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
 #else
                 acc += pv * unpackHalf2x16(vc[((t0 + i) * NKV + kvh) * half_hd + pr]);
 #endif
@@ -103,6 +197,18 @@ void main() {
     acc_s[t] = acc;
     red[t] = S;
     barrier();
+#ifdef ROPE
+    if (t < half_hd / 2u) {
+        vec4 tot = vec4(0.0);
+        float st_ = 0.0;
+        for (uint g2 = 0u; g2 < G; ++g2) {
+            tot += acc_s[g2 * (half_hd / 2u) + t];
+            st_ += red[g2 * (half_hd / 2u) + t];
+        }
+        for (uint c = 0u; c < 4u; ++c)
+            o[h * HD + 4u * t + c] = tot[c] / st_;
+    }
+#else
     if (t < half_hd) {
         vec2 tot = vec2(0.0);
         float st_ = 0.0;
@@ -113,4 +219,5 @@ void main() {
         o[h * HD + 2u * t] = tot.x / st_;
         o[h * HD + 2u * t + 1u] = tot.y / st_;
     }
+#endif
 }

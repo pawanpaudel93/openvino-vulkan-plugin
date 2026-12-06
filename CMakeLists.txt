@@ -164,6 +164,22 @@ foreach(k ${MULTI_KERNELS})
         COMMENT "glslc -DMULTI ${k}.comp")
     list(APPEND SPV_INCS ${out})
 endforeach()
+# Decode variants with fewer serialized dispatches per token: matvec_qkv (a layer's q, k and v in one dispatch),
+# gateup_norm (gateup.comp -DNORM: the FFN RMSNorm fused in), qkrope_packed (q, k, v in one buffer binding) and
+# attn_rope (attn.comp -DROPE: qkrope fused into single-pass attention); as for -DZP, the kernels above do not change
+foreach(spec "matvec_qkv;matvec_qkv;" "gateup_norm;gateup;-DNORM" "attn_rope;attn;-DROPE" "qkrope_packed;qkrope;-DPACKED")
+    list(GET spec 0 name)
+    list(GET spec 1 k)
+    list(GET spec 2 def)
+    separate_arguments(defs UNIX_COMMAND "${def}")
+    set(out ${SPV_DIR}/${name}.spv.inc)
+    add_custom_command(OUTPUT ${out}
+        COMMAND ${GLSLC} --target-env=vulkan1.2 -O ${defs} -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out}
+                ${CMAKE_SOURCE_DIR}/shaders/${k}.comp
+        DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${k}.comp ${CMAKE_SOURCE_DIR}/shaders/common.glsl
+        COMMENT "glslc ${def} ${k}.comp -> ${name}")
+    list(APPEND SPV_INCS ${out})
+endforeach()
 add_custom_target(kernels DEPENDS ${SPV_INCS})
 
 add_library(vkrt STATIC src/vkrt.cpp)

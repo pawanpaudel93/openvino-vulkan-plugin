@@ -212,6 +212,19 @@ const uint32_t kSpvPfMmF32[] = {
 const uint32_t kSpvPfMmZpr[] = {
 #include "pf_mm_zpr.spv.inc"
 };
+// decode variants with fewer dispatches: matvec_qkv.comp, gateup.comp -DNORM, attn.comp -DROPE, qkrope.comp -DPACKED
+const uint32_t kSpvMatvecQkv[] = {
+#include "matvec_qkv.spv.inc"
+};
+const uint32_t kSpvGateupNorm[] = {
+#include "gateup_norm.spv.inc"
+};
+const uint32_t kSpvQkropePacked[] = {
+#include "qkrope_packed.spv.inc"
+};
+const uint32_t kSpvAttnRope[] = {
+#include "attn_rope.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -238,6 +251,10 @@ const Embedded kEmbedded[] = {
     {"gateup_mix_zp", kSpvGateupMixZp, sizeof kSpvGateupMixZp, 6},
     {"pf_embed_zp", kSpvPfEmbedZp, sizeof kSpvPfEmbedZp, 5}, {"pf_mm_zp", kSpvPfMmZp, sizeof kSpvPfMmZp, 5},
     {"matvec_zp_multi", kSpvMatvecZpMulti, sizeof kSpvMatvecZpMulti, 6},
+    // fused RMSNorm + linear (decode)
+    {"matvec_qkv", kSpvMatvecQkv, sizeof kSpvMatvecQkv, 6},
+    {"gateup_norm", kSpvGateupNorm, sizeof kSpvGateupNorm, 6}, {"attn_rope", kSpvAttnRope, sizeof kSpvAttnRope, 6},
+    {"qkrope_packed", kSpvQkropePacked, sizeof kSpvQkropePacked, 5},
     // Inkling-2
     {"matvec_f32", kSpvMatvecF32, sizeof kSpvMatvecF32, 3},
     {"qprep", kSpvQprep, sizeof kSpvQprep, 2},
