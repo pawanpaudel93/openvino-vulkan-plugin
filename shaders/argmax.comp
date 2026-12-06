@@ -1,0 +1,82 @@
+#version 450
+// Greedy look-ahead (engine.hpp): the argmax of the decode step's logits, on the GPU, in two dispatches.
+//   argmax       (this file): workgroup g reduces logits [g * CHUNK, min(N, (g + 1) * CHUNK)) to one (value, index)
+//                pair in part[2g], part[2g + 1] (the value's bits).
+//   argmax_final (-DFINAL): one workgroup reduces the G pairs and writes the index to tok[0] (device-local: the next
+//                look-ahead step's embedding reads it) and to out[0] (host-visible: the host compares it with the
+//                token GenAI sends next).
+// The largest value wins; ties go to the lowest index, as std::max_element (GenAI's greedy pick) does.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+const uint NONE = 0xffffffffu;
+shared float sv[256];
+shared uint si[256];
+
+// true when (v, i) beats (bv, bi)
+bool better(float v, uint i, float bv, uint bi) {
+    return i != NONE && (bi == NONE || v > bv || (v == bv && i < bi));
+}
+
+void reduce() {
+    const uint t = gl_LocalInvocationID.x;
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        barrier();
+        if (t < s && better(sv[t + s], si[t + s], sv[t], si[t])) {
+            sv[t] = sv[t + s];
+            si[t] = si[t + s];
+        }
+    }
+    barrier();
+}
+
+#ifndef FINAL
+layout(std430, binding = 2) readonly buffer L { float logits[]; };
+layout(std430, binding = 3) writeonly buffer P { uint part[]; };
+#define N     p.u0.x
+#define CHUNK p.u0.y
+void main() {
+    const uint t = gl_LocalInvocationID.x, g = wg_index();
+    const uint b = g * CHUNK, e = min(N, b + CHUNK);
+    float bv = 0.0;
+    uint bi = NONE;
+    for (uint i = b + t; i < e; i += 256u) {  // increasing indices: a strict > keeps the first of equal values
+        const float v = logits[i];
+        if (bi == NONE || v > bv) {
+            bv = v;
+            bi = i;
+        }
+    }
+    sv[t] = bv;
+    si[t] = bi;
+    reduce();
+    if (t == 0u) {
+        part[2u * g] = floatBitsToUint(sv[0]);
+        part[2u * g + 1u] = si[0];
+    }
+}
+#else
+layout(std430, binding = 2) readonly buffer P { uint part[]; };
+layout(std430, binding = 3) writeonly buffer T { uint tok[]; };
+layout(std430, binding = 4) writeonly buffer O { uint outv[]; };
+#define G p.u0.x
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    float bv = 0.0;
+    uint bi = NONE;
+    for (uint g = t; g < G; g += 256u) {
+        const float v = uintBitsToFloat(part[2u * g]);
+        const uint i = part[2u * g + 1u];
+        if (better(v, i, bv, bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    sv[t] = bv;
+    si[t] = bi;
+    reduce();
+    if (t == 0u) {
+        tok[0] = si[0];
+        outv[0] = si[0];
+    }
+}
+#endif

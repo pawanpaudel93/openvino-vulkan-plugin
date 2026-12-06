@@ -246,6 +246,7 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
             {ov::execution_devices.name(), ov::PropertyMutability::RO},
             {ov::loaded_from_cache.name(), ov::PropertyMutability::RO},
             {kNCtx, ov::PropertyMutability::RO},
+            {kLookAhead, ov::PropertyMutability::RO},
         };
     }
     if (name == ov::model_name.name())
@@ -258,6 +259,12 @@ ov::Any CompiledModel::get_property(const std::string& name) const {
         return false;
     if (name == kNCtx)
         return m_cfg.n_ctx;
+    if (name == kLookAhead) {
+        std::lock_guard<std::mutex> lock(m_mu);
+        const StepTiming& t = m_engine->timing;
+        return std::string(to_string(m_engine->la_state())) + " hits=" + std::to_string(t.la_hits) +
+               " misses=" + std::to_string(t.la_misses) + " drops=" + std::to_string(t.la_drops);
+    }
     OPENVINO_THROW("VULKAN: unsupported compiled-model property ", name);
 }
 
@@ -278,6 +285,7 @@ void VariableState::reset() {
     m_session->trimmed.clear();
     m_session->zero_recurrent = true;
     m_session->staged.clear();
+    m_session->new_prompt = true;
     ++m_session->n_reset;
 }
 
@@ -356,6 +364,7 @@ ov::SoPtr<ov::ITensor> VariableState::get_state() const {
 // longer than the cached one. Its contents are not uploaded; the cached positions beyond the new length are dropped.
 void VariableState::set_state(const ov::SoPtr<ov::ITensor>& state) {
     ++m_session->n_set;
+    m_session->new_prompt = true;
     if (m_sv) {
         // a recurrent state: any contents of its exact shape, uploaded at the next infer
         const ov::Shape want = recurrent_shape();
@@ -510,6 +519,7 @@ void InferRequest::infer() {
                                  "reset this request's state (one request per compiled model can keep context)");
         cm.m_owner = s.id;
         s.zero_recurrent = true;  // the recurrent states hold the other request's tokens
+        s.new_prompt = true;      // and any look-ahead guess is the other request's
     }
     if (cm.m_hybrid) {
         if (s.zero_recurrent)
@@ -526,13 +536,33 @@ void InferRequest::infer() {
     s.kv_len = uint32_t(p0);
     Engine& e = *cm.m_engine;
     const StepTiming before = e.timing;
+    // greedy look-ahead (engine.hpp): a guess in flight is this request (its logits are ready), or is thrown away
+    const bool prompt = n > 1 || s.new_prompt;
+    s.new_prompt = false;
+    if (prompt && e.la_state() != LookAhead::Off) {
+        // one line per prompt with the previous answer's counts (the playground's log; no per-token cost)
+        const StepTiming& t = e.timing;
+        const StepTiming& l = cm.m_la_logged;
+        if (t.la_hits + t.la_misses + t.la_drops > l.la_hits + l.la_misses + l.la_drops) {
+            char line[200];
+            std::snprintf(line, sizeof line, "look-ahead since the last prompt: %llu hits, %llu misses (%s)",
+                          (unsigned long long)(t.la_hits - l.la_hits), (unsigned long long)(t.la_misses - l.la_misses),
+                          to_string(e.la_state()));
+            log(line);
+        }
+    }
+    const bool hit = e.la_resolve(prompt, n, int32_t(ids[0]), uint32_t(p0), dst);
+    if (prompt)
+        cm.m_la_logged = e.timing;
     // a chunk only while enough tokens remain and from the engine's start position (Engine::min_batched())
     const int64_t T = e.chunk();
     const int64_t min_n = e.min_batched(), min_pos = e.min_batched_pos();
     std::vector<int32_t> ids32;  // range-checked above; only a run long enough for a chunk needs them as int32
     if (T > 0 && n >= min_n)
         ids32.assign(ids.begin(), ids.end());
-    for (int64_t i = 0; i < n;) {
+    if (hit)
+        s.kv_len = uint32_t(p0 + 1);
+    for (int64_t i = hit ? n : 0; i < n;) {
         if (T > 0 && n - i >= min_n && p0 + i >= min_pos) {
             // batched prefill: a chunk of up to T tokens, then the final norm + lm_head only for the rows whose logits
             // are returned (the last one when GenAI slices to the last position; every row otherwise)
@@ -553,6 +583,8 @@ void InferRequest::infer() {
             ++i;
         }
     }
+    if (n == 1)
+        e.la_after(uint32_t(p0));  // the guess for p0 + 1 runs while GenAI samples (never after a prompt)
     if (verbose()) {
         if (s.n_reset || s.n_get || s.n_set)
             log("state calls before this infer: reset x" + std::to_string(s.n_reset) + ", get_state x" +
@@ -568,6 +600,14 @@ void InferRequest::infer() {
                                 (long long)n, (long long)p0, ms, ms / k, (t.write_us - before.write_us) / k,
                                 (t.submit_us - before.submit_us) / k, (t.wait_us - before.wait_us) / k / 1000.0,
                                 (t.read_us - before.read_us) / k, (unsigned long long)(t.submits - before.submits));
+        if (e.la_state() != LookAhead::Off && len > 0 && size_t(len) < sizeof line)
+            len += std::snprintf(line + len, sizeof line - size_t(len),
+                                 "; look-ahead %s, now %s (hits %llu, misses %llu, drops %llu)",
+                                 hit ? "hit" : t.la_misses > before.la_misses ? "miss"
+                                     : t.la_drops > before.la_drops         ? "dropped"
+                                                                            : "none",
+                                 to_string(e.la_state()), (unsigned long long)t.la_hits,
+                                 (unsigned long long)t.la_misses, (unsigned long long)t.la_drops);
         if (const uint64_t c = t.chunks - before.chunks; c > 0 && len > 0 && size_t(len) < sizeof line) {
             // the same totals per prefill chunk (its share of the logits submits included)
             const double kc = double(c);

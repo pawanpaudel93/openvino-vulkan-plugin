@@ -225,6 +225,19 @@ const uint32_t kSpvQkropePacked[] = {
 const uint32_t kSpvAttnRope[] = {
 #include "attn_rope.spv.inc"
 };
+// greedy look-ahead: argmax.comp (and -DFINAL), embed.comp -DDEV_TOKEN (and with -DZP)
+const uint32_t kSpvArgmax[] = {
+#include "argmax.spv.inc"
+};
+const uint32_t kSpvArgmaxFinal[] = {
+#include "argmax_final.spv.inc"
+};
+const uint32_t kSpvEmbedDev[] = {
+#include "embed_dev.spv.inc"
+};
+const uint32_t kSpvEmbedZpDev[] = {
+#include "embed_zp_dev.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -255,6 +268,9 @@ const Embedded kEmbedded[] = {
     {"matvec_qkv", kSpvMatvecQkv, sizeof kSpvMatvecQkv, 6},
     {"gateup_norm", kSpvGateupNorm, sizeof kSpvGateupNorm, 6}, {"attn_rope", kSpvAttnRope, sizeof kSpvAttnRope, 6},
     {"qkrope_packed", kSpvQkropePacked, sizeof kSpvQkropePacked, 5},
+    // greedy look-ahead
+    {"argmax", kSpvArgmax, sizeof kSpvArgmax, 2},       {"argmax_final", kSpvArgmaxFinal, sizeof kSpvArgmaxFinal, 3},
+    {"embed_dev", kSpvEmbedDev, sizeof kSpvEmbedDev, 4}, {"embed_zp_dev", kSpvEmbedZpDev, sizeof kSpvEmbedZpDev, 5},
     // Inkling-2
     {"matvec_f32", kSpvMatvecF32, sizeof kSpvMatvecF32, 3},
     {"qprep", kSpvQprep, sizeof kSpvQprep, 2},

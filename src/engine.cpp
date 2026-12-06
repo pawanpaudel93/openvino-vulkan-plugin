@@ -67,6 +67,26 @@ int64_t min_chunk_override() {
     return v;
 }
 
+const char* to_string(LookAhead s) {
+    switch (s) {
+    case LookAhead::Off: return "off";
+    case LookAhead::Ready: return "ready";
+    case LookAhead::InFlight: return "in flight";
+    case LookAhead::Paused: return "paused";
+    }
+    return "?";
+}
+
+// Read at each compile (not cached), so one process can build engines with and without it (model_test lookahead).
+bool look_ahead_wanted() {
+    const char* e = std::getenv("OV_VULKAN_LOOKAHEAD");
+    if (!e || !*e || std::strcmp(e, "1") == 0)
+        return true;
+    if (std::strcmp(e, "0") == 0)
+        return false;
+    throw std::runtime_error(std::string("VULKAN: OV_VULKAN_LOOKAHEAD must be 0 or 1, got '") + e + "'");
+}
+
 Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
     m_tokens = M.embed_rows ? M.embed_rows : M.hp.vocab;
     // A throw part-way leaves buffers and programs that must go before the device does (no destructor runs).
@@ -401,7 +421,12 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     }
 
     m_step = d.create_buffer("step", sizeof(vkrt::Step), Device::Mem::HostUpload, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
-    m_logits = d.create_buffer("logits", VkDeviceSize(hp.vocab) * 4, Device::Mem::HostReadback, storage);
+    // greedy look-ahead (engine.hpp): not for hybrid models, whose recurrent states a thrown-away guess would advance.
+    // The argmax's token goes right after the logits (one readback range when V * 4 is aligned, as for Qwen3).
+    const bool look_ahead = !M.hybrid && look_ahead_wanted();
+    m_la_slot = look_ahead ? align_up(VkDeviceSize(hp.vocab) * 4, align) : 0;
+    m_logits = d.create_buffer("logits", look_ahead ? m_la_slot + 16 : VkDeviceSize(hp.vocab) * 4,
+                               Device::Mem::HostReadback, storage);
 
     // ---- the decode step as one list of dispatches
     const vkrt::Kernel& k_embed = d.kernel("embed");
@@ -615,6 +640,25 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         if (M.lm_head.zp)
             with_zp(k_mvz);
     }
+    // greedy look-ahead: the logits' argmax into la_tok (device) and the host's slot after the logits
+    const Buffer* la_tok = nullptr;
+    if (look_ahead) {
+        constexpr uint32_t kArgmaxChunk = 4096;  // logits per workgroup: 38 workgroups for Qwen3's 151936
+        const uint32_t V = uint32_t(hp.vocab), G = (V + kArgmaxChunk - 1) / kArgmaxChunk;
+        const Buffer* la_part = make("argmax_part", VkDeviceSize(G) * 8);
+        la_tok = make("argmax_token", 16);
+        Dispatch a;
+        a.kernel = &d.kernel("argmax");
+        a.params.u[0] = V, a.params.u[1] = kArgmaxChunk;
+        a.storage = {{&m_logits, 0, VkDeviceSize(V) * 4}, {la_part}};
+        a.groups = G;
+        ds.push_back(a);
+        Dispatch f;
+        f.kernel = &d.kernel("argmax_final");
+        f.params.u[0] = G;
+        f.storage = {{la_part}, {la_tok}, {&m_logits, m_la_slot, 16}};
+        ds.push_back(f);
+    }
 
     // ---- record once
     m_full = std::make_unique<vkrt::Program>(d, m_step, ds, &m_logits);
@@ -664,6 +708,25 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     m_full1 = std::make_unique<vkrt::Program>(d, m_step, ds1, &m_logits);
     std::vector<Dispatch> pre1(ds1.begin(), ds1.begin() + n_prefill1);
     m_prefill1 = std::make_unique<vkrt::Program>(d, m_step, pre1, nullptr);
+    if (look_ahead) {
+        // the guess programs: the same steps with the embedding reading the previous step's argmax (la_tok), and
+        // their own Step buffer, so a guess in flight never sees a later host write of the real step's position
+        const vkrt::Kernel& k_embed_dev = d.kernel("embed_dev");
+        const vkrt::Kernel* k_embed_zp_dev = M.embed.zp ? &d.kernel("embed_zp_dev") : nullptr;
+        auto guess = [&](std::vector<Dispatch> v) {
+            for (Dispatch& z : v)
+                if (z.kernel == &k_embed || (k_embed_zp && z.kernel == k_embed_zp)) {
+                    z.kernel = z.kernel == &k_embed ? &k_embed_dev : k_embed_zp_dev;
+                    z.storage.push_back({la_tok});
+                }
+            return v;
+        };
+        m_step_la = d.create_buffer("step_la", sizeof(vkrt::Step), Device::Mem::HostUpload,
+                                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        m_la_full = std::make_unique<vkrt::Program>(d, m_step_la, guess(ds), &m_logits);
+        m_la_full1 = std::make_unique<vkrt::Program>(d, m_step_la, guess(ds1), &m_logits);
+        m_la = LookAhead::Ready;
+    }
 
     // ---- batched prefill: the same layers for a chunk of up to T prompt tokens, recorded once. Its own activation
     // buffers ([T][...]); only the weights and the KV cache are shared with the decode programs.
@@ -810,6 +873,9 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
           << m_pf_chunk->n_barriers() << " barriers; ";
     else
         s << (chunk_disabled() ? "no batched prefill (OV_VULKAN_CHUNK=0); " : "no batched prefill (head_dim % 8 != 0); ");
+    s << (m_la_full ? "greedy look-ahead on; "
+                    : look_ahead_wanted() ? "greedy look-ahead off (recurrent states); "
+                                          : "greedy look-ahead off (OV_VULKAN_LOOKAHEAD=0); ");
     s << "upload+record " << secs << " s";
     m_summary = s.str();
 }
@@ -820,6 +886,10 @@ Engine::~Engine() {
 
 // Programs and buffers first, then the device (also after a failed build: destroy_buffer skips unset buffers).
 void Engine::release() {
+    m_la_prog = nullptr;
+    m_la = LookAhead::Off;
+    m_la_full.reset();
+    m_la_full1.reset();
     m_full.reset();
     m_prefill.reset();
     m_full1.reset();
@@ -832,6 +902,7 @@ void Engine::release() {
             m_dev->destroy_buffer(b);
         m_buffers.clear();
         m_dev->destroy_buffer(m_step);
+        m_dev->destroy_buffer(m_step_la);
         m_dev->destroy_buffer(m_logits);
     }
     m_recs.clear();
@@ -854,6 +925,8 @@ void Engine::step(int32_t token, uint32_t pos, float* logits) {
 
 // One submit of `prog` with `st` in the Step buffer; with `logits`, the logits are copied out after the wait.
 void Engine::run(vkrt::Program& prog, const vkrt::Step& st, float* logits) {
+    if (m_la == LookAhead::InFlight)  // the guess's fence and logits are still pending: la_resolve() comes first
+        throw std::logic_error("VULKAN: a look-ahead step is in flight");
     auto t = Clock::now();
     std::memcpy(m_step.map, &st, sizeof st);  // host-coherent: visible to the submit below
     timing.write_us += us_since(t);
@@ -863,19 +936,100 @@ void Engine::run(vkrt::Program& prog, const vkrt::Step& st, float* logits) {
     t = Clock::now();
     prog.wait();
     timing.wait_us += us_since(t);
-    if (logits) {
-        t = Clock::now();
-        if (!m_logits.coherent) {
-            VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-            r.memory = m_logits.mem;
-            r.size = VK_WHOLE_SIZE;
-            if (vkInvalidateMappedMemoryRanges(m_dev->dev(), 1, &r) != VK_SUCCESS)
-                throw std::runtime_error("VULKAN: vkInvalidateMappedMemoryRanges (logits) failed");
-        }
-        std::memcpy(logits, m_logits.map, size_t(m_hp.vocab) * 4);
-        timing.read_us += us_since(t);
-    }
+    if (logits)
+        copy_logits(logits);
     ++timing.submits;
+}
+
+void Engine::copy_logits(float* logits) {
+    const auto t = Clock::now();
+    if (!m_logits.coherent) {
+        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        r.memory = m_logits.mem;
+        r.size = VK_WHOLE_SIZE;
+        if (vkInvalidateMappedMemoryRanges(m_dev->dev(), 1, &r) != VK_SUCCESS)
+            throw std::runtime_error("VULKAN: vkInvalidateMappedMemoryRanges (logits) failed");
+    }
+    std::memcpy(logits, m_logits.map, size_t(m_hp.vocab) * 4);
+    timing.read_us += us_since(t);
+}
+
+// ---- greedy look-ahead (engine.hpp)
+
+int32_t Engine::greedy_token() {
+    if (!m_logits.coherent) {
+        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        r.memory = m_logits.mem;
+        r.size = VK_WHOLE_SIZE;
+        if (vkInvalidateMappedMemoryRanges(m_dev->dev(), 1, &r) != VK_SUCCESS)
+            throw std::runtime_error("VULKAN: vkInvalidateMappedMemoryRanges (logits) failed");
+    }
+    uint32_t t = 0;
+    std::memcpy(&t, static_cast<const uint8_t*>(m_logits.map) + m_la_slot, 4);
+    return t < uint32_t(m_tokens) ? int32_t(t) : -1;
+}
+
+void Engine::la_after(uint32_t pos) {
+    if (m_la != LookAhead::Ready || uint64_t(pos) + 1 >= m_n_ctx)
+        return;  // off, paused, or the last slot of the context
+    const int32_t tok = greedy_token();
+    if (tok < 0)
+        return;  // no embedding row for it (GenAI cannot send it back either)
+    auto t = Clock::now();
+    const vkrt::Step st{0, pos + 1, 0, 0};
+    std::memcpy(m_step_la.map, &st, sizeof st);  // host-coherent; no guess is in flight (state Ready)
+    timing.write_us += us_since(t);
+    t = Clock::now();
+    vkrt::Program* prog = pos + 1 >= kSplitFrom ? m_la_full.get() : m_la_full1.get();
+    prog->submit();  // throws before anything is in flight
+    timing.submit_us += us_since(t);
+    ++timing.submits;
+    m_la_prog = prog;
+    m_la_pos = pos + 1;
+    m_la_token = tok;
+    m_la = LookAhead::InFlight;
+}
+
+void Engine::la_finish(bool hit, float* logits) {
+    vkrt::Program* prog = m_la_prog;
+    m_la_prog = nullptr;
+    m_la = LookAhead::Ready;  // left InFlight before the wait: a failed wait leaves nothing pending (Program::wait)
+    const auto t = Clock::now();
+    prog->wait();
+    const double w = us_since(t);
+    timing.wait_us += w;
+    if (hit) {
+        timing.la_wait_us += w;
+        copy_logits(logits);
+        ++timing.tokens;
+    }
+}
+
+bool Engine::la_resolve(bool prompt, int64_t n, int32_t token, uint32_t pos, float* logits) {
+    if (m_la == LookAhead::Off)
+        return false;
+    if (prompt) {  // a new prompt or a state reset: drop the guess, end a pause
+        if (m_la == LookAhead::InFlight) {
+            la_finish(false, nullptr);
+            ++timing.la_drops;
+        }
+        m_la = LookAhead::Ready;
+        m_la_misses = 0;
+        return false;
+    }
+    if (m_la != LookAhead::InFlight)
+        return false;
+    const bool hit = n == 1 && pos == m_la_pos && token == m_la_token && logits;
+    la_finish(hit, logits);
+    if (hit) {
+        ++timing.la_hits;
+        m_la_misses = 0;
+        return true;
+    }
+    ++timing.la_misses;
+    if (++m_la_misses >= 2)
+        m_la = LookAhead::Paused;
+    return false;
 }
 
 void Engine::prefill(const int32_t* tokens, uint32_t count, uint32_t p0) {

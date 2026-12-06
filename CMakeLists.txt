@@ -167,7 +167,10 @@ endforeach()
 # Decode variants with fewer serialized dispatches per token: matvec_qkv (a layer's q, k and v in one dispatch),
 # gateup_norm (gateup.comp -DNORM: the FFN RMSNorm fused in), qkrope_packed (q, k, v in one buffer binding) and
 # attn_rope (attn.comp -DROPE: qkrope fused into single-pass attention); as for -DZP, the kernels above do not change
-foreach(spec "matvec_qkv;matvec_qkv;" "gateup_norm;gateup;-DNORM" "attn_rope;attn;-DROPE" "qkrope_packed;qkrope;-DPACKED")
+# Greedy look-ahead (engine.hpp): argmax (two passes: argmax.comp, -DFINAL) and the embedding gather reading its token
+# from a device buffer (embed.comp -DDEV_TOKEN, also with -DZP); as for -DZP, the kernels above do not change
+foreach(spec "matvec_qkv;matvec_qkv;" "gateup_norm;gateup;-DNORM" "attn_rope;attn;-DROPE" "qkrope_packed;qkrope;-DPACKED"
+        "argmax;argmax;" "argmax_final;argmax;-DFINAL" "embed_dev;embed;-DDEV_TOKEN" "embed_zp_dev;embed;-DZP -DDEV_TOKEN")
     list(GET spec 0 name)
     list(GET spec 1 k)
     list(GET spec 2 def)

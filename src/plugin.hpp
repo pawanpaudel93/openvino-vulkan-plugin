@@ -21,6 +21,9 @@ namespace ovvk {
 
 constexpr const char* kDevice = "VULKAN";
 constexpr const char* kNCtx = "VULKAN_N_CTX";
+// Read-only compiled-model property: the greedy look-ahead's state and counts (Engine::LookAhead), as
+// "<state> hits=<n> misses=<n> drops=<n>" (tests and debugging)
+constexpr const char* kLookAhead = "VULKAN_LOOKAHEAD";
 
 void log(const std::string& msg);
 bool verbose();
@@ -72,6 +75,9 @@ struct Session {
     std::map<std::string, std::vector<float>> staged;
     // state calls since the last infer (logged with OV_VULKAN_VERBOSE=1: what GenAI does between turns)
     size_t n_reset = 0, n_get = 0, n_set = 0;
+    // a reset or set_state since the last infer: the next infer is a new prompt for the greedy look-ahead (it drops
+    // any guess in flight and ends a pause; Engine::la_resolve)
+    bool new_prompt = false;
 };
 
 class CompiledModel : public ov::ICompiledModel {
@@ -97,6 +103,7 @@ public:
     mutable std::mutex m_mu;        // one step at a time on the shared engine
     mutable uint64_t m_owner = 0;   // Session::id whose tokens the KV cache holds
     mutable uint64_t m_next_id = 1;
+    mutable StepTiming m_la_logged;  // look-ahead counts at the last summary line (InferRequest::infer)
 
 protected:
     std::shared_ptr<ov::ISyncInferRequest> create_sync_infer_request() const override;

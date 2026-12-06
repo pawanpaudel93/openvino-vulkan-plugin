@@ -14,8 +14,21 @@ layout(std430, binding = 4) writeonly buffer X { float x[]; };
 #ifdef ZP
 layout(std430, binding = 5) readonly buffer Z { uint zpb[]; };
 #endif
+// -DDEV_TOKEN (embed_dev, embed_zp_dev): the token id comes from a device buffer (the previous step's argmax.comp
+// result: the greedy look-ahead step, engine.hpp) instead of the Step uniform; it is the last binding.
+#ifdef DEV_TOKEN
+#ifdef ZP
+layout(std430, binding = 6) readonly buffer T { uint tokv[]; };
+#else
+layout(std430, binding = 5) readonly buffer T { uint tokv[]; };
+#endif
+#endif
 void main() {
+#ifdef DEV_TOKEN
+    uint tok = tokv[0];
+#else
     uint tok = st.token;
+#endif
     if (tok < ROW_BEGIN || tok >= ROW_BEGIN + ROWS)
         return;
     float s = sc[SCALE_OFF + tok];

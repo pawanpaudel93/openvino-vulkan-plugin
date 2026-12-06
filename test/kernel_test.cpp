@@ -198,6 +198,73 @@ void test_embed(Ctx& c, uint32_t rows, uint32_t cols, uint32_t token) {
     report(("embed (token " + std::to_string(token) + ")").c_str(), got, want, 1e-6);
 }
 
+// The greedy look-ahead's embedding: embed.comp -DDEV_TOKEN reads the token from a device buffer (the argmax's), over
+// two row parts as the engine binds them
+void test_embed_dev(Ctx& c, uint32_t rows, uint32_t cols, uint32_t token) {
+    auto w = randi8(size_t(rows) * cols);
+    auto sc = randf(rows, 0.001f, 0.02f);
+    const uint32_t split = rows / 2;
+    const Buffer* wa = c.buf("wa", w.data(), size_t(split) * cols);
+    const Buffer* wb = c.buf("wb", w.data() + size_t(split) * cols, size_t(rows - split) * cols);
+    const Buffer *bs = c.buf("s", sc), *bx = c.buf("x", nullptr, cols * 4);
+    const std::vector<uint32_t> tv = {token, 0, 0, 0};
+    const Buffer* bt = c.buf("tok", tv);
+    std::vector<Dispatch> ds(2);
+    for (int part = 0; part < 2; ++part) {
+        ds[part].kernel = &c.dev.kernel("embed_dev");
+        ds[part].params.u[0] = part ? split : 0, ds[part].params.u[1] = part ? rows - split : split;
+        ds[part].params.u[2] = cols, ds[part].params.u[3] = 0;
+        ds[part].storage = {{part ? wb : wa}, {bs}, {bx}, {bt}};
+        ds[part].barrier_after = false;
+    }
+    c.run(ds, rows + 5, 0);  // the Step token is out of range: only the device token may be used
+    auto got = c.get<float>(bx, cols);
+    std::vector<double> want(cols);
+    for (uint32_t i = 0; i < cols; ++i)
+        want[i] = double(sc[token]) * w[size_t(token) * cols + i];
+    report(("embed_dev (token " + std::to_string(token) + ")").c_str(), got, want, 1e-6);
+}
+
+// The greedy look-ahead's argmax (argmax.comp + argmax_final): the index of the largest logit, the lowest on ties
+// (std::max_element, GenAI's greedy pick), written to the device token and the host slot
+void test_argmax(Ctx& c, uint32_t n, const char* kind) {
+    std::vector<float> l = randf(n, -30.f, 30.f);
+    const std::string k = kind;
+    if (k == "ties") {  // the maximum three times, in different workgroups and in one
+        const float m = 40.f;
+        for (uint32_t i : {n - 1, n / 2 + 1, n / 2, 4097u % n})
+            l[i] = m;
+    } else if (k == "equal") {
+        std::fill(l.begin(), l.end(), -3.5f);
+    } else if (k == "negative") {
+        for (float& x : l)
+            x = -std::fabs(x) - 1e4f;
+    } else if (k == "last") {
+        l[n - 1] = 1e9f;
+    }
+    const uint32_t chunk = 4096, G = (n + chunk - 1) / chunk;
+    const Buffer* bl = c.buf("logits", l);
+    const Buffer* bp = c.buf("part", nullptr, size_t(G) * 8);
+    const std::vector<uint32_t> init = {0xdeadu, 0, 0, 0};
+    const Buffer* bt = c.buf("tok", init);
+    const Buffer* bo = c.buf("out", init);
+    Dispatch a, f;
+    a.kernel = &c.dev.kernel("argmax");
+    a.params.u[0] = n, a.params.u[1] = chunk;
+    a.storage = {{bl}, {bp}};
+    a.groups = G;
+    f.kernel = &c.dev.kernel("argmax_final");
+    f.params.u[0] = G;
+    f.storage = {{bp}, {bt}, {bo}};
+    c.run({a, f}, 0, 0);
+    const uint32_t want = uint32_t(std::max_element(l.begin(), l.end()) - l.begin());
+    const uint32_t got_t = c.get<uint32_t>(bt, 1)[0], got_o = c.get<uint32_t>(bo, 1)[0];
+    const bool ok = got_t == want && got_o == want;
+    std::printf("%-28s n=%-7u want %-8u got %u / %u %s\n", ("argmax " + k).c_str(), n, want, got_t, got_o,
+                ok ? "OK" : "FAIL");
+    failures += !ok;
+}
+
 // RMSNorm per head + NeoX RoPE + K/V store into the f16 cache at slot pos
 // rot < hd: partial rotary (the first rot dims rotate with pairs (i, i + rot/2), the rest pass through)
 void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos, uint32_t rot = 0) {
@@ -3555,6 +3622,11 @@ int main() {
         test_rmsnorm(c, 1024);
         test_embed(c, 1000, 1024, 3);
         test_embed(c, 1000, 1024, 777);
+        test_embed_dev(c, 1000, 1024, 3);
+        test_embed_dev(c, 1000, 1024, 777);
+        for (const char* kind : {"random", "ties", "equal", "negative", "last"})
+            for (uint32_t n : {151936u, 4096u, 4097u, 1000u, 262144u})
+                test_argmax(c, n, kind);
         test_qkrope(c, 128, 16, 8, 64, 0);
         test_qkrope(c, 128, 16, 8, 64, 37);
         test_attn(c, 128, 16, 8, 1024, 0);
