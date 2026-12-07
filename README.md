@@ -110,7 +110,8 @@ git init -q ovsrc && git -C ovsrc remote add origin https://github.com/openvinot
 git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.4.1
 git -C ovsrc rev-parse "2026.4.1^{commit}"    # must print e213a14725769a6a2bf86fc86650aa78a9c05d3e
 git -C ovsrc -c advice.detachedHead=false checkout -q 2026.4.1 -- src/inference/dev_api src/core/dev_api \
-    src/common/util/include src/common/itt/include src/common/conditional_compilation/include
+    src/common/util/include src/common/itt/include src/common/conditional_compilation/include \
+    src/common/transformations/include
 
 # 3. arm64 Vulkan loader to link the cross build against (Debian trixie libvulkan1 1.4.309.0-1, pinned snapshot)
 curl -fsSL -o libvulkan1_arm64.deb https://snapshot.debian.org/archive/debian/20250318T204703Z/pool/main/v/vulkan-loader/libvulkan1_1.4.309.0-1_arm64.deb
