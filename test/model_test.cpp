@@ -17,8 +17,8 @@
 // VULKAN (the CPU's own disagreement baseline); the output still labels that second run "VULKAN".
 // "prompts=<file>" takes the prompts from a file, one per line, instead of the four built-in ones.
 // "lookahead" (in place of the prompt index) runs only the greedy look-ahead check (lookahead_test below): no CPU
-// reference, VULKAN with OV_VULKAN_LOOKAHEAD=0 against =1 over a script of hits, misses, a pause, a rewind, a reset
-// and the end of the context.
+// reference, VULKAN with OV_VULKAN_LOOKAHEAD=0 against =1, =2 and =3 (or only "depth=N") over a script of hits, a miss
+// at every index of a batch, a pause, a rewind, a reset and the end of the context.
 // "stepdiff" prints every compared step's max |logit diff| with the position whose logits it is (decode attention
 // switches to the split path from kSplitFrom = 256).
 // Prints per prompt: first-step top-5 (ids, probs) on both, max |logit diff| at step 1 and over every step both devices
@@ -170,109 +170,146 @@ std::string fmt(const std::vector<std::pair<int64_t, double>>& t) {
     return s + "]";
 }
 
-// The greedy look-ahead (engine.hpp) against the plugin without it: two VULKAN compiles of the same model
-// (OV_VULKAN_LOOKAHEAD=0 and =1, VULKAN_N_CTX=n_ctx) fed the same inputs. Every infer's logits must be bit-identical,
-// and the VULKAN_LOOKAHEAD property must walk through the expected states and counts.
+// The greedy look-ahead (engine.hpp) against the plugin without it: a VULKAN compile with OV_VULKAN_LOOKAHEAD=0 and one
+// per depth N in `depths` (VULKAN_N_CTX=n_ctx), each fed the same inputs as the off one. Every infer's logits must be
+// bit-identical, and the VULKAN_LOOKAHEAD property must walk through the expected states and counts: hits, a miss at
+// every index of a batch (the first guess still on the GPU; a later one served from the host while the next batch
+// runs), a pause, a rewind, a reset, and the end of the context (both attention programs).
 int lookahead_test(ov::Core& core, const std::shared_ptr<ov::Model>& model, const std::vector<int64_t>& prompt,
-                   uint32_t n_ctx) {
-    int fails = 0;
-    auto compile = [&](const char* on) {
-        setenv("OV_VULKAN_LOOKAHEAD", on, 1);
-        return core.compile_model(model, "VULKAN", {{"VULKAN_N_CTX", std::to_string(n_ctx)}});
+                   uint32_t n_ctx, const std::vector<int>& depths) {
+    int fails = 0, n_infer = 0;
+    auto compile = [&](const std::string& on) {
+        setenv("OV_VULKAN_LOOKAHEAD", on.c_str(), 1);
+        auto m = core.compile_model(model, "VULKAN", {{"VULKAN_N_CTX", std::to_string(n_ctx)}});
+        unsetenv("OV_VULKAN_LOOKAHEAD");
+        return m;
     };
-    ov::CompiledModel off = compile("0"), on = compile("1");
-    unsetenv("OV_VULKAN_LOOKAHEAD");
-    ov::InferRequest r_off = off.create_infer_request(), r_on = on.create_infer_request();
+    ov::CompiledModel off = compile("0");
+    ov::InferRequest r_off = off.create_infer_request();
     const std::string off_state = off.get_property("VULKAN_LOOKAHEAD").as<std::string>();
     std::printf("lookahead: off model says '%s'\n", off_state.c_str());
     if (off_state.rfind("off ", 0) != 0) {
         std::printf("  FAIL: OV_VULKAN_LOOKAHEAD=0 must build no look-ahead\n");
         ++fails;
     }
-    int64_t pos = 0;
-    std::vector<float> last;  // the last logits (both models agree, or the test failed)
-    int n_infer = 0;
-    // one infer of `ids` at `p0` on both; the logits must be bit-identical
-    auto infer = [&](const std::vector<int64_t>& ids, int64_t p0) {
-        const size_t n = ids.size();
-        for (ov::InferRequest* r : {&r_off, &r_on}) {
-            ov::Tensor t_ids(ov::element::i64, {1, n}), mask(ov::element::i64, {1, size_t(p0) + n}),
-                pids(ov::element::i64, {1, n}), beam(ov::element::i32, {1});
-            std::copy(ids.begin(), ids.end(), t_ids.data<int64_t>());
-            std::fill_n(mask.data<int64_t>(), mask.get_size(), 1);
-            for (size_t i = 0; i < n; ++i)
-                pids.data<int64_t>()[i] = p0 + int64_t(i);
-            beam.data<int32_t>()[0] = 0;
-            r->set_tensor("input_ids", t_ids);
-            r->set_tensor("attention_mask", mask);
-            r->set_tensor("position_ids", pids);
-            r->set_tensor("beam_idx", beam);
-            r->infer();
-        }
-        ov::Tensor a = r_off.get_tensor("logits"), b = r_on.get_tensor("logits");
-        const size_t V = a.get_shape()[2], rows = a.get_shape()[1];
-        const float* la = a.data<const float>() + (rows - 1) * V;
-        const float* lb = b.data<const float>() + (rows - 1) * V;
-        ++n_infer;
-        if (b.get_shape() != a.get_shape() || std::memcmp(la, lb, V * 4) != 0) {
-            double d = 0;
-            for (size_t i = 0; i < V; ++i)
-                d = std::max(d, double(std::fabs(la[i] - lb[i])));
-            std::printf("  FAIL: infer %d (%zu tokens at %lld): logits differ, max |diff| %g\n", n_infer, n,
-                        (long long)p0, d);
+    for (const char* bad : {"5", "x", "11"}) {
+        try {
+            compile(bad);
+            std::printf("  FAIL: OV_VULKAN_LOOKAHEAD=%s must be refused\n", bad);
             ++fails;
+        } catch (const std::exception&) {
+            std::printf("  OV_VULKAN_LOOKAHEAD=%s refused                                                       OK\n",
+                        bad);
         }
-        last.assign(lb, lb + V);
-        pos = p0 + int64_t(n);
-    };
-    auto rank = [&](int r) {  // the token of rank r (0: greedy) in the last logits
-        std::vector<int64_t> idx(last.size());
-        for (size_t i = 0; i < idx.size(); ++i)
-            idx[i] = int64_t(i);
-        std::partial_sort(idx.begin(), idx.begin() + r + 1, idx.end(), [&](int64_t x, int64_t y) {
-            return last[size_t(x)] > last[size_t(y)] || (last[size_t(x)] == last[size_t(y)] && x < y);
-        });
-        return idx[size_t(r)];
-    };
-    auto expect = [&](const char* what, const std::string& want) {
-        const std::string got = on.get_property("VULKAN_LOOKAHEAD").as<std::string>();
-        const bool ok = got == want;
-        std::printf("  %-44s %-44s %s\n", what, got.c_str(), ok ? "OK" : ("FAIL, want '" + want + "'").c_str());
-        fails += !ok;
-    };
-    auto greedy = [&](int k) {
-        for (int i = 0; i < k; ++i)
-            infer({rank(0)}, pos);
-    };
-    infer(prompt, 0);
-    expect("prompt: no guess after a prompt", "ready hits=0 misses=0 drops=0");
-    greedy(20);
-    expect("20 greedy steps: 19 hits", "in flight hits=19 misses=0 drops=0");
-    infer({rank(1)}, pos);
-    expect("the second-best token: a miss, then a guess", "in flight hits=19 misses=1 drops=0");
-    greedy(1);
-    expect("greedy again: a hit", "in flight hits=20 misses=1 drops=0");
-    infer({rank(1)}, pos);
-    infer({rank(1)}, pos);
-    expect("two misses in a row: paused", "paused hits=20 misses=3 drops=0");
-    greedy(3);
-    expect("paused: no guesses", "paused hits=20 misses=3 drops=0");
-    infer({rank(0), 13, 29}, pos);  // a 3-token request (a new prompt) ends the pause
-    expect("a multi-token request: ready again", "ready hits=20 misses=3 drops=0");
-    greedy(3);
-    expect("3 greedy steps: 2 hits", "in flight hits=22 misses=3 drops=0");
-    infer({rank(0)}, pos - 2);  // GenAI rewinds: the right token at the wrong position
-    expect("a rewind: a miss", "in flight hits=22 misses=4 drops=0");
-    r_off.reset_state();
-    r_on.reset_state();
-    infer({prompt[0]}, 0);  // one token at 0 after a reset: the guess is dropped, not a miss
-    expect("reset_state: the guess is dropped", "in flight hits=22 misses=4 drops=1");
-    // to the last slot of the context: the split attention's guess program from position 256, no guess past n_ctx
-    const int64_t hits_before = 22;
-    const int64_t steps = int64_t(n_ctx) - pos;
-    greedy(int(steps));
-    expect(("greedy to the last slot (" + std::to_string(n_ctx - 1) + ")").c_str(),
-           "ready hits=" + std::to_string(hits_before + steps) + " misses=4 drops=1");
+    }
+    for (const int N : depths) {
+        std::printf("lookahead depth %d:\n", N);
+        ov::CompiledModel on = compile(std::to_string(N));
+        ov::InferRequest r_on = on.create_infer_request();
+        r_off.reset_state();
+        int64_t pos = 0;
+        std::vector<float> last;  // the last logits (both models agree, or the test failed)
+        // one infer of `ids` at `p0` on both; the logits must be bit-identical
+        auto infer = [&](const std::vector<int64_t>& ids, int64_t p0) {
+            const size_t n = ids.size();
+            for (ov::InferRequest* r : {&r_off, &r_on}) {
+                ov::Tensor t_ids(ov::element::i64, {1, n}), mask(ov::element::i64, {1, size_t(p0) + n}),
+                    pids(ov::element::i64, {1, n}), beam(ov::element::i32, {1});
+                std::copy(ids.begin(), ids.end(), t_ids.data<int64_t>());
+                std::fill_n(mask.data<int64_t>(), mask.get_size(), 1);
+                for (size_t i = 0; i < n; ++i)
+                    pids.data<int64_t>()[i] = p0 + int64_t(i);
+                beam.data<int32_t>()[0] = 0;
+                r->set_tensor("input_ids", t_ids);
+                r->set_tensor("attention_mask", mask);
+                r->set_tensor("position_ids", pids);
+                r->set_tensor("beam_idx", beam);
+                r->infer();
+            }
+            ov::Tensor a = r_off.get_tensor("logits"), b = r_on.get_tensor("logits");
+            const size_t V = a.get_shape()[2], rows = a.get_shape()[1];
+            const float* la = a.data<const float>() + (rows - 1) * V;
+            const float* lb = b.data<const float>() + (rows - 1) * V;
+            ++n_infer;
+            if (b.get_shape() != a.get_shape() || std::memcmp(la, lb, V * 4) != 0) {
+                double d = 0;
+                for (size_t i = 0; i < V; ++i)
+                    d = std::max(d, double(std::fabs(la[i] - lb[i])));
+                std::printf("  FAIL: depth %d infer %d (%zu tokens at %lld): logits differ, max |diff| %g\n", N,
+                            n_infer, n, (long long)p0, d);
+                ++fails;
+            }
+            last.assign(lb, lb + V);
+            pos = p0 + int64_t(n);
+        };
+        auto rank = [&](int r) {  // the token of rank r (0: greedy) in the last logits
+            std::vector<int64_t> idx(last.size());
+            for (size_t i = 0; i < idx.size(); ++i)
+                idx[i] = int64_t(i);
+            std::partial_sort(idx.begin(), idx.begin() + r + 1, idx.end(), [&](int64_t x, int64_t y) {
+                return last[size_t(x)] > last[size_t(y)] || (last[size_t(x)] == last[size_t(y)] && x < y);
+            });
+            return idx[size_t(r)];
+        };
+        int64_t H = 0, M = 0, D = 0;  // the counts the property must show
+        auto expect = [&](const std::string& what, const char* state) {
+            const std::string want = std::string(state) + " hits=" + std::to_string(H) +
+                                     " misses=" + std::to_string(M) + " drops=" + std::to_string(D);
+            const std::string got = on.get_property("VULKAN_LOOKAHEAD").as<std::string>();
+            const bool ok = got == want;
+            std::printf("  %-48s %-44s %s\n", what.c_str(), got.c_str(), ok ? "OK" : ("FAIL, want '" + want + "'").c_str());
+            fails += !ok;
+        };
+        auto greedy = [&](int k) {
+            for (int i = 0; i < k; ++i)
+                infer({rank(0)}, pos);
+        };
+        infer(prompt, 0);
+        expect("prompt: no guess after a prompt", "ready");
+        greedy(20);
+        H += 19;
+        expect("20 greedy steps: 19 hits", "in flight");
+        infer({rank(1)}, pos);
+        M += 1;
+        expect("the second-best token: a miss, then a batch", "in flight");
+        // after a miss (a real step) the k-th request is guess k, index (k - 1) % N of its batch: N + j greedy steps
+        // (all hits), then the second-best token misses guess index j
+        for (int j = 0; j < N; ++j) {
+            greedy(N + j);
+            H += N + j;
+            infer({rank(1)}, pos);
+            M += 1;
+            expect("a miss at index " + std::to_string(j) + " of a batch of " + std::to_string(N), "in flight");
+        }
+        greedy(1);
+        H += 1;
+        expect("greedy again: a hit", "in flight");
+        infer({rank(1)}, pos);
+        infer({rank(1)}, pos);
+        M += 2;
+        expect("two misses in a row: paused", "paused");
+        greedy(3);
+        expect("paused: no guesses", "paused");
+        infer({rank(0), 13, 29}, pos);  // a 3-token request (a new prompt) ends the pause
+        expect("a multi-token request: ready again", "ready");
+        greedy(3);
+        H += 2;
+        expect("3 greedy steps: 2 hits", "in flight");
+        infer({rank(0)}, pos - 2);  // GenAI rewinds: the right token at the wrong position
+        M += 1;
+        expect("a rewind: a miss", "in flight");
+        r_off.reset_state();
+        r_on.reset_state();
+        infer({prompt[0]}, 0);  // one token at 0 after a reset: the guesses are dropped, not a miss
+        D += 1;
+        expect("reset_state: the guesses are dropped", "in flight");
+        // to the last slot of the context: the split attention's guess programs from position 256, a last batch cut
+        // short at n_ctx, no guess past it
+        const int64_t steps = int64_t(n_ctx) - pos;
+        greedy(int(steps));
+        H += steps;
+        expect("greedy to the last slot (" + std::to_string(n_ctx - 1) + ")", "ready");
+    }
     std::printf("lookahead: %d infers compared, %s\n", n_infer, fails ? "FAIL" : "all logits bit-identical");
     std::printf(fails ? "MODEL TEST FAIL (%d)\n" : "MODEL TEST PASS\n", fails);
     return fails ? 1 : 0;
@@ -337,7 +374,12 @@ int main(int argc, char** argv) {
         ov::genai::ChatHistory h({{{"role", "user"}, {"content", kPrompts[0]}}});
         ov::Tensor enc = tok.encode(tok.apply_chat_template(h, true), ov::genai::add_special_tokens(false)).input_ids;
         const std::vector<int64_t> p(enc.data<int64_t>(), enc.data<int64_t>() + enc.get_size());
-        return lookahead_test(core, model, p, uint32_t(n_steps));
+        // "lookahead" checks depths 1 .. 3; with "depth=N" after it, only depth N
+        std::vector<int> depths = {1, 2, 3};
+        for (int i = 5; i < argc; ++i)
+            if (std::string(argv[i]).rfind("depth=", 0) == 0)
+                depths = {std::atoi(argv[i] + 6)};
+        return lookahead_test(core, model, p, uint32_t(n_steps), depths);
     }
     if (long_mode)
         slice_last_position(model);

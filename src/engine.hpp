@@ -25,24 +25,41 @@ struct StepTiming {
     double la_wait_us = 0;
 };
 
-// Greedy look-ahead (OV_VULKAN_LOOKAHEAD, default 1; look_ahead_wanted()). Every decode step that returns logits
-// also computes their argmax on the GPU (argmax.comp). Right after such a step for one token at position p, the
-// engine submits the step for position p + 1 whose embedding reads that argmax from a device buffer (embed.comp
-// -DDEV_TOKEN), so it runs while GenAI samples in the guest. When GenAI's next request is that token at p + 1, its
-// logits are already computed (a hit); anything else waits the guess out and throws it away (its KV slot p + 1 is
-// simply rewritten by the real step). Sampling GenAI's way is untouched: a hit returns exactly the logits the real
-// step would have (the same program, the same token).
+// Greedy look-ahead (OV_VULKAN_LOOKAHEAD=N, N = 0..4, default 1; look_ahead_depth()). Every decode step that returns
+// logits also computes their argmax on the GPU (argmax.comp) into a device buffer. Right after such a step for one
+// token at position p, the engine submits a batch of N guessed steps for positions p + 1 .. p + N: each one's
+// embedding reads the previous step's argmax from that device buffer (embed.comp -DDEV_TOKEN), so the chain never
+// needs the host, and they run while GenAI samples in the guest. Each guess writes its logits and argmax into its own
+// slot of the logits buffer.
+// When GenAI's next request is the first guess (the argmax token at p + 1), the whole batch is waited for at once (one
+// readback for N steps), the next batch (the N positions after it, chained from the batch's last argmax) is submitted
+// at once, and the first guess's logits are returned. The next N - 1 requests are served from the host copy as long as
+// each is the previous slot's argmax at the next position. Anything else waits out every guess on the GPU and throws
+// all pending guesses away (the KV slots they wrote are past the request's position and are simply rewritten).
+// Why batches: kwvk reads back host-visible GPU writes after a fence wait, by requests the host answers after all work
+// submitted so far (unkernel vk/PROTOCOL.md "Fences at submit"; vk/icd/icd.c kw_readback). A readback of step n while
+// steps n + 1 .. are queued waits for all of them, so each wait drains the queue: it should bring N steps, not one.
+// N = 1 is the original look-ahead (one guess, waited at the next request). Up to 2N - 1 positions can be computed
+// ahead of the last token GenAI chose; the slots alternate between two banks of N, so a new batch never overwrites
+// logits not yet returned. Sampling GenAI's way is untouched: a hit returns exactly the logits the real step would
+// have (the same programs, the same token).
 // One state, owned by the engine (the infer request's mutex serializes it):
 //   Off      - not built: OV_VULKAN_LOOKAHEAD=0, or a model with recurrent states (hybrid, Inkling), which a
 //              thrown-away guess would corrupt. Never changes.
-//   Ready    - the next single-token step may be followed by a guess.
-//   InFlight - a guess for (la_token(), la_pos()) is submitted; the next request resolves it (hit, miss or drop).
+//   Ready    - no guess pending; the next single-token step may be followed by a batch.
+//   InFlight - guesses pending (submitted on the GPU, or waited for and held on the host); the next request resolves
+//              the first one (hit, miss or drop). Back to Ready when the last pending guess is served or all are
+//              thrown away; to Paused on a second miss in a row.
 //   Paused   - two misses in a row (sampling at temperature > 0 is guessing badly): no guesses until the next
 //              prompt (a multi-token request) or a state reset.
 enum class LookAhead { Off, Ready, InFlight, Paused };
 const char* to_string(LookAhead s);
-// OV_VULKAN_LOOKAHEAD: "0" builds no look-ahead; unset, empty or "1" builds it; anything else is refused.
-bool look_ahead_wanted();
+// The most guessed steps per batch OV_VULKAN_LOOKAHEAD takes.
+constexpr uint32_t kMaxLookAhead = 4;
+// OV_VULKAN_LOOKAHEAD: "0" builds no look-ahead; unset or empty is 1; "1" .. "4" is the batch size; anything else is
+// refused.
+uint32_t look_ahead_depth();
+inline bool look_ahead_wanted() { return look_ahead_depth() > 0; }
 
 class Engine {
 public:
@@ -79,16 +96,17 @@ public:
     void read_state(const StateVar& sv, float* dst, size_t bytes);
     void write_state(const StateVar& sv, const float* src, size_t bytes);
 
-    // Greedy look-ahead (LookAhead above). la_resolve() runs before a request's tokens: with a guess in flight it
-    // returns true when the request is that guess (one token, `token` at `pos`) and copies its logits to `logits`;
-    // otherwise it waits the guess out and throws it away (a miss: a different token or position; a drop when
+    // Greedy look-ahead (LookAhead above). la_resolve() runs before a request's tokens: with guesses pending it
+    // returns true when the request is the first of them (one token, the expected token at its position) and copies
+    // its logits to `logits` (when its batch is still on the GPU: waits for the batch, then submits the next one);
+    // otherwise it waits out every guess and throws them all away (a miss: a different token or position; a drop when
     // `prompt`, a multi-token request or one after a state reset, which also ends a pause). la_after() runs after a
-    // one-token step at `pos` that returned logits: it submits the guess for pos + 1 when Ready and pos + 1 < n_ctx.
+    // one-token step at `pos`: after a real step that returned logits, when Ready, it submits a batch from pos + 1
+    // (never past n_ctx).
     LookAhead la_state() const { return m_la; }
+    uint32_t la_depth() const { return m_la_depth; }
     bool la_resolve(bool prompt, int64_t n, int32_t token, uint32_t pos, float* logits);
     void la_after(uint32_t pos);
-    uint32_t la_pos() const { return m_la_pos; }
-    int32_t la_token() const { return m_la_token; }
 
     uint32_t n_ctx() const { return m_n_ctx; }
     int64_t vocab() const { return m_hp.vocab; }
@@ -103,7 +121,10 @@ private:
     void run(vkrt::Program& prog, const vkrt::Step& st, float* logits);
     void copy_logits(float* logits);
     int32_t greedy_token();  // the argmax of the logits the last full decode step wrote (after its wait)
-    void la_finish(bool hit, float* logits);  // waits the guess in flight; a hit copies its logits
+    void la_submit(uint32_t first);  // a batch of guesses from position `first`, into the bank not used last
+    void la_land();                   // waits for every submitted guess (one readback on kwvk)
+    void la_drop();                   // la_land(), then throws every pending guess away
+    int32_t region_token(uint32_t region) const;  // the argmax a region holds; -1 when no embedding row has it
 
     HParams m_hp;
     uint32_t m_n_ctx = 0;
@@ -112,17 +133,29 @@ private:
     vkrt::Buffer m_step, m_logits;
     std::unique_ptr<vkrt::Program> m_full, m_prefill;    // split attention (positions >= kSplitFrom)
     std::unique_ptr<vkrt::Program> m_full1, m_prefill1;  // single-pass attention (positions below)
-    // greedy look-ahead: the guess programs (m_full / m_full1 with the embedding reading m_tok), their own Step buffer
-    // (its pos only), the argmax's device-local token and partials; the host's copy of the token is at m_la_slot
-    // bytes into m_logits (right after the logits)
+    // greedy look-ahead. m_logits holds 1 + 2N regions of m_la_stride bytes: region 0 for the real steps, regions
+    // 1 .. 2N for the guess slots (slot i -> region i + 1; bank b = slots b*N .. b*N + N - 1). In each region: the
+    // logits, then from m_la_slot the argmax token. A slot's programs are m_full / m_full1 with the embedding reading
+    // the previous step's argmax (a device buffer) and the lm_head + argmax writing its region; its own Step buffer
+    // holds its position only.
     LookAhead m_la = LookAhead::Off;
-    std::unique_ptr<vkrt::Program> m_la_full, m_la_full1;
-    vkrt::Program* m_la_prog = nullptr;  // the one in flight
-    vkrt::Buffer m_step_la;
-    VkDeviceSize m_la_slot = 0;
-    uint32_t m_la_pos = 0;
-    int32_t m_la_token = 0;
-    int m_la_misses = 0;  // in a row
+    uint32_t m_la_depth = 0;  // N
+    VkDeviceSize m_la_slot = 0, m_la_stride = 0;
+    struct LaSlot {
+        vkrt::Buffer step;
+        std::unique_ptr<vkrt::Program> full, full1;
+    };
+    std::vector<LaSlot> m_la_slots;
+    struct Guess {
+        uint32_t pos, slot;
+        vkrt::Program* prog;  // the program it was submitted on
+    };
+    std::deque<Guess> m_la_q;    // pending guesses by position; the first m_la_landed are waited for (on the host)
+    size_t m_la_landed = 0;
+    uint32_t m_la_bank = 1;      // the bank of the last batch (the first batch goes to bank 0)
+    int32_t m_la_token = -1;     // the token the first pending guess was computed for (-1: nothing can match it)
+    bool m_la_last_hit = false;  // the last request was served by a guess (la_after then has nothing to do)
+    int m_la_misses = 0;         // in a row
     // batched prefill: the chunk's token ids (host-visible), the chunk program and the one-row logits program
     uint32_t m_chunk = 0;
     bool m_int4 = false;
