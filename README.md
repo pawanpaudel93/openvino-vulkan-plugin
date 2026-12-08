@@ -75,11 +75,11 @@ Tested models:
 
 ## Requirements
 
-- OpenVINO **2026.4.1** (the plugin links `libopenvino.so.2641`).
+- OpenVINO **2026.5.0** (the plugin links `libopenvino.so.2650`).
 - A Vulkan 1.2 device and loader (`libvulkan.so.1`) with at least 13,312 bytes of workgroup shared memory. Vulkan's
   required minimum and WebGPU's default are both 16,384, so every conforming device qualifies.
 - Linux with glibc 2.38 or newer (e.g. Debian 13) and `libstdc++.so.6` from GCC 13 or newer. The arm64 build needs
-  only `libopenvino.so.2641`, `libvulkan.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1` and `libc.so.6`.
+  only `libopenvino.so.2650`, `libvulkan.so.1`, `libstdc++.so.6`, `libm.so.6`, `libgcc_s.so.1` and `libc.so.6`.
 
 ## Build
 
@@ -93,23 +93,23 @@ sudo apt-get install -y build-essential cmake ninja-build git curl glslc libvulk
     vulkan-tools g++-aarch64-linux-gnu ocl-icd-libopencl1
 W=$PWD
 
-# 1. OpenVINO GenAI 2026.4.1 release archives (x86_64 to build and test, arm64 to cross-build), checksum-verified
-U=https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/2026.4.1/linux
-for A in openvino_genai_ubuntu24_2026.4.1.0_x86_64.tar.gz openvino_genai_ubuntu22_2026.4.1.0_arm64.tar.gz; do
+# 1. OpenVINO GenAI 2026.5.0 release archives (x86_64 to build and test, arm64 to cross-build), checksum-verified
+U=https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/2026.5/linux
+for A in openvino_genai_ubuntu24_2026.5.0.0_x86_64.tar.gz openvino_genai_ubuntu22_2026.5.0.0_arm64.tar.gz; do
     curl -fsSL -o $A $U/$A && curl -fsSL -o $A.sha256 $U/$A.sha256 && sha256sum -c $A.sha256
 done
-#   expected: b8ba7b6e5ae7899e63e5e3c7f9d022ad8a4207247521e46c507f6f3ef23ea2c5  ..._x86_64.tar.gz
-#             78249e1fdd1706757150aa368e359f5f57a960b97445763b4e3235521059b8cd  ..._arm64.tar.gz
+#   expected: 1c2e87919b5206625ad9d34230743ffd67cea48f0f1e1c46d8838b3a15bc6185  ..._x86_64.tar.gz
+#             b6c44334efa577c3b30a1c380c9b2b07f72b27feb628eaf36ef5d96587f16c13  ..._arm64.tar.gz
 mkdir -p ov-x86 ov-arm64
-tar -xzf openvino_genai_ubuntu24_2026.4.1.0_x86_64.tar.gz -C ov-x86 --strip-components=1
-tar -xzf openvino_genai_ubuntu22_2026.4.1.0_arm64.tar.gz -C ov-arm64 --strip-components=1
+tar -xzf openvino_genai_ubuntu24_2026.5.0.0_x86_64.tar.gz -C ov-x86 --strip-components=1
+tar -xzf openvino_genai_ubuntu22_2026.5.0.0_arm64.tar.gz -C ov-arm64 --strip-components=1
 
-# 2. Plugin developer-API headers from openvinotoolkit/openvino at tag 2026.4.1
-#    (= commit e213a14725769a6a2bf86fc86650aa78a9c05d3e, the release's source)
+# 2. Plugin developer-API headers from openvinotoolkit/openvino at tag 2026.5.0
+#    (= commit f36b4c17f38cabca6d928606a1a0c996698fa5eb, the release's source)
 git init -q ovsrc && git -C ovsrc remote add origin https://github.com/openvinotoolkit/openvino
-git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.4.1
-git -C ovsrc rev-parse "2026.4.1^{commit}"    # must print e213a14725769a6a2bf86fc86650aa78a9c05d3e
-git -C ovsrc -c advice.detachedHead=false checkout -q 2026.4.1 -- src/inference/dev_api src/core/dev_api \
+git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.5.0
+git -C ovsrc rev-parse "2026.5.0^{commit}"    # must print f36b4c17f38cabca6d928606a1a0c996698fa5eb
+git -C ovsrc -c advice.detachedHead=false checkout -q 2026.5.0 -- src/inference/dev_api src/core/dev_api \
     src/common/util/include src/common/itt/include src/common/conditional_compilation/include \
     src/common/transformations/include
 

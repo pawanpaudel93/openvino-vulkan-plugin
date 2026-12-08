@@ -29,10 +29,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
-      OV_URL: https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/2026.4.1/linux
-      OV_X86: openvino_genai_ubuntu24_2026.4.1.0_x86_64.tar.gz
-      OV_ARM64: openvino_genai_ubuntu22_2026.4.1.0_arm64.tar.gz
-      OV_TAG_COMMIT: e213a14725769a6a2bf86fc86650aa78a9c05d3e
+      OV_URL: https://storage.openvinotoolkit.org/repositories/openvino_genai/packages/2026.5/linux
+      OV_X86: openvino_genai_ubuntu24_2026.5.0.0_x86_64.tar.gz
+      OV_ARM64: openvino_genai_ubuntu22_2026.5.0.0_arm64.tar.gz
+      OV_TAG_COMMIT: f36b4c17f38cabca6d928606a1a0c996698fa5eb
       VK_DEB: libvulkan1_1.4.309.0-1_arm64.deb
       VK_DEB_SHA256: f5f576d8b9e5703702a9f3254c8c5d130bef17da9db4aecd46ba86cec7a08930
     steps:
@@ -58,13 +58,13 @@ jobs:
           tar -xzf "$OV_X86" -C ov-x86 --strip-components=1
           tar -xzf "$OV_ARM64" -C ov-arm64 --strip-components=1
 
-      - name: OpenVINO developer-API headers (tag 2026.4.1)
+      - name: OpenVINO developer-API headers (tag 2026.5.0)
         run: |
           git init -q ovsrc
           git -C ovsrc remote add origin https://github.com/openvinotoolkit/openvino
-          git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.4.1
-          test "$(git -C ovsrc rev-parse '2026.4.1^{commit}')" = "$OV_TAG_COMMIT"
-          git -C ovsrc -c advice.detachedHead=false checkout -q 2026.4.1 -- src/inference/dev_api src/core/dev_api \
+          git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.5.0
+          test "$(git -C ovsrc rev-parse '2026.5.0^{commit}')" = "$OV_TAG_COMMIT"
+          git -C ovsrc -c advice.detachedHead=false checkout -q 2026.5.0 -- src/inference/dev_api src/core/dev_api \
             src/common/util/include src/common/itt/include src/common/conditional_compilation/include
 
       - name: arm64 Vulkan loader (Debian trixie)
