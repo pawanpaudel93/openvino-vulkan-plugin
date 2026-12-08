@@ -337,10 +337,11 @@ barriers are costly on a CPU.
 
 ### Running the tests
 
-On the x86 build (lavapipe is enough; `LD_LIBRARY_PATH` must reach OpenVINO's bundled TBB):
+On the x86 build (lavapipe is enough; `LD_LIBRARY_PATH` must reach OpenVINO's bundled TBB, and its lib directory,
+where `libopenvino_genai.so` finds `libopenvino_gguf_frontend.so`):
 
 ```sh
-export LD_LIBRARY_PATH=$W/ov-x86/runtime/3rdparty/tbb/lib
+export LD_LIBRARY_PATH=$W/ov-x86/runtime/lib/intel64:$W/ov-x86/runtime/3rdparty/tbb/lib
 P=$PWD/build-x86/libopenvino_vulkan_plugin.so
 build-x86/kernel_test                                       # KERNELS PASS
 # model_test <model dir> <plugin .so> [n_steps=64] [prompt index, -1 = all, or long] [kvf32: CPU reference with f32 KV]
