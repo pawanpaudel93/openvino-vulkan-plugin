@@ -351,12 +351,18 @@ int main(int argc, char** argv) {
         g_noeos |= std::string(argv[i]) == "noeos";
     }
     ov::Core core;
+    // Register only if plugins.xml next to libopenvino.so (stage.sh) doesn't list VULKAN already. Since 2026.5 a second,
+    // different library under a registered name doesn't throw: it joins a dispatch group, which needs a device probe.
+    bool listed = false;
     try {
-        core.register_plugin(argv[2], "VULKAN");
+        core.get_versions("VULKAN");
+        listed = true;
     } catch (const std::exception&) {
-        // already listed in plugins.xml next to libopenvino.so (stage.sh); that registration is used
-        std::printf("note: VULKAN already registered by plugins.xml; using that entry, not %s\n", argv[2]);
     }
+    if (listed)
+        std::printf("note: VULKAN already registered by plugins.xml; using that entry, not %s\n", argv[2]);
+    else
+        core.register_plugin(argv[2], "VULKAN");
     ov::genai::Tokenizer tok(mdir);
     {
         kEos.push_back(tok.get_eos_token_id());

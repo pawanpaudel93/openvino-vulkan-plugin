@@ -554,11 +554,17 @@ int main(int argc, char** argv) {
         return plan_mode(argv[2]);
     const std::string xml = std::string(argv[1]) + "/openvino_model.xml";
     ov::Core core;
+    // as in model_test: since 2026.5 registering a second library under a listed name makes a dispatch group
+    bool listed = false;
     try {
-        core.register_plugin(argv[2], "VULKAN");
+        core.get_versions("VULKAN");
+        listed = true;
     } catch (const std::exception&) {
-        std::printf("note: VULKAN already registered by plugins.xml; using that entry\n");
     }
+    if (listed)
+        std::printf("note: VULKAN already registered by plugins.xml; using that entry\n");
+    else
+        core.register_plugin(argv[2], "VULKAN");
     int failures = 0;
     const bool inkling = ovvk::is_inkling(*core.read_model(xml));
 
