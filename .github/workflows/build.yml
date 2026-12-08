@@ -65,7 +65,8 @@ jobs:
           git -C ovsrc fetch -q --depth 1 --filter=blob:none origin tag 2026.5.0
           test "$(git -C ovsrc rev-parse '2026.5.0^{commit}')" = "$OV_TAG_COMMIT"
           git -C ovsrc -c advice.detachedHead=false checkout -q 2026.5.0 -- src/inference/dev_api src/core/dev_api \
-            src/common/util/include src/common/itt/include src/common/conditional_compilation/include
+            src/common/util/include src/common/itt/include src/common/conditional_compilation/include \
+            src/common/transformations/include
 
       - name: arm64 Vulkan loader (Debian trixie)
         run: |
