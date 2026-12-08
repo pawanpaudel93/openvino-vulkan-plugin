@@ -555,12 +555,7 @@ int main(int argc, char** argv) {
     const std::string xml = std::string(argv[1]) + "/openvino_model.xml";
     ov::Core core;
     // as in model_test: since 2026.5 registering a second library under a listed name makes a dispatch group
-    bool listed = false;
-    try {
-        core.get_versions("VULKAN");
-        listed = true;
-    } catch (const std::exception&) {
-    }
+    const bool listed = !core.get_versions("VULKAN").empty();  // empty, not a throw, for an unregistered name
     if (listed)
         std::printf("note: VULKAN already registered by plugins.xml; using that entry\n");
     else

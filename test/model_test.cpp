@@ -353,12 +353,7 @@ int main(int argc, char** argv) {
     ov::Core core;
     // Register only if plugins.xml next to libopenvino.so (stage.sh) doesn't list VULKAN already. Since 2026.5 a second,
     // different library under a registered name doesn't throw: it joins a dispatch group, which needs a device probe.
-    bool listed = false;
-    try {
-        core.get_versions("VULKAN");
-        listed = true;
-    } catch (const std::exception&) {
-    }
+    const bool listed = !core.get_versions("VULKAN").empty();  // empty, not a throw, for an unregistered name
     if (listed)
         std::printf("note: VULKAN already registered by plugins.xml; using that entry, not %s\n", argv[2]);
     else
