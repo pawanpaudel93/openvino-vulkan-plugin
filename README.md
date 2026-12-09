@@ -320,7 +320,7 @@ barriers are costly on a CPU.
   shortened; otherwise the next `infer()` fails. What is enforced is only that, at the `infer()` after a trim, every
   recurrent state was given to `set_state()` since the previous `infer()` or `reset()`: the plugin can't tell whether those tensors are a snapshot taken at the trimmed
   length. Restoring states taken at another length gives wrong results without an error; that is the caller's
-  responsibility, as with the CPU plugin. GenAI 2026.4 doesn't trim
+  responsibility, as with the CPU plugin. GenAI 2026.4 (where this was measured) doesn't trim
   hybrid models: between chat turns it resets every state and prefills the whole history again (measured: turns of
   26, 50 and 75 tokens each start at position 0).
 - **Prefill on hybrid models.** In a batched prefill chunk the conv and the recurrence step through the chunk's tokens
@@ -423,7 +423,7 @@ This was checked by comparing every non-trivial line (30 characters or more, whi
 
 - `ggml/src/ggml-vulkan/vulkan-shaders` (llama.cpp commit 5b1ba66b59ef0e53d614ef525e6c1541855d3ca2): 0 identical lines
   in the shaders. Against the ggml-vulkan C++, only two generic `} catch (const std::exception& e) {` lines.
-- `src/plugins/template` of openvinotoolkit/openvino at tag 2026.4.1: no shared implementation lines. The only
+- `src/plugins/template` of openvinotoolkit/openvino at tag 2026.4.1 (checked when the plugin was written): no shared implementation lines. The only
   identical lines are `#include` directives, `catch` clauses, and the override declarations that OpenVINO's public
   plugin developer API (`ov::IPlugin`, `ov::ICompiledModel`, `ov::ISyncInferRequest`, `ov::IVariableState`)
   prescribes.
