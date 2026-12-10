@@ -354,6 +354,10 @@ build-x86/model_test <model dir> $P 64 -1 kvf32             # the same against a
 # a ~2,870-token prompt (batched prefill, long-context attention), logits sliced to the last position as GenAI does;
 # OV_VULKAN_VERBOSE=1 adds the plugin's timing lines
 OV_VULKAN_VERBOSE=1 build-x86/model_test <model dir> $P 16 long kvf32
+# prompts whose last token runs in a chunk (a chunk's logits; the larger models' rule, chunks from position 0):
+# every built-in prompt as one chunk, and the long prompt ending in a 51-token chunk
+OV_VULKAN_MIN_CHUNK=8 build-x86/model_test <model dir> $P 64 -1 kvf32
+OV_VULKAN_MIN_CHUNK=32 build-x86/model_test <model dir> $P 16 long kvf32
 build-x86/lower_test <model dir> $P                         # LOWER TEST PASS
 # Inkling (random-weight tiny model: generate through EOS). Its router has near-ties (top-2 rank gaps down to 3e-5)
 # that rounding flips, so greedy runs part where a tie flips; "forced" feeds VULKAN the CPU's tokens and reports
