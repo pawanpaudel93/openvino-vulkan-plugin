@@ -17,7 +17,8 @@
 // u2.x = V_AT, f0.y = the norm eps.
 //
 // The inner loops are written out (macros X4 .. X64, no loop): the 8-step tree reductions always, and at head_dim 128
-// (Qwen3, Inkling) and 256 (Qwen3.5) the q.k dot product and a full 256-key chunk's value accumulation. kwvk's
+// (Qwen3, Inkling) and 256 (Qwen3.5) a full 256-key chunk's value accumulation. The q.k dot product stays a loop:
+// written out, its results differ from the loop's in the last bits (lavapipe). kwvk's
 // SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm that held the kernel at ~2.5 of
 // ~4.3 TFLOP/s). Other head sizes, and the last, partial chunk, keep the loops. Every sum keeps its order, so the
 // results are the same bit for bit.
@@ -160,24 +161,12 @@ void main() {
                 d += qs[8u * j4 + 4u] * k2.x + qs[8u * j4 + 5u] * k2.y;                                             \
                 d += qs[8u * j4 + 6u] * k3.x + qs[8u * j4 + 7u] * k3.y;                                             \
             }
-            if (HD == 128u) {
-                X16(DOT4, 0u)
-            } else if (HD == 256u) {
-                X16(DOT4, 0u) X16(DOT4, 16u)
-            } else {
-                for (uint j4 = 0u; j4 < half_hd / 4u; ++j4)
-                    DOT4(j4)
-            }
+            for (uint j4 = 0u; j4 < half_hd / 4u; ++j4)  // kept a loop: written out, the last bits differ (lavapipe)
+                DOT4(j4)
 #else
 #define DOT(j) { vec2 kk = unpackHalf2x16(kc[base + j]); d += qs[2u * j] * kk.x + qs[2u * j + 1u] * kk.y; }
-            if (HD == 128u) {
-                X64(DOT, 0u)
-            } else if (HD == 256u) {
-                X64(DOT, 0u) X64(DOT, 64u)
-            } else {
-                for (uint j = 0u; j < half_hd; ++j)
-                    DOT(j)
-            }
+            for (uint j = 0u; j < half_hd; ++j)  // kept a loop: written out, the last bits differ (lavapipe)
+                DOT(j)
 #endif
 #ifdef INK
             s = d * SCALE + (dist < REL ? bias[h * REL + dist] : 0.0);

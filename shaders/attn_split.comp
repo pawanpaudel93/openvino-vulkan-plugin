@@ -18,9 +18,10 @@
 //
 // The inner loops are written out (macros X2 .. X16, no loop) for the trip counts the playground's models give (head_dim
 // 128: KT 32, 16 or 32 dot steps per invocation; head_dim 256: KT 16, 16 dot steps): the K tile load (8 passes when
-// KT * HD/2 = 2048), the dot products, the sum of their P parts, the tile's max and a full tile's value accumulation.
+// KT * HD/2 = 2048), the sum of the dot products' P parts, the tile's max and a full tile's value accumulation.
 // kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm that held the kernel at
-// ~2.5 of ~4.3 TFLOP/s). Other trip counts, and the last, partial tile, keep the loops. Every sum keeps its order, so
+// ~2.5 of ~4.3 TFLOP/s). The dot products stay loops: written out, their results differ in the last bits (lavapipe).
+// Other trip counts, and the last, partial tile, keep the loops. Every sum keeps its order, so
 // the results are the same bit for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
@@ -117,15 +118,8 @@ void main() {
             uint gq = dt / KT, r = dt % KT;
             float d = 0.0;
 #define DOT(j) { vec2 kk = unpackHalf2x16(kt[r * RW + j]); d += qs[gq * HD + 2u * j] * kk.x + qs[gq * HD + 2u * j + 1u] * kk.y; }
-#define DOT_J(jj) DOT((j0 + (jj)))
-            if (per == 16u) {
-                X16(DOT_J, 0u)
-            } else if (per == 32u) {
-                X16(DOT_J, 0u) X16(DOT_J, 16u)
-            } else {
-                for (uint j = j0; j < j0 + per; ++j)
-                    DOT(j)
-            }
+            for (uint j = j0; j < j0 + per; ++j)  // kept a loop: written out, the last bits differ (lavapipe)
+                DOT(j)
             dpart[t] = d;
         }
         barrier();

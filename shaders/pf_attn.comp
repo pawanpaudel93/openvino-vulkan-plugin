@@ -18,10 +18,10 @@
 // value (row stats start at m = sink[i][h], l = 1, which also keeps a fully masked tile finite). RING 0 only: K/V of
 // position `key` live in slot key. A workgroup starts at its first query's window edge, aligned down to BK.
 //
-// The inner loops are written out (macros X4 .. X64, no loop) at head_dim 128 (Qwen3, Inkling) and 256 (Qwen3.5): the
-// q.k dot product (HD/2 steps), the softmax's max and exp-sum over a tile (BK steps) and a full tile's value
-// accumulation (BK steps). kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm
-// that held the kernel at ~2.5 of ~4.3 TFLOP/s). Other head sizes, and a block's last, partial tile, keep the loops.
+// The inner loops over a tile are written out (macros X4, X16, no loop): the softmax's max and exp-sum (BK steps)
+// and a full tile's value accumulation (BK steps). The q.k dot product stays a loop: written out, its results differ
+// from the loop's in the last bits (lavapipe), so it would not be bit for bit. kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm
+// that held the kernel at ~2.5 of ~4.3 TFLOP/s). Other tile sizes, and a block's last, partial tile, keep the loops.
 // Every sum keeps its order (ascending), so the results are the same bit for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
@@ -43,7 +43,6 @@ const float NEG = -1e30;
 // X<n>(S, a): step macro S at a, a + 1, ..., a + n - 1 (uint), in that order
 #define X4(S, a) S((a)) S(((a) + 1u)) S(((a) + 2u)) S(((a) + 3u))
 #define X16(S, a) X4(S, (a)) X4(S, (a) + 4u) X4(S, (a) + 8u) X4(S, (a) + 12u)
-#define X64(S, a) X16(S, (a)) X16(S, (a) + 16u) X16(S, (a) + 32u) X16(S, (a) + 48u)
 shared float qs[2048];
 shared float ps[256];
 shared float fs[256];
@@ -96,14 +95,8 @@ void main() {
             uint kb = (key * NKV + kvh) * half_hd, qb = i * HD;
             float d = 0.0;
 #define DOT(jj) { vec2 kk = unpackHalf2x16(kc[kb + jj]); d += qs[qb + 2u * jj] * kk.x + qs[qb + 2u * jj + 1u] * kk.y; }
-            if (HD == 128u) {
-                X64(DOT, 0u)
-            } else if (HD == 256u) {
-                X64(DOT, 0u) X64(DOT, 64u)
-            } else {
-                for (uint jj = 0u; jj < half_hd; ++jj)
-                    DOT(jj)
-            }
+            for (uint jj = 0u; jj < half_hd; ++jj)  // kept a loop: written out, lavapipe's results differ in the last bits
+                DOT(jj)
 #ifdef INK
             uint dist = lim - key;
             s = d * SCALE + (dist < REL ? bias[(qrow * NH + h) * REL + dist] : 0.0);
