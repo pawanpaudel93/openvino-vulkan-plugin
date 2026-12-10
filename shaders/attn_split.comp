@@ -15,6 +15,13 @@
 // the tiles cover only the keys lo .. st.pos, lo = max(0, pos + 1 - WIN) (WIN 0: lo = 0), score = q.k * SCALE +
 // bias[h][pos - key] (0 at distances >= REL), and K/V of position `key` live in slot key % RING (RING 0: slot key).
 // The sink logit is added once per head by attn_merge_ink.
+//
+// The inner loops are written out (macros X2 .. X16, no loop) for the trip counts the playground's models give (head_dim
+// 128: KT 32, 16 or 32 dot steps per invocation; head_dim 256: KT 16, 16 dot steps): the K tile load (8 passes when
+// KT * HD/2 = 2048), the dot products, the sum of their P parts, the tile's max and a full tile's value accumulation.
+// kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm that held the kernel at
+// ~2.5 of ~4.3 TFLOP/s). Other trip counts, and the last, partial tile, keep the loops. Every sum keeps its order, so
+// the results are the same bit for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };
@@ -34,6 +41,11 @@ layout(std430, binding = 6) readonly buffer BIAS { float bias[]; };  // [NH][REL
 #define RING  p.u1.w
 #endif
 const float NEG = -1e30;
+// X<n>(S, a): step macro S at a, a + 1, ..., a + n - 1 (uint), in that order
+#define X2(S, a) S((a)) S(((a) + 1u))
+#define X4(S, a) S((a)) S(((a) + 1u)) S(((a) + 2u)) S(((a) + 3u))
+#define X8(S, a) X4(S, (a)) X4(S, (a) + 4u)
+#define X16(S, a) X4(S, (a)) X4(S, (a) + 4u) X4(S, (a) + 8u) X4(S, (a) + 12u)
 const uint TILE = 2048u;           // K words (f16 pairs) per tile
 shared uint kt[2304];              // KT rows of HD/2 + 1 words (the pad word avoids bank conflicts); max at HD 16
 shared float qs[512];              // the GW query heads (GW * HD <= 512)
@@ -78,32 +90,58 @@ void main() {
     vec2 acc = vec2(0.0);
     for (uint ti = s; ti < ntiles; ti += NS) {
         uint k0 = ti * KT;
-        for (uint i = t; i < KT * half_hd; i += 256u) {
-            uint r = i / half_hd, c = i % half_hd;
-            uint key = k0 + r;
 #ifdef INK
-            uint kpos = lo + key;
-            kt[r * RW + c] = key < L ? kc[((RING != 0u ? kpos % RING : kpos) * NKV + kvh) * half_hd + c] : 0u;
+#define KLOAD(i) {                                                                                  \
+            uint r = (i) / half_hd, c = (i) % half_hd;                                              \
+            uint key = k0 + r;                                                                      \
+            uint kpos = lo + key;                                                                   \
+            kt[r * RW + c] = key < L ? kc[((RING != 0u ? kpos % RING : kpos) * NKV + kvh) * half_hd + c] : 0u; \
+        }
 #else
-            kt[r * RW + c] = key < L ? kc[(key * NKV + kvh) * half_hd + c] : 0u;
+#define KLOAD(i) {                                                                                  \
+            uint r = (i) / half_hd, c = (i) % half_hd;                                              \
+            uint key = k0 + r;                                                                      \
+            kt[r * RW + c] = key < L ? kc[(key * NKV + kvh) * half_hd + c] : 0u;                    \
+        }
 #endif
+#define KLOAD_K(k) KLOAD((t + 256u * (k)))
+        if (KT * half_hd == 2048u) {
+            X8(KLOAD_K, 0u)
+        } else {
+            for (uint i = t; i < KT * half_hd; i += 256u)
+                KLOAD(i)
         }
         barrier();  // also orders qs (first tile)
         if (t < ndots * P) {
             uint dt = t / P, j0 = (t % P) * per;
             uint gq = dt / KT, r = dt % KT;
             float d = 0.0;
-            for (uint j = j0; j < j0 + per; ++j) {
-                vec2 kk = unpackHalf2x16(kt[r * RW + j]);
-                d += qs[gq * HD + 2u * j] * kk.x + qs[gq * HD + 2u * j + 1u] * kk.y;
+#define DOT(j) { vec2 kk = unpackHalf2x16(kt[r * RW + j]); d += qs[gq * HD + 2u * j] * kk.x + qs[gq * HD + 2u * j + 1u] * kk.y; }
+#define DOT_J(jj) DOT((j0 + (jj)))
+            if (per == 16u) {
+                X16(DOT_J, 0u)
+            } else if (per == 32u) {
+                X16(DOT_J, 0u) X16(DOT_J, 16u)
+            } else {
+                for (uint j = j0; j < j0 + per; ++j)
+                    DOT(j)
             }
             dpart[t] = d;
         }
         barrier();
         if (t < ndots) {
             float d = 0.0;
-            for (uint i = 0u; i < P; ++i)
-                d += dpart[t * P + i];
+#define PSUM(i) d += dpart[t * P + i];
+            if (P == 2u) {
+                X2(PSUM, 0u)
+            } else if (P == 4u) {
+                X4(PSUM, 0u)
+            } else if (P == 8u) {
+                X8(PSUM, 0u)
+            } else {
+                for (uint i = 0u; i < P; ++i)
+                    PSUM(i)
+            }
 #ifdef INK
             uint dist = st.pos - (lo + k0 + t % KT);
             sc[t] = k0 + t % KT < L ? d * SCALE + (dist < REL ? bias[(h0 + t / KT) * REL + dist] : 0.0) : NEG;
@@ -115,23 +153,44 @@ void main() {
         // sc is rewritten only after the next tile's two barriers, so no barrier is needed after this block
         if (vact) {
             float tm = NEG;
-            for (uint r = 0u; r < KT; ++r)
-                tm = max(tm, sc[g * KT + r]);
+#define TMAX(r) tm = max(tm, sc[g * KT + r]);
+            if (KT == 16u) {
+                X16(TMAX, 0u)
+            } else if (KT == 32u) {
+                X16(TMAX, 0u) X16(TMAX, 16u)
+            } else {
+                for (uint r = 0u; r < KT; ++r)
+                    TMAX(r)
+            }
             float nM = max(M, tm);
             float f = exp(M - nM);  // 0 on the first tile (M = -1e30), harmless: acc and S are 0 then
             acc *= f;
             S *= f;
             M = nM;
             uint n = min(KT, L - k0);
-            for (uint r = kg; r < n; r += KG) {
-                float pv = exp(sc[g * KT + r] - M);
-                S += pv;
 #ifdef INK
-                uint vpos = lo + k0 + r;
-                acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]);
+#define VSTEP(r) {                                                                                     \
+                float pv = exp(sc[g * KT + r] - M);                                                  \
+                S += pv;                                                                             \
+                uint vpos = lo + k0 + r;                                                             \
+                acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]); \
+            }
 #else
-                acc += pv * unpackHalf2x16(vc[((k0 + r) * NKV + kvh) * half_hd + pr]);
+#define VSTEP(r) {                                                                                     \
+                float pv = exp(sc[g * KT + r] - M);                                                  \
+                S += pv;                                                                             \
+                acc += pv * unpackHalf2x16(vc[((k0 + r) * NKV + kvh) * half_hd + pr]);               \
+            }
 #endif
+            // a full tile: keys kg + k * KG for k = 0 .. KT / KG - 1 (the loop's order), written out at 16 and 32
+#define VK(k) VSTEP((kg + (k) * KG))
+            if (n == KT && KT == 16u * KG) {
+                X16(VK, 0u)
+            } else if (n == KT && KT == 32u * KG) {
+                X16(VK, 0u) X16(VK, 16u)
+            } else {
+                for (uint r = kg; r < n; r += KG)
+                    VSTEP(r)
             }
         }
     }
