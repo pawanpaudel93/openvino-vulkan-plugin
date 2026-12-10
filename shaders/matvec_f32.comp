@@ -27,6 +27,16 @@ layout(std430, binding = 4) buffer Y { float y[]; };
 const uint TPR = 32u;   // invocations per row (row-major)
 const uint RPW = 8u;    // rows per workgroup (row-major)
 shared float red[256];
+// The loops are written out where kwvk's SPIR-V -> WGSL translation would carry values through copies on every pass:
+// the dot products take four steps per pass (FOR4, then one step at a time for the rest) and the 32-lane reduction is
+// five written-out levels (RED). Every sum keeps its order, so the results are the same bit for bit.
+// FOR4(j, first, n, step, BODY): for (uint j = first; j < n; j += step) BODY, four steps per pass.
+#define FOR4(j, first, n, step, BODY) { uint j##_ = first;                                                      \
+    for (; j##_ + 3u * (step) < (n); j##_ += 4u * (step)) {                                                     \
+        { uint j = j##_; BODY } { uint j = j##_ + (step); BODY } { uint j = j##_ + 2u * (step); BODY }         \
+        { uint j = j##_ + 3u * (step); BODY } }                                                                  \
+    for (; j##_ < (n); j##_ += (step)) { uint j = j##_; BODY } }
+#define RED(s) if (lane < s) red[t] += red[t + s]; barrier();
 #ifdef MULTI
 // the call's output offset (store() reads it; data only) and, as locals of main (uniform for WGSL's analysis), its
 // input and weight offsets and the workgroup index within the call
@@ -67,8 +77,7 @@ void main() {
         if (b < NB && row < ROWS) {
             uint xb = X_OFF + b * IN;
             float acc = 0.0;
-            for (uint c = 0u; c < IN; ++c)
-                acc += w[W_OFF + c * ROWS + row] * x[xb + c];
+            FOR4(c, 0u, IN, 1u, acc += w[W_OFF + c * ROWS + row] * x[xb + c];)
             store(b, row, acc);
         }
         return;
@@ -82,16 +91,11 @@ void main() {
     float acc = 0.0;
     if (row < ROWS) {
         uint wb = W_OFF + row * IN, xb = X_OFF + b * IN;
-        for (uint c = lane; c < IN; c += TPR)
-            acc += w[wb + c] * x[xb + c];
+        FOR4(c, lane, IN, TPR, acc += w[wb + c] * x[xb + c];)
     }
     red[t] = acc;
     barrier();
-    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
-        if (lane < s)
-            red[t] += red[t + s];
-        barrier();
-    }
+    RED(16u) RED(8u) RED(4u) RED(2u) RED(1u)
     if (lane == 0u && row < ROWS)
         store(b, row, red[t]);
 }
