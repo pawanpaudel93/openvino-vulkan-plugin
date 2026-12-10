@@ -18,6 +18,9 @@
 // state read happened before the barrier. Grid: ceil(C / 64) workgroups. K <= 8.
 // No private arrays: the window and the weights are scalars (lag z1 .. z7, weights w0 .. w7), every loop over taps
 // written out by the FOR_* macros with `l <= KM` / `l < K` guards (a runtime-indexed private array is slow on Metal).
+// K = 4 (Inkling's conv size) runs the same token step with KM a constant: the guards fold away, so the token loop
+// carries only the 3 live lags (kwvk's SPIR-V -> WGSL translation copies every value a loop carries or a branch merges
+// on each pass; the guarded loop carried 7 lags through 13 guard branches). The same ops in the same order: same bits.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) buffer X { float x[]; };
@@ -65,11 +68,41 @@ layout(std430, binding = 5) readonly buffer R { float r[]; };
 #ifdef DYN
 // tap l weights lag(l): static[l][c]; the dynamic part is added per token
 #define LOAD_TAP(l)  if (uint(l) < K) w##l = cn[W_OFF + uint(l) * C + c];
-#define ACC_LAG(l)   if (uint(l) < K) acc += (w##l + dw[db + uint(l)]) * z##l;
+#define ACC_LAG(l)   if (uint(l) <= KM) acc += (w##l + dw[db + uint(l)]) * z##l;
 #else
 // tap w(l) weights lag(l): the Conv1d weight w[c][KM - l] (w[c][KM] weights the current token)
 #define LOAD_TAP(l)  if (uint(l) <= KM) w##l = cn[wb + KM - uint(l)];
 #define ACC_LAG(l)   if (uint(l) <= KM) acc += w##l * z##l;
+#endif
+// one token of the chunk: its output in place, then the window moves on
+#ifdef DYN
+#define TOKEN_STEP { \
+        uint xi = X_OFF + tok * X_TS + c; \
+        float xc = x[xi]; \
+        float acc = 0.0; \
+        uint db = db0 + tok * D_TS; \
+        acc += (w0 + dw[db]) * xc; \
+        FOR_LAGS_UP(ACC_LAG) \
+        x[xi] = (acc + xc) / DIV; \
+        FOR_SHIFT(SHIFT) \
+        if (KM > 0u) \
+            z1 = xc; \
+    }
+#else
+#define TOKEN_STEP { \
+        uint xi = X_OFF + tok * X_TS + c; \
+        float xc = x[xi]; \
+        float acc = 0.0; \
+        FOR_LAGS_DOWN(ACC_LAG) \
+        acc += wc * xc; \
+        float y = (acc + xc) / DIV; \
+        if (ADD == 1u) \
+            y += r[R_OFF + tok * R_TS + c]; \
+        x[xi] = y; \
+        FOR_SHIFT(SHIFT) \
+        if (KM > 0u) \
+            z1 = xc; \
+    }
 #endif
 
 void main() {
@@ -101,28 +134,19 @@ void main() {
     float wc = cn[wb + KM];
     FOR_LAGS_UP(LOAD_TAP)
 #endif
-    for (uint tok = s; tok < e; ++tok) {
-        uint xi = X_OFF + tok * X_TS + c;
-        float xc = x[xi];
-        float acc = 0.0;
-#ifdef DYN
-        uint db = db0 + tok * D_TS;
-        acc += (w0 + dw[db]) * xc;
-        FOR_LAGS_UP(ACC_LAG)
-        x[xi] = (acc + xc) / DIV;
-#else
-        FOR_LAGS_DOWN(ACC_LAG)
-        acc += wc * xc;
-        float y = (acc + xc) / DIV;
-        if (ADD == 1u)
-            y += r[R_OFF + tok * R_TS + c];
-        x[xi] = y;
-#endif
-        FOR_SHIFT(SHIFT)
-        if (KM > 0u)
-            z1 = xc;
-    }
-    if (e == n) {
-        FOR_LAGS_UP(STATE_LAG)
+    if (K == 4u) {
+        // Inkling's conv size: KM a constant, so the tap guards fold away and the loop carries only z1 .. z3
+        const uint KM = 3u;
+        for (uint tok = s; tok < e; ++tok)
+            TOKEN_STEP
+        if (e == n) {
+            FOR_LAGS_UP(STATE_LAG)
+        }
+    } else {
+        for (uint tok = s; tok < e; ++tok)
+            TOKEN_STEP
+        if (e == n) {
+            FOR_LAGS_UP(STATE_LAG)
+        }
     }
 }
