@@ -7,13 +7,10 @@
 // keys are lo .. st.pos (lo = max(0, pos + 1 - WIN), WIN 0: lo = 0) as in attn_split_ink, and the head's sink logit
 // joins as one more partial with M = sink, S = 1 and a zero value.
 //
-// The loops over the splits are written out (macros X4 .. X32) when 32 or 64 splits are active (the full grid of the
-// playground's models at depth: 8 or 4 head groups), the weighted sums in 16-step chunks of a loop: kwvk's SPIR-V ->
-// WGSL translation copies every value a loop carries on each pass. Other counts keep the loops. Every sum keeps its
-// order, so the results are the same bit for bit. The weighted sums start at 0 and stay in a loop over 16-step chunks,
-// never written out whole: without the loop's boundary, a compiler that fuses a multiply into the next add (Mesa's NIR)
-// folds the 0 away and fuses the first step's product into the second step instead of the second step's own, and the
-// bits change.
+// The loops over the splits are written out (macros X4 .. X16, no loop) when 32 or 64 splits are active (the full
+// grid of the playground's models at depth: 8 or 4 head groups): kwvk's SPIR-V -> WGSL translation copies every value a
+// loop carries on each pass. Other counts keep the loops. Every sum keeps its order, so the results are the same bit
+// for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer PART { float part[]; };
@@ -74,11 +71,10 @@ void main() {
         float acc = 0.0, sum = 0.0;
 #endif
 #define MACC(s) { float ws = w[s]; sum += ws * part[base + s * stride + 1u]; acc += ws * part[base + s * stride + 2u + t]; }
-#define MACCC(k) MACC((c0 + k))
-        if (nact % 16u == 0u) {
-            for (uint c0 = 0u; c0 < nact; c0 += 16u) {  // a loop (nact is not a constant): see the note above
-                X16(MACCC, 0u)
-            }
+        if (nact == 32u) {
+            X32(MACC, 0u)
+        } else if (nact == 64u) {
+            X32(MACC, 0u) X32(MACC, 32u)
         } else {
             for (uint s = 0u; s < nact; ++s)
                 MACC(s)

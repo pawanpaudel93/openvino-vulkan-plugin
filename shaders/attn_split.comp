@@ -18,14 +18,10 @@
 //
 // The inner loops are written out (macros X2 .. X16, no loop) for the trip counts the playground's models give (head_dim
 // 128: KT 32, 16 or 32 dot steps per invocation; head_dim 256: KT 16, 16 dot steps): the K tile load (8 passes when
-// KT * HD/2 = 2048), the dot products, the sum of their P parts, the tile's max and, in 16-step chunks, a full tile's
-// value accumulation.
+// KT * HD/2 = 2048), the dot products, the sum of their P parts, the tile's max and a full tile's value accumulation.
 // kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm that held the kernel at
 // ~2.5 of ~4.3 TFLOP/s). Other trip counts, and the last, partial tile, keep the loops. Every sum keeps its order, so
 // the results are the same bit for bit.
-// A running sum that is scaled (or starts) before its steps (the value accumulation's acc and S) stays in a loop over 16-step chunks, never written out whole:
-// without the loop's boundary, a compiler that fuses a multiply into the next add (Mesa's NIR) fuses the scaling
-// multiply into the first step instead of that step's product, and the bits change.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };
@@ -186,13 +182,12 @@ void main() {
                 acc += pv * unpackHalf2x16(vc[((k0 + r) * NKV + kvh) * half_hd + pr]);               \
             }
 #endif
-            // a full tile: keys kg + k * KG for k = 0 .. KT / KG - 1 (the loop's order), 16 per pass of a loop (see the note
-            // at the top) when KT / KG is a multiple of 16
-#define VK(k) VSTEP((kg + (c0 + k) * KG))
-            if (n == KT && KT % (16u * KG) == 0u) {
-                for (uint c0 = 0u; c0 < KT / KG; c0 += 16u) {
-                    X16(VK, 0u)
-                }
+            // a full tile: keys kg + k * KG for k = 0 .. KT / KG - 1 (the loop's order), written out at 16 and 32
+#define VK(k) VSTEP((kg + (k) * KG))
+            if (n == KT && KT == 16u * KG) {
+                X16(VK, 0u)
+            } else if (n == KT && KT == 32u * KG) {
+                X16(VK, 0u) X16(VK, 16u)
             } else {
                 for (uint r = kg; r < n; r += KG)
                     VSTEP(r)

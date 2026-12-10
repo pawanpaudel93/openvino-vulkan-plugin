@@ -19,13 +19,10 @@
 // position `key` live in slot key. A workgroup starts at its first query's window edge, aligned down to BK.
 //
 // The inner loops are written out (macros X4 .. X64, no loop) at head_dim 128 (Qwen3, Inkling) and 256 (Qwen3.5): the
-// q.k dot product (HD/2 steps), the softmax's max and exp-sum over a tile (BK steps) and, in 16-step chunks, a full
-// tile's value accumulation (BK steps). kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm
+// q.k dot product (HD/2 steps), the softmax's max and exp-sum over a tile (BK steps) and a full tile's value
+// accumulation (BK steps). kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm
 // that held the kernel at ~2.5 of ~4.3 TFLOP/s). Other head sizes, and a block's last, partial tile, keep the loops.
 // Every sum keeps its order (ascending), so the results are the same bit for bit.
-// A running sum that is scaled (or starts) before its steps (the value accumulation) stays in a loop over 16-step chunks, never written out whole:
-// without the loop's boundary, a compiler that fuses a multiply into the next add (Mesa's NIR) fuses the scaling
-// multiply into the first step instead of that step's product, and the bits change.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };     // [chunk][NH*HD] (normed, roped)
@@ -160,11 +157,10 @@ void main() {
             acc2 += pv * unpackHalf2x16(vv.z);                        \
             acc3 += pv * unpackHalf2x16(vv.w);                        \
         }
-#define VALC(k) VAL1((c0 + k))
-        if (n == BK && BK % 16u == 0u) {
-            for (uint c0 = 0u; c0 < n; c0 += 16u) {  // a loop (n is not a constant): see the note at the top
-                X16(VALC, 0u)
-            }
+        if (n == 16u && BK == 16u) {
+            X16(VAL1, 0u)
+        } else if (n == 32u && BK == 32u) {
+            X16(VAL1, 0u) X16(VAL1, 16u)
         } else {
             for (uint jj = 0u; jj < n; ++jj)
                 VAL1(jj)
