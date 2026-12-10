@@ -7,6 +7,10 @@
 //   out = gnorm * rmsnorm(o) * silu(z)
 // One workgroup per value head h (key head h / (NV / NK)); its state S [dk = 128][dv = 128] (f32) stays in registers
 // for the whole run: invocation t owns column j = t % 128, rows (t / 128) * 64 .. + 63. Read once, written once.
+// The 64-row loops over it are written out (FOR64, no loop), and so are the reductions' levels (QK_RED, O_RED): a
+// private array indexed in a loop lands in slow memory on Metal, and kwvk's SPIR-V -> WGSL translation carries a loop's
+// values through copies on every pass. Every sum keeps its order (ascending rows), so the results are the same bit for
+// bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer QKV { float qkv[]; };  // [n][C]: q [NK][128], k [NK][128], v [NV][128]
@@ -26,6 +30,15 @@ layout(std430, binding = 8) writeonly buffer O { float o[]; };     // [n][NV * 1
 #define L2_EPS  p.f0.y
 #define QDIV    p.f0.z   // sqrt(dk), the graph's query divisor
 const uint D = 128u;
+#define FOR8(X, b)  X(b) X(b + 1u) X(b + 2u) X(b + 3u) X(b + 4u) X(b + 5u) X(b + 6u) X(b + 7u)
+#define FOR64(X)    FOR8(X, 0u) FOR8(X, 8u) FOR8(X, 16u) FOR8(X, 24u) \
+                    FOR8(X, 32u) FOR8(X, 40u) FOR8(X, 48u) FOR8(X, 56u)
+#define LOAD_S(i)   s[i] = sm[sb + (r0 + (i)) * D + j];
+#define STORE_S(i)  sm[sb + (r0 + (i)) * D + j] = s[i];
+#define DECAY_S(i)  s[i] *= decay; acc += s[i] * ks[r0 + (i)];
+#define UPDATE_S(i) s[i] += ks[r0 + (i)] * delta; ov += s[i] * qs[r0 + (i)];
+#define QK_RED(w)   if (j < w) red[t] += red[t + w]; barrier();
+#define O_RED(w)    if (t < w) red[t] += red[t + w]; barrier();
 shared float qs[128];
 shared float ks[128];
 shared float red[256];
@@ -39,8 +52,7 @@ void main() {
     uint C = 2u * NK * D + NV * D;
     uint sb = h * D * D;
     float s[64];
-    for (uint i = 0u; i < 64u; ++i)
-        s[i] = sm[sb + (r0 + i) * D + j];
+    FOR64(LOAD_S)
     float a_neg = cn[A_OFF + h], dt = cn[DT_OFF + h], gw = cn[G_OFF + j];
     uint n = PREFILL == 1u ? st.n : 1u;
     for (uint tok = 0u; tok < n; ++tok) {
@@ -49,11 +61,7 @@ void main() {
         float xv = hi == 0u ? qkv[rb + hk * D + j] : qkv[rb + NK * D + hk * D + j];
         red[t] = xv * xv;
         barrier();
-        for (uint w = 64u; w > 0u; w >>= 1u) {
-            if (j < w)
-                red[t] += red[t + w];
-            barrier();
-        }
+        QK_RED(64u) QK_RED(32u) QK_RED(16u) QK_RED(8u) QK_RED(4u) QK_RED(2u) QK_RED(1u)
         float xn = xv * (1.0 / sqrt(red[hi * D] + L2_EPS));
         if (hi == 0u)
             qs[j] = xn / QDIV;
@@ -66,18 +74,12 @@ void main() {
         float beta = 1.0 / (1.0 + exp(clamp(-bv[tok * NV + h], -80.0, 80.0)));
         barrier();  // qs, ks written; red free
         float acc = 0.0;
-        for (uint i = 0u; i < 64u; ++i) {
-            s[i] *= decay;
-            acc += s[i] * ks[r0 + i];
-        }
+        FOR64(DECAY_S)
         red[t] = acc;
         barrier();
         float delta = (qkv[rb + 2u * NK * D + h * D + j] - (red[j] + red[D + j])) * beta;
         float ov = 0.0;
-        for (uint i = 0u; i < 64u; ++i) {
-            s[i] += ks[r0 + i] * delta;
-            ov += s[i] * qs[r0 + i];
-        }
+        FOR64(UPDATE_S)
         barrier();  // red read by both halves
         red[t] = ov;
         barrier();
@@ -86,11 +88,7 @@ void main() {
         // gated RMSNorm over the head's 128 outputs
         red[t] = hi == 0u ? oj * oj : 0.0;
         barrier();
-        for (uint w = 128u; w > 0u; w >>= 1u) {
-            if (t < w)
-                red[t] += red[t + w];
-            barrier();
-        }
+        O_RED(128u) O_RED(64u) O_RED(32u) O_RED(16u) O_RED(8u) O_RED(4u) O_RED(2u) O_RED(1u)
         if (hi == 0u) {
             float y = gw * (oj * (1.0 / sqrt(red[0] / float(D) + EPS)));
             float z = zv[tok * NV * D + h * D + j];
@@ -98,6 +96,5 @@ void main() {
         }
         barrier();  // red, qs, ks are rewritten by the next token
     }
-    for (uint i = 0u; i < 64u; ++i)
-        sm[sb + (r0 + i) * D + j] = s[i];
+    FOR64(STORE_S)
 }
