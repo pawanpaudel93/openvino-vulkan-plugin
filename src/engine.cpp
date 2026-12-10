@@ -461,8 +461,9 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                                 &l.out})
             any_int4 |= x->group != 0;
     m_int4 = any_int4;
-    m_min_batched = min_chunk_override() ? min_chunk_override() : kMinBatched;
-    m_min_batched_pos = min_chunk_override() || !any_int4 ? 0 : kMinBatchedPosInt4;
+    const BatchRule batch = batch_rule(weight_bytes, any_int4, min_chunk_override());
+    m_min_batched = batch.min_n;
+    m_min_batched_pos = batch.min_pos;
     // int4 kernels are created only for models that have int4 weights (int8 models build exactly what they did)
     const vkrt::Kernel* k_mv4 = any_int4 ? &d.kernel("matvec_q4") : nullptr;
     const vkrt::Kernel* k_gu_mix = any_int4 ? &d.kernel("gateup_mix") : nullptr;
@@ -884,8 +885,9 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
       << " barriers (prefill variant " << m_prefill->n_dispatches() << "; below position " << kSplitFrom
       << " single-pass attention: " << m_full1->n_dispatches() << " dispatches); ";
     if (m_chunk)
-        s << "batched prefill: " << m_chunk << " tokens per run, " << m_pf_chunk->n_dispatches() << " dispatches, "
-          << m_pf_chunk->n_barriers() << " barriers; ";
+        s << "batched prefill: " << m_chunk << " tokens per run (while " << m_min_batched << " remain, from position "
+          << m_min_batched_pos << "), " << m_pf_chunk->n_dispatches() << " dispatches, " << m_pf_chunk->n_barriers()
+          << " barriers; ";
     else
         s << (chunk_disabled() ? "no batched prefill (OV_VULKAN_CHUNK=0); " : "no batched prefill (head_dim % 8 != 0); ");
     s << (m_la_depth ? "greedy look-ahead on (" + std::to_string(m_la_depth) + " steps per batch); "

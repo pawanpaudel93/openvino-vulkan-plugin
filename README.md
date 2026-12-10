@@ -164,7 +164,7 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");  // or add {{"VULKAN_N_CTX", "
 | Environment `OV_VULKAN_DUMP_PROGRAM=1` | Profiling aid (Inkling only): at `compile_model`, every dispatch of both decode programs (`decode_split`, `decode`) and of the prompt chunk program (`prefill_chunk`) on stderr as `[VULKAN] dump` JSON lines (kernel, grid, Params, binding buffer/offset/range, barrier), after `[VULKAN] dumphead` and one `[VULKAN] dumpbuf` line per buffer. Nothing else changes. |
 | Environment `OV_VULKAN_CHUNK=0` | Debug: no batched prefill / chunk program is built (any model), so every prompt token runs as one decode step. For A/B comparisons. |
 | Environment `OV_VULKAN_LOOKAHEAD=N` | The greedy look-ahead's batch size, `0` to `4` (default `1`; `0` turns it off; other values are refused). With it on, every decode step also takes the argmax of its logits on the GPU and, right after a one-token step at position p, submits N steps for positions p + 1 .. p + N, each embedding the previous step's argmax straight from the GPU, so they run while GenAI samples. When GenAI's next request is the argmax token at p + 1, the whole batch is waited for at once (one readback for N steps), the next batch is submitted, and the next N requests are served from the host copy while each one is the previous step's argmax; anything else waits out every guess and throws them all away. Batches, rather than one guess at a time, because kwvk answers a readback only after all work submitted so far. Two misses in a row pause it until the next prompt or state reset. Never past `VULKAN_N_CTX`. Not built for hybrid or Inkling models (recurrent states). The compiled model's read-only `VULKAN_LOOKAHEAD` property gives its state and hit/miss/drop counts; the plugin logs the counts once per prompt. |
-| Environment `OV_VULKAN_MIN_CHUNK=<n>` | Debug (Inkling only): a prompt chunk runs while at least `n` tokens (n >= 1) remain, instead of `kMinBatchedInk` (64). For tuning sweeps; `n = 1` reads every prompt in chunks. |
+| Environment `OV_VULKAN_MIN_CHUNK=<n>` | Debug (any model): a prompt chunk runs while at least `n` tokens (n >= 1) remain, from any position, instead of the rule below (`kMinBatchedInk` for Inkling-2; `kMinBatched` / `kMinBatchedPosInt4` / `kMinBatchedBig` otherwise). For tuning sweeps; `n = 1` reads every prompt in chunks. |
 
 `compile_model` always logs one line: matched ops, hyperparameters, weight / KV / other buffer sizes, the number of
 dispatches and barriers in each recorded program, and the compile time.
@@ -202,12 +202,16 @@ chunk, the final norm + lm_head run for each row whose logits are returned, one 
 | `kChunk` (`src/engine.cpp`) | 256 | Most tokens per chunk. |
 | `kMinBatched` (`src/engine.hpp`) | 240 | A chunk runs only while at least this many tokens remain. |
 | `kMinBatchedPosInt4` (`src/engine.hpp`) | 1,024 | With int4 weights, chunks start only at this position. |
+| `kBigModelWeightBytes` (`src/engine.hpp`) | 1 GiB | From this much weight data (Qwen3-4B int4 and larger), the two rows above do not apply: a decode step reads every weight, so chunks win early. |
+| `kMinBatchedBig` (`src/engine.hpp`) | 64 | Models from `kBigModelWeightBytes`: a chunk runs from any position while at least this many tokens remain. |
 | `kChunkInk` (`src/engine.hpp`) | 512 | Inkling-2: most tokens per chunk. |
 | `kMinBatchedInk` (`src/engine.hpp`) | 64 | Inkling-2: a chunk runs only while at least this many tokens remain (any position; `OV_VULKAN_MIN_CHUNK` overrides it). |
 | `kSplitFrom` (`src/engine.cpp`) | 256 | Decode steps from this position on use the split attention. |
 
-Everything else (a short prompt, the remainder after the chunks, int4 positions below 1,024, every decode step) runs
-one decode step per token. The values were chosen by browser measurement (see [Performance](#performance)).
+Everything else (a short prompt, the remainder after the chunks, int4 positions below 1,024 on models under
+`kBigModelWeightBytes`, every decode step) runs one decode step per token. `kChunk`, `kMinBatched` and
+`kMinBatchedPosInt4` were chosen by browser measurement on Qwen3-0.6B (see [Performance](#performance));
+`kBigModelWeightBytes` and `kMinBatchedBig` are starting points still to be measured on the larger models.
 
 **Chunked prompt reading (Inkling-2).** The same 48 layer visits for a chunk of up to 512 prompt tokens, recorded once,
 one submit per chunk (partial chunks run the same program with fewer tokens). The per-token kernels run their `-DPF`

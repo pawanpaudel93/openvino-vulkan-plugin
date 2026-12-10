@@ -187,6 +187,34 @@ constexpr uint32_t kSplitFrom = 256;
 // while int4 chunks are not, so an int4 chunk wins only from about position 1,000.
 constexpr int64_t kMinBatched = 240;
 constexpr int64_t kMinBatchedPosInt4 = 1024;
+// Those two were measured on Qwen3-0.6B only. A decode step reads every weight once, so its cost grows with the
+// weights (about 0.4-0.6 GB on Qwen3-0.6B, about 5 GB on Qwen3-8B int4: 30-55 ms per step in Brave on an M4 Max),
+// while a chunk reads them once for all its tokens. From kBigModelWeightBytes of weights, chunks therefore run from the
+// first prompt token and while kMinBatchedBig tokens remain (one full 64-token matmul tile). Qwen3-0.6B and
+// Qwen3.5-0.8B (int8 or int4) stay below it and keep the rules above; Qwen3-4B int4 and larger are above it.
+// Starting points, to be confirmed by measurement in a browser (README "Performance").
+constexpr uint64_t kBigModelWeightBytes = uint64_t(1) << 30;
+constexpr int64_t kMinBatchedBig = 64;
+
+// When a non-Inkling model runs a batched prefill chunk: while at least min_n prompt tokens remain, from position
+// min_pos on. override is OV_VULKAN_MIN_CHUNK (0: not set), which replaces min_n and drops min_pos for every model.
+struct BatchRule {
+    int64_t min_n, min_pos;
+};
+constexpr BatchRule batch_rule(uint64_t weight_bytes, bool any_int4, int64_t override) {
+    if (override)
+        return {override, 0};
+    if (weight_bytes >= kBigModelWeightBytes)
+        return {kMinBatchedBig, 0};
+    return {kMinBatched, any_int4 ? kMinBatchedPosInt4 : 0};
+}
+static_assert(batch_rule(600ull << 20, false, 0).min_n == kMinBatched && batch_rule(600ull << 20, false, 0).min_pos == 0,
+              "a small int8 model keeps the 0.6B rule");
+static_assert(batch_rule(450ull << 20, true, 0).min_pos == kMinBatchedPosInt4, "a small int4 model keeps the 0.6B rule");
+static_assert(batch_rule(5ull << 30, true, 0).min_pos == 0 && batch_rule(5ull << 30, true, 0).min_n == kMinBatchedBig,
+              "a big int4 model chunks from the first token");
+static_assert(batch_rule(5ull << 30, true, 7).min_n == 7 && batch_rule(450ull << 20, true, 7).min_pos == 0,
+              "OV_VULKAN_MIN_CHUNK overrides both");
 // Inkling-2: a chunk's cost follows the expert tiles its tokens make live, not its token count (Brave, M4 Max: a
 // 33-token chunk ~40 ms per layer visit, as much as a full one, vs ~29 ms per one-token decode step for all 48
 // visits), so a chunk wins from roughly 50-100 tokens. Starting point; OV_VULKAN_MIN_CHUNK overrides it (debug).
