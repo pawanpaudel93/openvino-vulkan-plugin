@@ -857,6 +857,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             mm(pxn, r.up, ph, 2, true);   // h = swish(gate) * up
             mm(ph, r.down, px, 1, true);  // x += down_proj(h)
         }
+        if (vkrt::dump_program_wanted())
+            vkrt::dump_program(d, "prefill_chunk", pf);
         m_pf_chunk = std::make_unique<vkrt::Program>(d, m_step, pf, nullptr);
 
         // logits for one chunk row (Step.row): the final norm of that row, then the decode step's lm_head dispatches
