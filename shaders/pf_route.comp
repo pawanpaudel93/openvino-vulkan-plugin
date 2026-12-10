@@ -49,14 +49,15 @@ void main() {
                 uint id = ro[RO_OFF + tt * 16u + k];
                 uint wd = id >> 5u, bit = 1u << (id & 31u);
                 uint have = wd == 0u ? m0 : wd == 1u ? m1 : wd == 2u ? m2 : m3;
-                if (id < E && (have & bit) == 0u) {
-                    if (wd == 0u) m0 |= bit;
-                    else if (wd == 1u) m1 |= bit;
-                    else if (wd == 2u) m2 |= bit;
-                    else m3 |= bit;
-                } else {
+                // the pick as 0 / 1 in integer ops, not branches (the masks are carried by the loop, and every value a
+                // branch merges is a copy per pass in kwvk's SPIR-V -> WGSL translation): the same masks
+                uint add = uint(id < E) & uint((have & bit) == 0u);
+                m0 |= bit * (add & uint(wd == 0u));
+                m1 |= bit * (add & uint(wd == 1u));
+                m2 |= bit * (add & uint(wd == 2u));
+                m3 |= bit * (add & uint(wd >= 3u));
+                if (add == 0u)
                     plan[INV_OFF + tt * K + k] = DEAD;
-                }
             }
         }
         mask_s[tt * 4u + 0u] = m0;
@@ -96,9 +97,9 @@ void main() {
         uint g = start_s[e] + (h == 0u ? 0u : cnt_s[e]);
         for (uint tt = t_beg; tt < t_end; ++tt) {
             if ((mask_s[tt * 4u + wd] & bit) != 0u) {
-                uint kk = K;  // the first slot of token tt that picked e
+                uint kk = K;  // the first slot of token tt that picked e (no short-circuit branch)
                 for (uint k = 0u; k < K; ++k)
-                    kk = kk == K && ro[RO_OFF + tt * 16u + k] == e ? k : kk;
+                    kk = (uint(kk == K) & uint(ro[RO_OFF + tt * 16u + k] == e)) != 0u ? k : kk;
                 plan[GATHER_OFF + g] = tt;
                 plan[WROW_OFF + g] = ro[RO_OFF + tt * 16u + 8u + kk];
                 plan[INV_OFF + tt * K + kk] = g;
