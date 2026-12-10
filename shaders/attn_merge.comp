@@ -6,6 +6,11 @@
 // attn_merge_ink (built from this source with -DINK, Inkling attention; the plain build's SPIR-V does not change): the
 // keys are lo .. st.pos (lo = max(0, pos + 1 - WIN), WIN 0: lo = 0) as in attn_split_ink, and the head's sink logit
 // joins as one more partial with M = sink, S = 1 and a zero value.
+//
+// The loops over the splits are written out (macros X4 .. X16, no loop) when 32 or 64 splits are active (the full
+// grid of the playground's models at depth: 8 or 4 head groups): kwvk's SPIR-V -> WGSL translation copies every value a
+// loop carries on each pass. Other counts keep the loops. Every sum keeps its order, so the results are the same bit
+// for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer PART { float part[]; };
@@ -18,6 +23,10 @@ layout(std430, binding = 4) readonly buffer SINK { float sink[]; };  // [NH]
 #define WIN p.u1.y
 #endif
 const float NEG = -1e30;
+// X<n>(S, a): step macro S at a, a + 1, ..., a + n - 1 (uint), in that order
+#define X4(S, a) S((a)) S(((a) + 1u)) S(((a) + 2u)) S(((a) + 3u))
+#define X16(S, a) X4(S, (a)) X4(S, (a) + 4u) X4(S, (a) + 8u) X4(S, (a) + 12u)
+#define X32(S, a) X16(S, (a)) X16(S, (a) + 16u)
 shared float w[256];
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -42,8 +51,15 @@ void main() {
 #else
     float m = NEG;
 #endif
-    for (uint s = 0u; s < nact; ++s)
-        m = max(m, w[s]);
+#define MMAX(s) m = max(m, w[s]);
+    if (nact == 32u) {
+        X32(MMAX, 0u)
+    } else if (nact == 64u) {
+        X32(MMAX, 0u) X32(MMAX, 32u)
+    } else {
+        for (uint s = 0u; s < nact; ++s)
+            MMAX(s)
+    }
     barrier();
     if (t < nact)
         w[t] = exp(w[t] - m);
@@ -54,10 +70,14 @@ void main() {
 #else
         float acc = 0.0, sum = 0.0;
 #endif
-        for (uint s = 0u; s < nact; ++s) {
-            float ws = w[s];
-            sum += ws * part[base + s * stride + 1u];
-            acc += ws * part[base + s * stride + 2u + t];
+#define MACC(s) { float ws = w[s]; sum += ws * part[base + s * stride + 1u]; acc += ws * part[base + s * stride + 2u + t]; }
+        if (nact == 32u) {
+            X32(MACC, 0u)
+        } else if (nact == 64u) {
+            X32(MACC, 0u) X32(MACC, 32u)
+        } else {
+            for (uint s = 0u; s < nact; ++s)
+                MACC(s)
         }
         o[h * HD + t] = acc / sum;
     }
