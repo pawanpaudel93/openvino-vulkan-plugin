@@ -640,12 +640,16 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     }
     const size_t n_prefill = ds.size();
     rmsnorm(x, final_norm_off, xn);
+    // the lm_head's dispatches, [lm_begin, lm_end): the prompt chunk's logits program reuses them. Not "the last
+    // lm_parts.size() of ds": the greedy look-ahead's argmax dispatches follow them.
+    const size_t lm_begin = ds.size();
     for (size_t i = 0; i < lm_parts.size(); ++i) {
         matvec(xn, W(lm_parts[i].item), lm_soff + lm_parts[i].row_begin, lm_parts[i].rows, H, logits_out,
                lm_parts[i].row_begin, 0, i + 1 == lm_parts.size());
         if (M.lm_head.zp)
             with_zp(k_mvz);
     }
+    const size_t lm_end = ds.size();
     // greedy look-ahead: the logits' argmax into la_tok (device) and the host's slot after the logits
     const Buffer* la_tok = nullptr;
     if (look_ahead) {
@@ -863,7 +867,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         z.params.u[0] = H, z.params.u[1] = final_norm_off, z.params.u[2] = 1, z.params.f[0] = eps;
         z.storage = {{px}, {b_norms}, {pxl}};
         lg.push_back(z);
-        for (size_t i = ds.size() - lm_parts.size(); i < ds.size(); ++i) {
+        for (size_t i = lm_begin; i < lm_end; ++i) {
             lg.push_back(ds[i]);
             lg.back().storage[0] = {pxl};
         }
