@@ -16,6 +16,17 @@ layout(std430, binding = 7) readonly buffer WV { uvec4 wv[]; };
 const uint TPR = 32u;   // invocations per row
 const uint RPW = 8u;    // rows per workgroup
 shared float red[256];
+// The loops are written out where kwvk's SPIR-V -> WGSL translation would carry values through copies on every pass:
+// the dot product takes four strided steps per pass (FOR4, then one step at a time for the rest) and the 32-lane
+// reduction is five written-out levels (RED). Every sum keeps its order, so the results are the same bit for bit.
+// FOR4(j, first, n, step, BODY): for (uint j = first; j < n; j += step) BODY, four steps per pass.
+#define FOR4(j, first, n, step, BODY) { uint j##_ = first;                                                      \
+    for (; j##_ + 3u * (step) < (n); j##_ += 4u * (step)) {                                                     \
+        { uint j = j##_; BODY } { uint j = j##_ + (step); BODY } { uint j = j##_ + 2u * (step); BODY }         \
+        { uint j = j##_ + 3u * (step); BODY } }                                                                  \
+    for (; j##_ < (n); j##_ += (step)) { uint j = j##_; BODY } }
+#define RED(s) if (lane < s) red[t] += red[t + s]; barrier();
+#define REDUCE RED(16u) RED(8u) RED(4u) RED(2u) RED(1u)
 
 // matvec.comp's dot16
 float dot16(uvec4 q, uint xi) {
@@ -39,23 +50,16 @@ void main() {
     if (row < rows) {
         uint base = row * n16;
         if (job == 0u) {
-            for (uint j = lane; j < n16; j += TPR)
-                acc += dot16(wq[base + j], 4u * j);
+            FOR4(j, lane, n16, TPR, acc += dot16(wq[base + j], 4u * j);)
         } else if (job == 1u) {
-            for (uint j = lane; j < n16; j += TPR)
-                acc += dot16(wk[base + j], 4u * j);
+            FOR4(j, lane, n16, TPR, acc += dot16(wk[base + j], 4u * j);)
         } else {
-            for (uint j = lane; j < n16; j += TPR)
-                acc += dot16(wv[base + j], 4u * j);
+            FOR4(j, lane, n16, TPR, acc += dot16(wv[base + j], 4u * j);)
         }
     }
     red[t] = acc;
     barrier();
-    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
-        if (lane < s)
-            red[t] += red[t + s];
-        barrier();
-    }
+    REDUCE
     if (lane == 0u && row < rows)
         y[yoff + row] = sc[soff + row] * red[t];
 }
