@@ -13,6 +13,9 @@
 // only X goes through shared memory, 64 tokens x BK = 8 columns per step, as vec4 of 4 consecutive tokens of one
 // column (xs[c][token quad]): every lane of a group reads the same vec4 (a broadcast), 2 vec4 reads per column instead
 // of 8 scalar reads (before; Brave chunk replay, 512 tokens: 439 -> 419 ms, the same bits).
+// No branch on a row or token bound inside the column loop: rows past ROWS read the last row's weights and tokens past
+// the chunk's end the last token's X (those sums are never stored), so the loop carries only the sums: each value a
+// loop carries or a branch merges is a copy per pass in kwvk's SPIR-V -> WGSL translation.
 // Bits: each output is a sum from 0.0 over ascending columns of (the dequantized weight) * (the X value), then s * sum
 // (FMT 0) and put(), the same order as pf_mm_zp: the same results bit for bit.
 // Needs IN % 8 == 0. Shared memory: 8 x 16 vec4 = 2,048 bytes (WebGPU's default limit: 16 KiB).
@@ -55,16 +58,17 @@ void put(uint o, float v) {
 #define DECL_Q0(j)      float acc##j##_0 = 0.0, acc##j##_1 = 0.0, acc##j##_2 = 0.0, acc##j##_3 = 0.0;
 #define DECL_Q1(j)      float acc##j##_4 = 0.0, acc##j##_5 = 0.0, acc##j##_6 = 0.0, acc##j##_7 = 0.0;
 #define DECL_J(j)       DECL_Q0(j) DECL_Q1(j)
-#define ROW_J(j)        uint r##j = row0 + lane + 32u * uint(j); bool ok##j = r##j < ROWS;
+// rc<j>: the row the weights are read from, clamped to the last row (a row past ROWS sums real weights, never stored)
+#define ROW_J(j)        uint r##j = row0 + lane + 32u * uint(j); bool ok##j = r##j < ROWS; uint rc##j = min(r##j, ROWS - 1u);
 // FMT 0: the row's zero point, once (pf_mm_zp subtracts ZP_AT(SCALE_OFF + row) from every weight of the row)
-#define ZROW_J(j)       float z##j = ok##j ? ZP_AT(SCALE_OFF + r##j) : 0.0;
+#define ZROW_J(j)       float z##j = ZP_AT(SCALE_OFF + rc##j);
 // one step's words of row j: u8 2 words of 4, u4 1 word of 8 (+ the group's scale and zero point)
-#define W8(j, q)        (ok##j ? w[(r##j * IN + k0) / 4u + uint(q)] : 0u)
-#define W4(j, q)        (ok##j ? w[(r##j * IN + k0) / 8u + uint(q)] : 0u)
+#define W8(j, q)        w[(rc##j * IN + k0) / 4u + uint(q)]
+#define W4(j, q)        w[(rc##j * IN + k0) / 8u + uint(q)]
 #define LW8_J(j)        uint a##j##0 = W8(j, 0), a##j##1 = W8(j, 1);
 #define LW4_J(j)        uint a##j##0 = W4(j, 0); \
-                        uint si##j = SCALE_OFF + r##j * (IN / FMT) + k0 / FMT; \
-                        float s##j = ok##j ? sc[si##j] : 0.0, z##j = ok##j ? ZP_AT(si##j) : 0.0;
+                        uint si##j = SCALE_OFF + rc##j * (IN / FMT) + k0 / FMT; \
+                        float s##j = sc[si##j], z##j = ZP_AT(si##j);
 // column c of the step, row j (exactly pf_mm_zpr's expressions)
 #define DQ8_0(j) float wv##j = float(bitfieldExtract(a##j##0, 0, 8)) - z##j;
 #define DQ8_1(j) float wv##j = float(bitfieldExtract(a##j##0, 8, 8)) - z##j;
@@ -97,9 +101,10 @@ void put(uint o, float v) {
 #define STORE_J(j)      if (ok##j) { float s = FMT == 0u ? sc[SCALE_OFF + r##j] : 1.0; PUT_J(j) }
 
 // X tile of the step: BN / 4 token quads x 2 column quads; item i reads the 4 tokens' vec4 of its column quad and
-// stores them transposed (one vec4 = one column of the 4 tokens); zeros past the chunk's tokens
+// stores them transposed (one vec4 = one column of the 4 tokens); a token past the chunk's end reads the last token's
+// row (its sums are never stored; cnt >= 1 here)
 vec4 xrow(uint tok, uint k0, uint cq, uint cnt) {
-    return tok < cnt ? x[(tok * IN + k0) / 4u + cq] : vec4(0.0);
+    return x[(min(tok, cnt - 1u) * IN + k0) / 4u + cq];
 }
 void load_x(uint t, uint tok0, uint cnt, uint k0) {
     if (t < BN / 2u) {
