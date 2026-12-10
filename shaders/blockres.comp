@@ -9,17 +9,23 @@
 // Block states at BS_OFF + n * H of their buffer, the partial state at P_OFF of its buffer, the queries [NQ][H] at
 // Q_OFF of the constants buffer (attention_input: 1 query on sliding layers, 3 on full layers; mlp_input and
 // final_input: 1; message_input: query[loop_layer] = 4 queries), out[q] at O_OFF + q * H.
-// NB + 1 <= 5 rows (NB <= 4), NQ <= 4. out must not overlap the block states or the partial state.
+// NB + 1 <= 5 rows (NB <= 4), 1 <= NQ <= 4. out must not overlap the block states or the partial state.
 // One workgroup: sums of squares and raw dot products in one pass, then one tree reduction each (pairs t, t + s for
 // s = 128 .. 1), run in batches: up to BK values share each level's barrier and its additions are spread over all 256
 // invocations. Each value keeps its own pairs and order, so the sums are the same bit for bit as reducing one value at
 // a time; but a decode token's 120 calls wait at up to 18 barriers each instead of up to 225 (one 9-barrier tree per
 // value): 27.2 -> 25.6 ms per decode step in Brave (M4 Max, kernels.html replay of the real program at pos 400).
 // No private arrays: every per-row / per-query value is its own variable (ss0 .. ss4, dt00 .. dt34, ...), and every
-// loop over rows or queries is written out by the FOR_* macros below with `n < N` / `q < NQ` guards. A private array
-// indexed by a runtime loop lands in slow memory on Metal (WebGPU through kwvk): this kernel took 4.19 ms per decode
-// token with arrays, 2.82 ms without (Brave, M4 Max). Each value keeps its summation order, so the results are the
-// same bit for bit.
+// loop over rows or queries is written out by the FOR_* macros below (with `n < N` / `q < NQ` guards where needed).
+// A private array indexed by a runtime loop lands in slow memory on Metal (WebGPU through kwvk): this kernel took
+// 4.19 ms per decode token with arrays, 2.82 ms without (Brave, M4 Max). Each value keeps its summation order, so the
+// results are the same bit for bit.
+// The column loops carry few copies: kwvk's SPIR-V -> WGSL translation carries a loop's values through copies on every
+// pass, and every guarded sum adds a copy where its branch merges. So pass 1 takes three columns per pass (FOR3:
+// columns i, i + 256, i + 512, then one at a time for the rest; Inkling-2-Mini's H = 2304 is 9 columns per invocation)
+// and reads and sums every row and query unguarded: a row n >= N reads the partial state again and a query q >= NQ
+// reads query NQ - 1 (both in the bound ranges), and their sums are never used. Pass 2 reads every row the same way
+// (only rows n < N are summed). The used sums keep their order, so the results are the same bit for bit.
 // -DPF (blockres_pf, a prefill chunk): workgroup tok < st.n does token tok. The block states are [NB][T][H] rows:
 // block n of token tok at BS_OFF + n * BS_NS + tok * TS; the partial state at P_OFF + tok * TS; out[q] at
 // O_OFF + q * O_QS + tok * TS (O_QS = T * H gives [NQ][T][H]). ROW = 1 (the prefill logits program): one workgroup
@@ -83,10 +89,16 @@ float row_at(uint n, uint i) {
 #define DECL_ROW(n)   float ss##n = 0.0, rn##n = 0.0, xv##n;
 #define DECL_QN(q, n) float dt##q##n = 0.0, a##q##n = 0.0;
 #define DECL_Q(q)     FOR_ROWS_OF(DECL_QN, q)
-// pass 1, column i: sums of squares and the raw dot products with every query
-#define SQ_ROW(n)     if (uint(n) < N) { xv##n = ROW_AT(uint(n), i); ss##n += xv##n * xv##n; }
-#define DOT_QN(q, n)  if (uint(n) < N) dt##q##n += qv * xv##n;
-#define DOT_Q(q)      if (uint(q) < NQ) { float qv = cn[Q_OFF + uint(q) * H + i]; FOR_ROWS_OF(DOT_QN, q) }
+// pass 1, column i: sums of squares and the raw dot products with every query (unguarded: see above)
+#define SQ_ROW(n)     xv##n = ROW_AT(uint(n), i); ss##n += xv##n * xv##n;
+#define DOT_QN(q, n)  dt##q##n += qv * xv##n;
+#define DOT_Q(q)      { float qv = cn[Q_OFF + min(uint(q), NQ - 1u) * H + i]; FOR_ROWS_OF(DOT_QN, q) }
+#define COLUMN        FOR_ROWS(SQ_ROW) FOR_QUERIES(DOT_Q)
+// FOR3(BODY): for (uint i = t; i < H; i += 256u) BODY, three columns per pass
+#define FOR3(BODY)    { uint i_ = t;                                                                              \
+                        for (; i_ + 512u < H; i_ += 768u) {                                                       \
+                            { uint i = i_; BODY } { uint i = i_ + 256u; BODY } { uint i = i_ + 512u; BODY } }     \
+                        for (; i_ < H; i_ += 256u) { uint i = i_; BODY } }
 // the reductions: every invocation's value of slot sl (row n: sl = n; (q, n): sl = N + q * N + n) into the batch
 // kb .. kb + cnt - 1 that holds it; then 1 / rms per row and the logits from the reduced sums
 #define BW_ROW(n)     if (uint(n) < N && uint(n) >= kb && uint(n) < kb + cnt) rb[(uint(n) - kb) * 256u + t] = ss##n;
@@ -103,7 +115,7 @@ float row_at(uint n, uint i) {
 #define SOFTMAX_Q(q)  if (uint(q) < NQ) { float m = a##q##0; FOR_ROWS_OF(MAX_QN, q) float sum = 0.0; \
                                        FOR_ROWS_OF(EXP_QN, q) FOR_ROWS_OF(PR_QN, q) }
 // pass 2, column i: out[q] = sum_n p[q][n] * s_n
-#define LOAD_ROW(n)   if (uint(n) < N) xv##n = ROW_AT(uint(n), i);
+#define LOAD_ROW(n)   xv##n = ROW_AT(uint(n), i);
 #define OUT_QN(q, n)  if (uint(n) < N) acc += pr_s[uint(q) * MAXN + uint(n)] * xv##n;
 #define OUT_Q(q)      if (uint(q) < NQ) { float acc = 0.0; FOR_ROWS_OF(OUT_QN, q) o[O_BASE + uint(q) * O_QS + i] = acc; }
 
@@ -133,10 +145,7 @@ void main() {
     uint N = NB + 1u;
     FOR_ROWS(DECL_ROW)
     FOR_QUERIES(DECL_Q)
-    for (uint i = t; i < H; i += 256u) {
-        FOR_ROWS(SQ_ROW)
-        FOR_QUERIES(DOT_Q)
-    }
+    FOR3(COLUMN)
     uint K = N + NQ * N;   // values to reduce (uniform)
     for (uint kb = 0u; kb < K; kb += BK) {
         uint cnt = min(BK, K - kb);
