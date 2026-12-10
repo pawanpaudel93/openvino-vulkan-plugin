@@ -17,6 +17,12 @@
 // (pi - key < WIN; WIN 0 = all of [0, pi]), and the per-token, per-head sink logit joining the softmax with a zero
 // value (row stats start at m = sink[i][h], l = 1, which also keeps a fully masked tile finite). RING 0 only: K/V of
 // position `key` live in slot key. A workgroup starts at its first query's window edge, aligned down to BK.
+//
+// The inner loops are written out (macros X4 .. X64, no loop) at head_dim 128 (Qwen3, Inkling) and 256 (Qwen3.5): the
+// q.k dot product (HD/2 steps), the softmax's max and exp-sum over a tile (BK steps) and a full tile's value
+// accumulation (BK steps). kwvk's SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm
+// that held the kernel at ~2.5 of ~4.3 TFLOP/s). Other head sizes, and a block's last, partial tile, keep the loops.
+// Every sum keeps its order (ascending), so the results are the same bit for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };     // [chunk][NH*HD] (normed, roped)
@@ -34,6 +40,10 @@ layout(std430, binding = 7) readonly buffer SINK { float sink[]; };  // [chunk][
 #define REL   p.u1.z
 #endif
 const float NEG = -1e30;
+// X<n>(S, a): step macro S at a, a + 1, ..., a + n - 1 (uint), in that order
+#define X4(S, a) S((a)) S(((a) + 1u)) S(((a) + 2u)) S(((a) + 3u))
+#define X16(S, a) X4(S, (a)) X4(S, (a) + 4u) X4(S, (a) + 8u) X4(S, (a) + 12u)
+#define X64(S, a) X16(S, (a)) X16(S, (a) + 16u) X16(S, (a) + 32u) X16(S, (a) + 48u)
 shared float qs[2048];
 shared float ps[256];
 shared float fs[256];
@@ -85,9 +95,14 @@ void main() {
 #endif
             uint kb = (key * NKV + kvh) * half_hd, qb = i * HD;
             float d = 0.0;
-            for (uint jj = 0u; jj < half_hd; ++jj) {
-                vec2 kk = unpackHalf2x16(kc[kb + jj]);
-                d += qs[qb + 2u * jj] * kk.x + qs[qb + 2u * jj + 1u] * kk.y;
+#define DOT(jj) { vec2 kk = unpackHalf2x16(kc[kb + jj]); d += qs[qb + 2u * jj] * kk.x + qs[qb + 2u * jj + 1u] * kk.y; }
+            if (HD == 128u) {
+                X64(DOT, 0u)
+            } else if (HD == 256u) {
+                X64(DOT, 0u) X64(DOT, 64u)
+            } else {
+                for (uint jj = 0u; jj < half_hd; ++jj)
+                    DOT(jj)
             }
 #ifdef INK
             uint dist = lim - key;
@@ -99,16 +114,29 @@ void main() {
         ps[t] = s;
         barrier();
         if (t < BQ) {
+            uint rb = t * BK;
             float mx = NEG;
-            for (uint jj = 0u; jj < BK; ++jj)
-                mx = max(mx, ps[t * BK + jj]);
+#define MAX1(jj) mx = max(mx, ps[rb + jj]);
+            if (BK == 16u) {
+                X16(MAX1, 0u)
+            } else if (BK == 32u) {
+                X16(MAX1, 0u) X16(MAX1, 16u)
+            } else {
+                for (uint jj = 0u; jj < BK; ++jj)
+                    MAX1(jj)
+            }
             float nm = max(m, mx);   // finite from the first tile on: slot 0 is valid for every row
             float f = exp(m - nm);   // 0 on the first tile (m = -1e30): l and acc are 0 then
             float sum = 0.0;
-            for (uint jj = 0u; jj < BK; ++jj) {
-                float pv = exp(ps[t * BK + jj] - nm);  // masked scores give exp(-1e30 - nm) = 0
-                ps[t * BK + jj] = pv;
-                sum += pv;
+            // masked scores give exp(-1e30 - nm) = 0
+#define EXP1(jj) { float pv = exp(ps[rb + jj] - nm); ps[rb + jj] = pv; sum += pv; }
+            if (BK == 16u) {
+                X16(EXP1, 0u)
+            } else if (BK == 32u) {
+                X16(EXP1, 0u) X16(EXP1, 16u)
+            } else {
+                for (uint jj = 0u; jj < BK; ++jj)
+                    EXP1(jj)
             }
             l = l * f + sum;
             m = nm;
@@ -121,13 +149,21 @@ void main() {
         acc2 *= f;
         acc3 *= f;
         uint n = min(BK, kend + 1u - k0);  // keys past the block's last slot are never read
-        for (uint jj = 0u; jj < n; ++jj) {
-            float pv = ps[i * BK + jj];
-            uvec4 vv = vc[((k0 + jj) * NKV + kvh) * (half_hd / 4u) + j];
-            acc0 += pv * unpackHalf2x16(vv.x);
-            acc1 += pv * unpackHalf2x16(vv.y);
-            acc2 += pv * unpackHalf2x16(vv.z);
-            acc3 += pv * unpackHalf2x16(vv.w);
+#define VAL1(jj) {                                                    \
+            float pv = ps[i * BK + jj];                               \
+            uvec4 vv = vc[((k0 + jj) * NKV + kvh) * (half_hd / 4u) + j]; \
+            acc0 += pv * unpackHalf2x16(vv.x);                        \
+            acc1 += pv * unpackHalf2x16(vv.y);                        \
+            acc2 += pv * unpackHalf2x16(vv.z);                        \
+            acc3 += pv * unpackHalf2x16(vv.w);                        \
+        }
+        if (n == 16u && BK == 16u) {
+            X16(VAL1, 0u)
+        } else if (n == 32u && BK == 32u) {
+            X16(VAL1, 0u) X16(VAL1, 16u)
+        } else {
+            for (uint jj = 0u; jj < n; ++jj)
+                VAL1(jj)
         }
         barrier();  // ps and fs are rewritten by the next tile
     }
