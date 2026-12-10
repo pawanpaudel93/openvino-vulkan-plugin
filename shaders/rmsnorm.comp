@@ -12,6 +12,17 @@ layout(std430, binding = 4) writeonly buffer Y { float y[]; };
 #define W_OFF p.u0.y
 #define EPS   p.f0.x
 shared float red[256];
+// The loops that carry sums are written out, as kwvk's SPIR-V -> WGSL translation would carry them through copies on
+// every pass: the sum of squares takes four strided steps per pass (FOR4, then one step at a time for the rest) and the
+// reduction is eight written-out levels (RED). Every sum keeps its order, so the results are the same bit for bit.
+// FOR4(j, first, n, step, BODY): for (uint j = first; j < n; j += step) BODY, four steps per pass.
+#define FOR4(j, first, n, step, BODY) { uint j##_ = first;                                                      \
+    for (; j##_ + 3u * (step) < (n); j##_ += 4u * (step)) {                                                     \
+        { uint j = j##_; BODY } { uint j = j##_ + (step); BODY } { uint j = j##_ + 2u * (step); BODY }         \
+        { uint j = j##_ + 3u * (step); BODY } }                                                                  \
+    for (; j##_ < (n); j##_ += (step)) { uint j = j##_; BODY } }
+#define RED(s) if (t < s) red[t] += red[t + s]; barrier();
+#define REDUCE RED(128u) RED(64u) RED(32u) RED(16u) RED(8u) RED(4u) RED(2u) RED(1u)
 #ifdef MULTI
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -20,15 +31,10 @@ void main() {
         return;
     uint xo = p.u1.x + j * p.u1.y, yo = p.u1.z + j * p.u1.w, wo = p.u2[j];
     float acc = 0.0;
-    for (uint i = t; i < LEN; i += 256u)
-        acc += x[xo + i] * x[xo + i];
+    FOR4(i, t, LEN, 256u, acc += x[xo + i] * x[xo + i];)
     red[t] = acc;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (t < s)
-            red[t] += red[t + s];
-        barrier();
-    }
+    REDUCE
     float r = 1.0 / sqrt(red[0] / float(LEN) + EPS);
     for (uint i = t; i < LEN; i += 256u)
         y[yo + i] = x[xo + i] * r * nw[wo + i];
@@ -37,15 +43,10 @@ void main() {
 void main() {
     uint t = gl_LocalInvocationID.x;
     float acc = 0.0;
-    for (uint i = t; i < LEN; i += 256u)
-        acc += x[i] * x[i];
+    FOR4(i, t, LEN, 256u, acc += x[i] * x[i];)
     red[t] = acc;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (t < s)
-            red[t] += red[t + s];
-        barrier();
-    }
+    REDUCE
     float r = 1.0 / sqrt(red[0] / float(LEN) + EPS);
     for (uint i = t; i < LEN; i += 256u)
         y[i] = x[i] * r * nw[W_OFF + i];
