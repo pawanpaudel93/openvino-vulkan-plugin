@@ -15,6 +15,12 @@
 // the cache, and every workgroup uses its own copy of the position's (f16-rounded) K/V instead of reading that slot,
 // so no workgroup waits for another's store. Params as attn plus u1 = (q norm offset, k norm offset, ROT, K_AT),
 // u2.x = V_AT, f0.y = the norm eps.
+//
+// The inner loops are written out (macros X4 .. X64, no loop): the 8-step tree reductions always, and at head_dim 128
+// (Qwen3, Inkling) and 256 (Qwen3.5) the q.k dot product and a full 256-key chunk's value accumulation. kwvk's
+// SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm that held the kernel at ~2.5 of
+// ~4.3 TFLOP/s). Other head sizes, and the last, partial chunk, keep the loops. Every sum keeps its order, so the
+// results are the same bit for bit.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 #ifdef ROPE
@@ -44,6 +50,14 @@ layout(std430, binding = 7) readonly buffer SINK { float sink[]; };  // [NH]
 #define RING  p.u1.w
 #endif
 const float NEG = -1e30;
+// X<n>(S, a): step macro S at a, a + 1, ..., a + n - 1 (uint), in that order
+#define X4(S, a) S((a)) S(((a) + 1u)) S(((a) + 2u)) S(((a) + 3u))
+#define X8(S, a) X4(S, (a)) X4(S, (a) + 4u)
+#define X16(S, a) X4(S, (a)) X4(S, (a) + 4u) X4(S, (a) + 8u) X4(S, (a) + 12u)
+#define X64(S, a) X16(S, (a)) X16(S, (a) + 16u) X16(S, (a) + 32u) X16(S, (a) + 48u)
+// a tree reduction's step at width 128 >> k: red[t] = OP(red[t], red[t + w]), then a barrier (as the loop did)
+#define TREE_SUM(k) { uint s = 128u >> (k); if (t < s) red[t] += red[t + s]; barrier(); }
+#define TREE_MAX(k) { uint w = 128u >> (k); if (t < w) red[t] = max(red[t], red[t + w]); barrier(); }
 shared float qs[256];
 shared float ps[256];
 shared float red[256];
@@ -58,11 +72,7 @@ void norm_rope(uint t, float val, uint nw_off) {
     uint HDv = p.u0.x;
     red[t] = val * val;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (t < s)
-            red[t] += red[t + s];
-        barrier();
-    }
+    X8(TREE_SUM, 0u)  // s = 128, 64, ..., 1
     float r = 1.0 / sqrt(red[0] / float(HDv) + p.f0.y);
     if (t < HDv)
         sv[t] = val * r * nw[nw_off + t];
@@ -140,19 +150,33 @@ void main() {
             float d = 0.0;
 #ifdef ROPE
             // the same products and sums in the same order as below, 4 uints (8 halves) per load
-            for (uint j4 = 0u; j4 < half_hd / 4u; ++j4) {
-                uvec4 w = key == st.pos ? uvec4(kcur[4u * j4], kcur[4u * j4 + 1u], kcur[4u * j4 + 2u], kcur[4u * j4 + 3u])
-                                        : kc4[base / 4u + j4];
-                for (uint c = 0u; c < 4u; ++c) {
-                    uint j = 4u * j4 + c;
-                    vec2 kk = unpackHalf2x16(w[c]);
-                    d += qs[2u * j] * kk.x + qs[2u * j + 1u] * kk.y;
-                }
+#define DOT4(j4) {                                                                                                  \
+                uvec4 w = key == st.pos ? uvec4(kcur[4u * j4], kcur[4u * j4 + 1u], kcur[4u * j4 + 2u], kcur[4u * j4 + 3u]) \
+                                        : kc4[base / 4u + j4];                                                      \
+                vec2 k0 = unpackHalf2x16(w.x), k1 = unpackHalf2x16(w.y);                                            \
+                vec2 k2 = unpackHalf2x16(w.z), k3 = unpackHalf2x16(w.w);                                            \
+                d += qs[8u * j4] * k0.x + qs[8u * j4 + 1u] * k0.y;                                                  \
+                d += qs[8u * j4 + 2u] * k1.x + qs[8u * j4 + 3u] * k1.y;                                             \
+                d += qs[8u * j4 + 4u] * k2.x + qs[8u * j4 + 5u] * k2.y;                                             \
+                d += qs[8u * j4 + 6u] * k3.x + qs[8u * j4 + 7u] * k3.y;                                             \
+            }
+            if (HD == 128u) {
+                X16(DOT4, 0u)
+            } else if (HD == 256u) {
+                X16(DOT4, 0u) X16(DOT4, 16u)
+            } else {
+                for (uint j4 = 0u; j4 < half_hd / 4u; ++j4)
+                    DOT4(j4)
             }
 #else
-            for (uint j = 0u; j < half_hd; ++j) {
-                vec2 kk = unpackHalf2x16(kc[base + j]);
-                d += qs[2u * j] * kk.x + qs[2u * j + 1u] * kk.y;
+#define DOT(j) { vec2 kk = unpackHalf2x16(kc[base + j]); d += qs[2u * j] * kk.x + qs[2u * j + 1u] * kk.y; }
+            if (HD == 128u) {
+                X64(DOT, 0u)
+            } else if (HD == 256u) {
+                X64(DOT, 0u) X64(DOT, 64u)
+            } else {
+                for (uint j = 0u; j < half_hd; ++j)
+                    DOT(j)
             }
 #endif
 #ifdef INK
@@ -163,11 +187,7 @@ void main() {
         }
         red[t] = s;
         barrier();
-        for (uint w = 128u; w > 0u; w >>= 1u) {
-            if (t < w)
-                red[t] = max(red[t], red[t + w]);
-            barrier();
-        }
+        X8(TREE_MAX, 0u)  // w = 128, 64, ..., 1
         float nM = max(M, red[0]);
         float f = exp(M - nM);   // 0 on the first chunk (M = -1e30), harmless: acc and S are 0 then (INK: M = sink)
         acc *= f;
@@ -176,20 +196,47 @@ void main() {
         ps[t] = key < L ? exp(s - nM) : 0.0;
         barrier();
         uint n = min(256u, L - t0);
-        if (grp < G) {
-            for (uint i = grp; i < n; i += G) {
-                float pv = ps[i];
-                S += pv;
+        // VSTEP(i): key t0 + i into this lane's S and acc
 #ifdef INK
-                uint vpos = lo + t0 + i;
-                acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]);
+#define VSTEP(i) {                                                                                       \
+                float pv = ps[i];                                                                      \
+                S += pv;                                                                               \
+                uint vpos = lo + t0 + i;                                                               \
+                acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]); \
+            }
 #elif defined(ROPE)
-                uint vk = t0 + i;
-                uvec2 w = vk == st.pos ? uvec2(vcur[2u * pr], vcur[2u * pr + 1u]) : vc2[(vk * NKV + kvh) * (half_hd / 2u) + pr];
-                acc += pv * vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
+#define VSTEP(i) {                                                                                       \
+                float pv = ps[i];                                                                      \
+                S += pv;                                                                               \
+                uint vk = t0 + i;                                                                      \
+                uvec2 w = vk == st.pos ? uvec2(vcur[2u * pr], vcur[2u * pr + 1u]) : vc2[(vk * NKV + kvh) * (half_hd / 2u) + pr]; \
+                acc += pv * vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));                            \
+            }
 #else
-                acc += pv * unpackHalf2x16(vc[((t0 + i) * NKV + kvh) * half_hd + pr]);
+#define VSTEP(i) {                                                                                       \
+                float pv = ps[i];                                                                      \
+                S += pv;                                                                               \
+                acc += pv * unpackHalf2x16(vc[((t0 + i) * NKV + kvh) * half_hd + pr]);                 \
+            }
 #endif
+        // a full chunk's key grp + k * G for k = 0, 1, ... (the loop's order), written out where G is known
+#define VK(k) VSTEP((grp + (k) * G))
+        if (grp < G) {
+            if (n == 256u && HD == 128u) {
+#ifdef ROPE
+                X16(VK, 0u) X16(VK, 16u)                        // G = 8: 32 keys per lane
+#else
+                X64(VK, 0u)                                     // G = 4: 64 keys per lane
+#endif
+            } else if (n == 256u && HD == 256u) {
+#ifdef ROPE
+                X64(VK, 0u)                                     // G = 4
+#else
+                X64(VK, 0u) X64(VK, 64u)                        // G = 2
+#endif
+            } else {
+                for (uint i = grp; i < n; i += G)
+                    VSTEP(i)
             }
         }
         barrier();   // ps and red are rewritten by the next chunk
