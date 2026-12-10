@@ -59,7 +59,8 @@ void put(uint o, float v) {
 #define DECL_Q1(j)      float acc##j##_4 = 0.0, acc##j##_5 = 0.0, acc##j##_6 = 0.0, acc##j##_7 = 0.0;
 #define DECL_J(j)       DECL_Q0(j) DECL_Q1(j)
 // rc<j>: the row the weights are read from, clamped to the last row (a row past ROWS sums real weights, never stored)
-#define ROW_J(j)        uint r##j = row0 + lane + 32u * uint(j); bool ok##j = r##j < ROWS; uint rc##j = min(r##j, ROWS - 1u);
+#define ROW_J(j)        uint r##j = row0 + lane + 32u * uint(j); bool ok##j = r##j < ROWS; \
+                        uint rc##j = min(r##j, ROWS - 1u);
 // FMT 0: the row's zero point, once (pf_mm_zp subtracts ZP_AT(SCALE_OFF + row) from every weight of the row)
 #define ZROW_J(j)       float z##j = ZP_AT(SCALE_OFF + rc##j);
 // one step's words of row j: u8 2 words of 4, u4 1 word of 8 (+ the group's scale and zero point)

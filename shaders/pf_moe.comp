@@ -122,7 +122,8 @@ void load_x(uint t, uint b, uint k0, uint tok0, uint cnt, uint base) {
 #define FOR_JQB(X, q, b) X(0, q, b) X(1, q, b)
 // row j of the lane: r<j> = rb + 32 j, live when < ROWS; its weights are read from global row gr<j> of expert e,
 // clamped to the expert's last row (a row past ROWS computes sums from real weights that are never stored)
-#define ROW_J(j)        uint r##j = rb + 32u * uint(j); bool ok##j = r##j < ROWS; uint gr##j = erow + min(r##j, ROWS - 1u);
+#define ROW_J(j)        uint r##j = rb + 32u * uint(j); bool ok##j = r##j < ROWS; \
+                        uint gr##j = erow + min(r##j, ROWS - 1u);
 // the NT sums of row j: acc<j>_<t>
 #define DECL_Q0(j)      float acc##j##_0 = 0.0, acc##j##_1 = 0.0, acc##j##_2 = 0.0, acc##j##_3 = 0.0;
 #define DECL_Q1(j)      float acc##j##_4 = 0.0, acc##j##_5 = 0.0, acc##j##_6 = 0.0, acc##j##_7 = 0.0;
