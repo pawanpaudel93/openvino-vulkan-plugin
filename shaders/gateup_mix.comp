@@ -29,6 +29,17 @@ const uint TPR = 32u;
 const uint RPW = 8u;
 shared float redg[256];
 shared float redu[256];
+// The loops are written out where kwvk's SPIR-V -> WGSL translation would carry values through copies on every pass:
+// the dot product takes four strided steps per pass (FOR4, then one step at a time for the rest) and the 32-lane
+// reduction is five written-out levels (RED). Every sum keeps its order, so the results are the same bit for bit.
+// FOR4(j, first, n, step, BODY): for (uint j = first; j < n; j += step) BODY, four steps per pass.
+#define FOR4(j, first, n, step, BODY) { uint j##_ = first;                                                      \
+    for (; j##_ + 3u * (step) < (n); j##_ += 4u * (step)) {                                                     \
+        { uint j = j##_; BODY } { uint j = j##_ + (step); BODY } { uint j = j##_ + 2u * (step); BODY }         \
+        { uint j = j##_ + 3u * (step); BODY } }                                                                  \
+    for (; j##_ < (n); j##_ += (step)) { uint j = j##_; BODY } }
+#define RED(s) if (lane < s) { redg[t] += redg[t + s]; redu[t] += redu[t + s]; } barrier();
+#define REDUCE RED(16u) RED(8u) RED(4u) RED(2u) RED(1u)
 
 float dot16(uvec4 q, uint xi) {
     return dot(unpack_i8x4(q.x), x[xi]) + dot(unpack_i8x4(q.y), x[xi + 1u]) +
@@ -60,12 +71,10 @@ float dot32z(uvec4 q, uint xi, vec4 z) {
     } else if (FMT == 0u) {                                                              \
         uint n16 = IN / 16u, base = row * n16;                                           \
         vec4 z = vec4(ZP_AT(SOFF + row));                                                \
-        for (uint j = lane; j < n16; j += TPR)                                           \
-            ACC += dot16z(W[base + j], 4u * j, z);                                       \
+        FOR4(j, lane, n16, TPR, ACC += dot16z(W[base + j], 4u * j, z);)                            \
     } else {                                                                             \
         uint n32 = IN / 32u, per = FMT / 32u, base = row * n32, sb = SOFF + row * (IN / FMT); \
-        for (uint j = lane; j < n32; j += TPR)                                           \
-            ACC += dot32z(W[base + j], 8u * j, vec4(ZP_AT(sb + j / per))) * sc[sb + j / per]; \
+        FOR4(j, lane, n32, TPR, ACC += dot32z(W[base + j], 8u * j, vec4(ZP_AT(sb + j / per))) * sc[sb + j / per];) \
     }
 #endif
 
@@ -73,12 +82,10 @@ float dot32z(uvec4 q, uint xi, vec4 z) {
 #define ROW_DOT(W, FMT, SOFF, ACC)                                                       \
     if (FMT == 0u) {                                                                     \
         uint n16 = IN / 16u, base = row * n16;                                           \
-        for (uint j = lane; j < n16; j += TPR)                                           \
-            ACC += dot16(W[base + j], 4u * j);                                           \
+        FOR4(j, lane, n16, TPR, ACC += dot16(W[base + j], 4u * j);)                                \
     } else {                                                                             \
         uint n32 = IN / 32u, per = FMT / 32u, base = row * n32, sb = SOFF + row * (IN / FMT); \
-        for (uint j = lane; j < n32; j += TPR)                                           \
-            ACC += dot32(W[base + j], 8u * j) * sc[sb + j / per];                        \
+        FOR4(j, lane, n32, TPR, ACC += dot32(W[base + j], 8u * j) * sc[sb + j / per];)             \
     }
 
 void main() {
@@ -98,13 +105,7 @@ void main() {
     redg[t] = ag;
     redu[t] = au;
     barrier();
-    for (uint s = TPR / 2u; s > 0u; s >>= 1u) {
-        if (lane < s) {
-            redg[t] += redg[t + s];
-            redu[t] += redu[t + s];
-        }
-        barrier();
-    }
+    REDUCE
     if (lane == 0u && row < ROWS) {
         float g = (FMT_G == 0u ? sc[SOFF_G + row] : 1.0) * redg[t];
         float u = (FMT_U == 0u ? sc[SOFF_U + row] : 1.0) * redu[t];
