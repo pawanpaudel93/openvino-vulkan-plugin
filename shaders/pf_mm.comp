@@ -10,6 +10,9 @@
 // over them are written out by the FOR_J / FOR_I macros. A private array indexed in a loop lands in slow memory on Metal
 // (WebGPU through kwvk): this kernel's 256-token chunk took 29.4 ms with the array, 4.5 ms without (dense layers, Brave,
 // M4 Max). Each sum keeps its order (ascending columns), so the results are the same bit for bit.
+// The 16-column step is written out too (STEP_K, no loop): kwvk's SPIR-V -> WGSL translation carries a loop's 16 sums
+// through copies on every pass, and that ran the kernel at ~2.5 TFLOP/s; written out, ~4.3 (Qwen3-8B int4 chunk of
+// 256 tokens at position 0, every pf_mm of the chunk: 1547 -> 874 ms, the same bits; Brave, M4 Max, kernel replay).
 // MODE 0: store; 1: add (fused residual add); 2: Y = swish(Y) * v (SwiGLU: the gate's output is already in Y).
 // -DZP (pf_mm_zp): u8 / u4 weights with a zero point per scale slot, subtracted as the tile is loaded.
 #include "common.glsl"
@@ -115,11 +118,9 @@ void main() {
             ws[q * 8u + 7u][r] = hi.w;
         }
         barrier();
-        for (uint k = 0u; k < BK; ++k) {
-            FOR_J(LOAD_A)
-            FOR_I(LOAD_B)
-            FOR_J(FMA_J)
-        }
+#define STEP_K(kk) { const uint k = uint(kk); FOR_J(LOAD_A) FOR_I(LOAD_B) FOR_J(FMA_J) }
+        STEP_K(0) STEP_K(1) STEP_K(2) STEP_K(3) STEP_K(4) STEP_K(5) STEP_K(6) STEP_K(7)
+        STEP_K(8) STEP_K(9) STEP_K(10) STEP_K(11) STEP_K(12) STEP_K(13) STEP_K(14) STEP_K(15)
         barrier();  // the tiles are overwritten by the next step
     }
     FOR_J(STORE_J)
