@@ -17,10 +17,14 @@
 // u2.x = V_AT, f0.y = the norm eps.
 //
 // The inner loops are written out (macros X4 .. X64, no loop): the 8-step tree reductions always, and at head_dim 128
-// (Qwen3, Inkling) and 256 (Qwen3.5) the q.k dot product and a full 256-key chunk's value accumulation. kwvk's
+// (Qwen3, Inkling) and 256 (Qwen3.5) the q.k dot product, and in 16-step chunks a full 256-key chunk's value
+// accumulation. kwvk's
 // SPIR-V -> WGSL translation copies every value a loop carries on each pass (in pf_mm that held the kernel at ~2.5 of
 // ~4.3 TFLOP/s). Other head sizes, and the last, partial chunk, keep the loops. Every sum keeps its order, so the
 // results are the same bit for bit.
+// A running sum that is scaled (or starts) before its steps (the value accumulation's acc and S) stays in a loop over 16-step chunks, never written out whole:
+// without the loop's boundary, a compiler that fuses a multiply into the next add (Mesa's NIR) fuses the scaling
+// multiply into the first step instead of that step's product, and the bits change.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 #ifdef ROPE
@@ -219,21 +223,14 @@ void main() {
                 acc += pv * unpackHalf2x16(vc[((t0 + i) * NKV + kvh) * half_hd + pr]);                 \
             }
 #endif
-        // a full chunk's key grp + k * G for k = 0, 1, ... (the loop's order), written out where G is known
-#define VK(k) VSTEP((grp + (k) * G))
+        // a full chunk: key grp + k * G for k = 0 .. 256 / G - 1 (the loop's order), 16 per pass of a loop (see the note
+        // at the top) when 256 / G is a multiple of 16 (G = 4 or 2 at head_dim 128 or 256; ROPE: 8 or 4)
+#define VK(k) VSTEP((grp + (c0 + k) * G))
         if (grp < G) {
-            if (n == 256u && HD == 128u) {
-#ifdef ROPE
-                X16(VK, 0u) X16(VK, 16u)                        // G = 8: 32 keys per lane
-#else
-                X64(VK, 0u)                                     // G = 4: 64 keys per lane
-#endif
-            } else if (n == 256u && HD == 256u) {
-#ifdef ROPE
-                X64(VK, 0u)                                     // G = 4
-#else
-                X64(VK, 0u) X64(VK, 64u)                        // G = 2
-#endif
+            if (n == 256u && 256u % (16u * G) == 0u) {
+                for (uint c0 = 0u; c0 < n / G; c0 += 16u) {
+                    X16(VK, 0u)
+                }
             } else {
                 for (uint i = grp; i < n; i += G)
                     VSTEP(i)
