@@ -17,6 +17,8 @@
 // scales or zero points; bindings 2 X, 3 W, 4 Y.
 // Tiles: BM = 16 TM rows x BN = 16 TN tokens per workgroup, BK = 16 columns per step through shared memory; 256
 // invocations as 16 x 16, each owning TM rows x TN tokens in scalars (acc00 .. : no private arrays, see pf_mm.comp).
+// The 16-column step is written out (STEP_K, no loop), as in pf_mm.comp: kwvk's SPIR-V -> WGSL translation carries a
+// loop's sums through copies on every pass. Each sum keeps its order (ascending columns): the same bits.
 // Grid (one linear index, wg_index()): idx = (token tile * NSPLIT + slice) * n_rt + row tile, n_rt = ceil(ROWS / BM);
 // the host dispatches ceil(T / BN) * NSPLIT * n_rt workgroups for a chunk buffer of T rows, and token tiles at or past
 // st.n return at once (uniform). Requirements: IN % 16 == 0, KC % 16 == 0, FMT % 16 == 0 (a 16-column step never
@@ -175,11 +177,9 @@ void main() {
         }
 #endif
         barrier();
-        for (uint k = 0u; k < BK; ++k) {
-            FOR_J(LOAD_A)
-            FOR_I(LOAD_B)
-            FOR_J(FMA_J)
-        }
+#define STEP_K(kk) { const uint k = uint(kk); FOR_J(LOAD_A) FOR_I(LOAD_B) FOR_J(FMA_J) }
+        STEP_K(0) STEP_K(1) STEP_K(2) STEP_K(3) STEP_K(4) STEP_K(5) STEP_K(6) STEP_K(7)
+        STEP_K(8) STEP_K(9) STEP_K(10) STEP_K(11) STEP_K(12) STEP_K(13) STEP_K(14) STEP_K(15)
         barrier();  // the tiles are overwritten by the next step
     }
     FOR_J(STORE_J)
