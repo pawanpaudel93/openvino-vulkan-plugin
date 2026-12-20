@@ -51,7 +51,7 @@ const std::vector<std::string> kPrompts = {
     "Write a haiku about the sea.",
     "Explain in two sentences why the sky is blue.",
 };
-// GenAI's "slice before matmul": logits for the last position only (input 0 of the lm_head MatMul, axis 1).
+// GenAI's "slice before matmul": logits for the last position only (what the lm_head MatMul reads, axis 1).
 void slice_last_position(const std::shared_ptr<ov::Model>& model) {
     ov::Node* n = model->get_results().at(0)->get_input_node_ptr(0);
     for (int i = 0; i < 6 && !ov::as_type<ov::op::v0::MatMul>(n) && n->get_input_size() > 0; ++i)
@@ -59,9 +59,11 @@ void slice_last_position(const std::shared_ptr<ov::Model>& model) {
     if (!ov::as_type<ov::op::v0::MatMul>(n))
         throw std::runtime_error("model_test: no lm_head MatMul in front of the logits");
     auto c = [](int64_t v) { return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {v}); };
-    auto sl = std::make_shared<ov::op::v8::Slice>(n->input_value(0), c(-1), c(std::numeric_limits<int64_t>::max()),
-                                                  c(1), c(1));
-    n->input(0).replace_source_output(sl);
+    const auto x = n->input_value(0);
+    const auto readers = x.get_target_inputs();  // Muse Glimmer's lm_head reads it twice (the weight, its offset term)
+    auto sl = std::make_shared<ov::op::v8::Slice>(x, c(-1), c(std::numeric_limits<int64_t>::max()), c(1), c(1));
+    for (auto in : readers)
+        in.replace_source_output(sl);
     model->validate_nodes_and_infer_types();
 }
 

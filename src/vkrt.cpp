@@ -813,6 +813,8 @@ void Program::init(const Buffer& step, const std::vector<Dispatch>& ds, const Bu
 
     uint32_t n_storage = 0;
     for (const auto& x : ds) {
+        if (!x.kernel)
+            throw std::runtime_error("VULKAN: a dispatch has no kernel (the engine did not create it for this model)");
         if (x.storage.size() != x.kernel->n_storage)
             throw std::runtime_error("VULKAN: dispatch of " + x.kernel->name + " binds " +
                                      std::to_string(x.storage.size()) + " buffers, the kernel has " +

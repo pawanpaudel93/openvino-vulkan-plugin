@@ -1683,6 +1683,9 @@ struct MuseMatcher {
                                std::to_string(layer) + "." + kind;
         auto op = ov::as_type<const ov::op::util::ReadValueBase>(rv);
         expect(op && op->get_variable_id() == id, rv, "expected the state " + id);
+        const auto info = op->get_variable()->get_info();  // get_state / set_state copy the declared shape
+        expect(info.data_type == ov::element::f32 && info.data_shape == ov::PartialShape{-1, L.hp.n_kv, -1, L.hp.head_dim},
+               rv, "the state is declared " + info.data_shape.to_string());
         Node* init = in(rv, 0, "Broadcast");  // an empty cache: the value does not matter
         const auto& is0 = init->get_output_partial_shape(0);
         expect(is0.rank().is_static() && is0.size() == 4 && is0[1] == L.hp.n_kv && is0[2] == 0 &&

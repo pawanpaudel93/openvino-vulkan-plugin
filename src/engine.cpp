@@ -42,6 +42,8 @@ std::string mib(VkDeviceSize b) {
 // (README "Measured performance").
 constexpr uint32_t kChunk = 256;
 
+static_assert(kMinWindow >= kSplitFrom, "the single-pass attention has no window");
+
 }  // namespace
 
 bool chunk_disabled() {
@@ -136,6 +138,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         uint32_t scale_off, rows, cols;
         uint32_t group;  // 0: int8 per-row; else int4 group size
         bool zp;         // asymmetric: zero points at the scales' offset in the zero-point buffer
+        bool off;        // fractional offsets at the scales' offset in the offset buffer (int4 only)
     };
     struct Part {
         size_t item;
@@ -172,20 +175,21 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         if (bytes > (wide ? wide_bind : max_bind))
             throw std::runtime_error("VULKAN: " + l.module + " (" + mib(bytes) + ") exceeds one storage binding");
         items.push_back({&l, 0, l.rows, bytes});
-        return {items.size() - 1, add_scales(l), l.rows, l.cols, l.group, l.zp != nullptr};
+        return {items.size() - 1, add_scales(l), l.rows, l.cols, l.group, l.zp != nullptr, l.off != nullptr};
     };
     // a table too large for one binding (embedding / lm_head: 148 MiB for Qwen3-0.6B) is split into row parts
     auto add_parts = [&](const Linear& l, uint32_t& scale_off) {
         std::vector<Part> parts;
-        const uint32_t max_rows = uint32_t(max_bind / l.cols);  // l.cols > 0: checked when lowering
+        const VkDeviceSize rb = l.row_bytes();
+        const uint32_t max_rows = uint32_t(max_bind / rb);  // rb > 0: checked when lowering
         if (max_rows == 0)
-            throw std::runtime_error("VULKAN: " + l.module + ": one row (" + std::to_string(l.cols) +
+            throw std::runtime_error("VULKAN: " + l.module + ": one row (" + std::to_string(rb) +
                                      " bytes) exceeds one storage binding");
         const uint32_t n_parts = (l.rows + max_rows - 1) / max_rows;
         const uint32_t per = (l.rows + n_parts - 1) / n_parts;
         for (uint32_t b = 0; b < l.rows; b += per) {
             const uint32_t n = std::min(per, l.rows - b);
-            items.push_back({&l, b, n, VkDeviceSize(n) * l.cols});
+            items.push_back({&l, b, n, VkDeviceSize(n) * rb});
             parts.push_back({items.size() - 1, b, n});
         }
         scale_off = add_scales(l);
@@ -202,6 +206,9 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         Lin q{}, k{}, v{}, o{}, qg{}, gate{}, up{}, down{};  // qg: GatedAttention's output gate
         Lin qkv{}, z{}, a{}, b{}, out{};                     // DeltaNet
         uint32_t attn_norm = 0, ffn_norm = 0, q_norm = 0, k_norm = 0;
+        bool post = false, rope = true;  // Muse Glimmer: RMSNorms on the branches' outputs; false: q, k not rotated
+        uint32_t post_attn = 0, post_ffn = 0;
+        uint32_t window = 0;  // keys limited to the last `window` positions (0: all)
         uint32_t conv_w = 0, a_neg = 0, dt_bias = 0, gnorm = 0;  // DeltaNet constants (in the norms buffer)
         VkDeviceSize conv_state = 0, rec_state = 0;               // DeltaNet: offsets in its layer's state buffer
         const Buffer* rec_buf = nullptr;
@@ -224,10 +231,24 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             r.dt_bias = append(l.dt_bias), r.gnorm = append(l.gnorm);
         } else {
             r.q_norm = append(l.q_norm), r.k_norm = append(l.k_norm);
+            r.rope = l.rope, r.window = l.window;
+        }
+        if (!l.post_attn_norm.empty()) {
+            r.post = true;
+            r.post_attn = append(l.post_attn_norm), r.post_ffn = append(l.post_ffn_norm);
         }
         lrefs.push_back(r);
     }
     const uint32_t final_norm_off = append(M.final_norm);
+    const bool embed_norm = !M.embed_norm.empty();
+    const uint32_t embed_norm_off = embed_norm ? append(M.embed_norm) : 0;
+    bool gated = false, any_post = false, any_window = false, no_rope = false;
+    for (const LayerRefs& r : lrefs) {
+        gated |= r.mixer == Mixer::GatedAttention;
+        any_post |= r.post;
+        any_window |= r.window != 0;
+        no_rope |= !r.rope;
+    }
 
     std::vector<VkDeviceSize> slab_size;
     for (Item& it : items) {
@@ -280,16 +301,20 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const VkDeviceSize widest = 4 * VkDeviceSize(std::max({H, F, NH * HD, CH, NV * DV}));
     while (T > 0 && VkDeviceSize(T) * widest > max_bind)
         T /= 2;
-    const VkDeviceSize pf_hybrid = M.hybrid ? VkDeviceSize(NH) * HD + CH + 2 * NV + 2 * NV * DV : 0;  // per token
+    const VkDeviceSize pf_hybrid =  // per token (the DeltaNet sizes are 0 without such layers)
+        gated || M.hybrid ? VkDeviceSize(NH) * HD + CH + 2 * NV + 2 * NV * DV : 0;
     const VkDeviceSize pf_bytes =
         T ? VkDeviceSize(T) * 4 * (2 * H + 2 * NH * HD + 2 * NKV * HD + F + pf_hybrid) + VkDeviceSize(H) * 4 : 0;
     // asymmetric weights: their zero points, one byte per scale slot at the scale's index (symmetric models: none)
-    bool any_zp = false;
-    for (const auto& sa : scale_at)
+    bool any_zp = false, any_off = false;  // fractional offsets: one f32 per scale slot (Muse Glimmer)
+    for (const auto& sa : scale_at) {
         any_zp |= sa.first->zp != nullptr;
+        any_off |= sa.first->off != nullptr;
+    }
     const VkDeviceSize zp_bytes = any_zp ? align_up(VkDeviceSize(n_scales), 4) : 0;
     VkDeviceSize need = 2 * kv_bytes * VkDeviceSize(n_attn) + VkDeviceSize(n_scales + n_norms) * 4 + zp_bytes +
-                        VkDeviceSize(n_ctx) * half_rot * 8 + ap.part_floats * 4 + pf_bytes + rec_bytes;
+                        (any_off ? VkDeviceSize(n_scales) * 4 : 0) +
+                        VkDeviceSize(n_ctx) * half_rot * (no_rope ? 16 : 8) + ap.part_floats * 4 + pf_bytes + rec_bytes;
     for (VkDeviceSize b : slab_size)
         need += b;
     const VkDeviceSize have = d.device_memory_bytes();
@@ -316,21 +341,28 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     auto W = [&](size_t item) { return Range{slabs[items[item].slab], items[item].off, items[item].bytes}; };
 
     // scales: widened to f32 straight into the staging buffer, at most a staging buffer at a time
-    const Buffer* b_scales = make("scales", VkDeviceSize(n_scales) * 4);
     const uint64_t stage_floats = d.staging_size() / 4;
-    for (const auto& [lp, off] : scale_at) {
-        const Linear& l = *lp;
+    auto upload_f32 = [&](const Buffer& dst, const Linear& l, uint64_t off,
+                          void (Linear::*read)(uint64_t, uint64_t, float*) const) {
         const uint64_t rs = l.row_scales();
         l.for_rows(0, l.rows, [&](uint32_t src, uint32_t row, uint32_t n) {
             const uint64_t count = uint64_t(n) * rs;
             for (uint64_t done = 0; done < count;) {
                 const uint64_t k = std::min(count - done, stage_floats);
-                auto* f = reinterpret_cast<float*>(d.stage(*b_scales, (off + uint64_t(row) * rs + done) * 4, k * 4));
-                l.read_scales(uint64_t(src) * rs + done, k, f);
+                auto* f = reinterpret_cast<float*>(d.stage(dst, (off + uint64_t(row) * rs + done) * 4, k * 4));
+                (l.*read)(uint64_t(src) * rs + done, k, f);
                 done += k;
             }
         });
-    }
+    };
+    const Buffer* b_scales = make("scales", VkDeviceSize(n_scales) * 4);
+    for (const auto& [lp, off] : scale_at)
+        upload_f32(*b_scales, *lp, off, &Linear::read_scales);
+    // fractional offsets, at the scales' indices
+    const Buffer* b_off = any_off ? make("offsets", VkDeviceSize(n_scales) * 4) : nullptr;
+    for (const auto& [lp, off] : scale_at)
+        if (lp->off)
+            upload_f32(*b_off, *lp, off, &Linear::read_offsets);
     // zero points (a quarter of the scales' size, so within one binding too): unpacked to one byte each on the way
     const Buffer* b_zp = nullptr;
     if (any_zp) {
@@ -361,18 +393,24 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     // (position * inv_freq), its cos/sin evaluated in double, so large positions stay exact. Computed into the
     // staging buffer a block of positions at a time.
     const VkDeviceSize rope_row = VkDeviceSize(half_rot) * 8;
-    const Buffer* b_rope = make("rope", VkDeviceSize(n_ctx) * rope_row);
     const uint32_t rope_rows = uint32_t(std::max<VkDeviceSize>(1, d.staging_size() / rope_row));
-    for (uint32_t p0 = 0; p0 < n_ctx && half_rot; p0 += rope_rows) {
-        const uint32_t n = std::min(rope_rows, n_ctx - p0);
-        auto* f = reinterpret_cast<float*>(d.stage(*b_rope, VkDeviceSize(p0) * rope_row, VkDeviceSize(n) * rope_row));
-        for (uint32_t p = p0; p < p0 + n; ++p)
-            for (uint32_t i = 0; i < half_rot; ++i) {
-                const float a = float(p) * M.inv_freq[i];
-                f[(size_t(p - p0) * half_rot + i) * 2] = float(std::cos(double(a)));
-                f[(size_t(p - p0) * half_rot + i) * 2 + 1] = float(std::sin(double(a)));
-            }
-    }
+    auto rope_table = [&](const char* name, bool rotate) {
+        const Buffer* b = make(name, VkDeviceSize(n_ctx) * rope_row);
+        for (uint32_t p0 = 0; p0 < n_ctx && half_rot; p0 += rope_rows) {
+            const uint32_t n = std::min(rope_rows, n_ctx - p0);
+            auto* f = reinterpret_cast<float*>(d.stage(*b, VkDeviceSize(p0) * rope_row, VkDeviceSize(n) * rope_row));
+            for (uint32_t p = p0; p < p0 + n; ++p)
+                for (uint32_t i = 0; i < half_rot; ++i) {
+                    const float a = rotate ? float(p) * M.inv_freq[i] : 0.0f;
+                    f[(size_t(p - p0) * half_rot + i) * 2] = float(std::cos(double(a)));
+                    f[(size_t(p - p0) * half_rot + i) * 2 + 1] = float(std::sin(double(a)));
+                }
+        }
+        return b;
+    };
+    const Buffer* b_rope = rope_table("rope", true);
+    // layers without RoPE run the same kernels on a table of zero angles
+    const Buffer* b_rope0 = no_rope ? rope_table("rope_none", false) : nullptr;
     d.flush_staged();
 
     // activations (device-local, written by kernels, never read by the host)
@@ -388,8 +426,9 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const Buffer* h = make("h", F * 4);
     // hybrid: the output gate, the DeltaNet projections (qkv -> conv outputs in place, z, a, b) and its output
     const Buffer *gt = nullptr, *qkv = nullptr, *zb = nullptr, *ab = nullptr, *bb = nullptr, *core = nullptr;
-    if (M.hybrid) {
+    if (gated || M.hybrid)
         gt = make("gate", NH * HD * 4);
+    if (M.hybrid) {
         qkv = make("qkv", CH * 4);
         zb = make("z", NV * DV * 4);
         ab = make("a", NV * 4);
@@ -477,9 +516,16 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const vkrt::Kernel* k_mv4z = zp_q4 ? &d.kernel("matvec_q4_zp") : nullptr;
     const vkrt::Kernel* k_gu_zp = any_zp ? &d.kernel("gateup_mix_zp") : nullptr;
     const vkrt::Kernel* k_embed_zp = M.embed.zp ? &d.kernel("embed_zp") : nullptr;
+    // Muse Glimmer: fractional offsets, post-norms, sliding windows, the logits' softcap
+    const vkrt::Kernel* k_mv4_off = any_off ? &d.kernel("matvec_q4_off") : nullptr;
+    const vkrt::Kernel* k_gu_off = any_off ? &d.kernel("gateup_off") : nullptr;
+    const vkrt::Kernel* k_embed_off = M.embed.off ? &d.kernel("embed_off") : nullptr;
+    const vkrt::Kernel* k_norm_add = any_post ? &d.kernel("rmsnorm_add") : nullptr;
+    const vkrt::Kernel* k_attn_win = any_window ? &d.kernel("attn_split_win") : nullptr;
+    const vkrt::Kernel* k_merge_win = any_window ? &d.kernel("attn_merge_win") : nullptr;
     const vkrt::Kernel* k_conv = M.hybrid ? &d.kernel("conv") : nullptr;
     const vkrt::Kernel* k_dn = M.hybrid ? &d.kernel("deltanet") : nullptr;
-    const vkrt::Kernel* k_gm = M.hybrid ? &d.kernel("gate_mul") : nullptr;
+    const vkrt::Kernel* k_gm = gated || M.hybrid ? &d.kernel("gate_mul") : nullptr;
     // hybrid kernels' dispatches, shared by the decode (prefill = 0: one token) and the chunk (1: st.n tokens) programs
     auto conv_dispatch = [&](const Buffer* io, const LayerRefs& r, uint32_t prefill) {
         Dispatch z;
@@ -542,6 +588,19 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         }
         if (l.zp)
             with_zp(l.group ? k_mv4z : k_mvz);
+        if (l.off) {
+            ds.back().kernel = k_mv4_off;
+            ds.back().storage.push_back({b_off});
+        }
+    };
+    // x += l(in), or x += post_norm(l(in)) with the layer's output norms: the residual add is fused either way
+    auto residual = [&](const Buffer* in, const Lin& l, bool post, uint32_t w_off) {
+        linear(in, l, {post ? xn : x}, post ? 0 : 1, true);
+        if (!post)
+            return;
+        rmsnorm(xn, w_off, x);
+        ds.back().kernel = k_norm_add;
+        ds.back().params.f[0] = float(hp.post_eps);
     };
 
     for (size_t i = 0; i < embed_parts.size(); ++i) {
@@ -549,11 +608,20 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         z.kernel = &k_embed;
         z.params.u[0] = embed_parts[i].row_begin, z.params.u[1] = embed_parts[i].rows, z.params.u[2] = H;
         z.params.u[3] = embed_soff;
-        z.storage = {W(embed_parts[i].item), {b_scales}, {x}};
+        z.storage = {W(embed_parts[i].item), {b_scales}, {embed_norm ? xn : x}};
         z.barrier_after = i + 1 == embed_parts.size();  // parts write disjoint cases (only one holds the token)
         ds.push_back(z);
         if (M.embed.zp)
             with_zp(k_embed_zp);
+        if (M.embed.off) {
+            ds.back().kernel = k_embed_off;
+            ds.back().params.u[4] = M.embed.group;
+            ds.back().storage.push_back({b_off});
+        }
+    }
+    if (embed_norm) {
+        rmsnorm(xn, embed_norm_off, x);
+        ds.back().params.f[0] = float(hp.embed_eps);
     }
     for (size_t l = 0; l < lrefs.size(); ++l) {
         const LayerRefs& r = lrefs[l];
@@ -592,25 +660,26 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             // q, k, v as one binding (qkrope_packed): WebGPU binds a buffer that is written only once per dispatch
             z.kernel = &k_rope_packed;
             z.params.u[6] = uint32_t(k_at / 4), z.params.u[7] = uint32_t(v_at / 4);
-            z.storage = {{qkv_act, 0, v_at + kv_act}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
+            z.storage = {{qkv_act, 0, v_at + kv_act}, {b_norms}, {r.rope ? b_rope : b_rope0}, {kc[l]}, {vc[l]}};
             z.groups = NH + NKV;
             ds.push_back(z);
             Dispatch a;
-            a.kernel = &k_attn;
+            a.kernel = r.window ? k_attn_win : &k_attn;
+            a.params.u[5] = r.window;
             a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.u[3] = ap.splits;
             a.params.u[4] = ap.heads_per_group, a.params.f[0] = M.attn_scale;
             a.storage = {{q}, {kc[l]}, {vc[l]}, {part}};
             a.groups = ap.split_workgroups;
             ds.push_back(a);
             Dispatch mg;
-            mg.kernel = &k_merge;
+            mg.kernel = r.window ? k_merge_win : &k_merge;
             mg.params = a.params;
             mg.storage = {{part}, {att}};
             mg.groups = NH;
             ds.push_back(mg);
             if (r.mixer == Mixer::GatedAttention)
                 ds.push_back(gate_dispatch(att, gt, 1, 0));  // att *= sigmoid(gate)
-            linear(att, r.o, {x}, 1, true);  // x += o_proj(att): the residual add is fused
+            residual(att, r.o, r.post, r.post_attn);  // x += o_proj(att)
         }
         Dispatch g;
         g.kernel = &k_gu;
@@ -636,7 +705,11 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             ds.back().params.u[8] = r.gate.zp, ds.back().params.u[9] = r.up.zp;
             with_zp(k_gu_zp);
         }
-        linear(h, r.down, {x}, 1, true);  // x += down_proj(swiglu)
+        if (r.gate.off) {  // lowering: gate and up both have offsets or neither
+            ds.back().kernel = k_gu_off;
+            ds.back().storage.push_back({b_off});
+        }
+        residual(h, r.down, r.post, r.post_ffn);  // x += down_proj(swiglu)
     }
     const size_t n_prefill = ds.size();
     rmsnorm(x, final_norm_off, xn);
@@ -644,10 +717,23 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     // lm_parts.size() of ds": the greedy look-ahead's argmax dispatches follow them.
     const size_t lm_begin = ds.size();
     for (size_t i = 0; i < lm_parts.size(); ++i) {
-        matvec(xn, W(lm_parts[i].item), lm_soff + lm_parts[i].row_begin, lm_parts[i].rows, H, logits_out,
-               lm_parts[i].row_begin, 0, i + 1 == lm_parts.size());
+        matvec(xn, W(lm_parts[i].item), uint32_t(lm_soff + lm_parts[i].row_begin * M.lm_head.row_scales()),
+               lm_parts[i].rows, H, logits_out, lm_parts[i].row_begin, 0, i + 1 == lm_parts.size());
         if (M.lm_head.zp)
             with_zp(k_mvz);
+        if (M.lm_head.off) {
+            ds.back().kernel = k_mv4_off;
+            ds.back().params.u[5] = M.lm_head.group;
+            ds.back().storage.push_back({b_off});
+        }
+    }
+    if (M.logit_cap > 0) {  // before the argmax: the host's logits are the graph's output
+        Dispatch z;
+        z.kernel = &d.kernel("softcap");
+        z.params.u[0] = uint32_t(hp.vocab), z.params.u[1] = 0, z.params.f[0] = M.logit_cap;
+        z.storage = {logits_out};
+        z.groups = uint32_t((hp.vocab + 255) / 256);
+        ds.push_back(z);
     }
     const size_t lm_end = ds.size();
     // greedy look-ahead: the logits' argmax into la_tok (device) and the host's slot after the logits
@@ -678,10 +764,12 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     // reading the same q and K/V cache and writing the merge's output
     std::vector<Dispatch> ds1;
     size_t n_prefill1 = 0;
+    // (a sliding window is at least kSplitFrom positions long, so below that position it hides nothing)
+    auto is_split = [&](const Dispatch& z) { return z.kernel == &k_attn || (k_attn_win && z.kernel == k_attn_win); };
     for (size_t i = 0; i < ds.size(); ++i) {
         if (i == n_prefill)
             n_prefill1 = ds1.size();
-        if (k_attn_rope && ds[i].kernel == &k_rope_packed && i + 2 < ds.size() && ds[i + 1].kernel == &k_attn) {
+        if (k_attn_rope && ds[i].kernel == &k_rope_packed && i + 2 < ds.size() && is_split(ds[i + 1])) {
             // qkrope + attn_split + attn_merge -> one attn_rope (qkrope fused into the single-pass attention)
             const Dispatch& rp = ds[i];
             Dispatch a = ds[i + 1];
@@ -698,10 +786,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             a.barrier_after = true;
             ds1.push_back(a);
             i += 2;  // the split and the merge
-        } else if (ds[i].kernel == &k_attn) {
+        } else if (is_split(ds[i])) {
             Dispatch a = ds[i];
             a.kernel = &k_attn1;
-            a.params.u[3] = a.params.u[4] = 0;
+            a.params.u[3] = a.params.u[4] = a.params.u[5] = 0;
             a.storage = {ds[i].storage[0], ds[i].storage[1], ds[i].storage[2], ds[i + 1].storage[1]};
             a.groups = NH;
             a.barrier_after = true;
@@ -723,11 +811,17 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         // their own Step buffer, so a guess in flight never sees a later host write of the real step's position
         const vkrt::Kernel& k_embed_dev = d.kernel("embed_dev");
         const vkrt::Kernel* k_embed_zp_dev = M.embed.zp ? &d.kernel("embed_zp_dev") : nullptr;
+        const vkrt::Kernel* k_embed_off_dev = M.embed.off ? &d.kernel("embed_off_dev") : nullptr;
         // ... and the lm_head + argmax writing the slot's own region of m_logits
         auto guess = [&](std::vector<Dispatch> v, uint32_t region) {
             for (Dispatch& z : v) {
-                if (z.kernel == &k_embed || (k_embed_zp && z.kernel == k_embed_zp)) {
-                    z.kernel = z.kernel == &k_embed ? &k_embed_dev : k_embed_zp_dev;
+                const vkrt::Kernel* dev = z.kernel == &k_embed ? &k_embed_dev : nullptr;
+                if (k_embed_zp && z.kernel == k_embed_zp)
+                    dev = k_embed_zp_dev;
+                if (k_embed_off && z.kernel == k_embed_off)
+                    dev = k_embed_off_dev;
+                if (dev) {
+                    z.kernel = dev;
                     z.storage.push_back({la_tok});
                 }
                 for (Range& r : z.storage)
@@ -758,6 +852,10 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         const vkrt::Kernel& p_attn = d.kernel("pf_attn");
         const vkrt::Kernel* p_mm_zp = any_zp ? &d.kernel("pf_mm_zp") : nullptr;
         const vkrt::Kernel* p_embed_zp = M.embed.zp ? &d.kernel("pf_embed_zp") : nullptr;
+        const vkrt::Kernel* p_mm_off = any_off ? &d.kernel("pf_mm_off") : nullptr;
+        const vkrt::Kernel* p_embed_off = M.embed.off ? &d.kernel("pf_embed_off") : nullptr;
+        const vkrt::Kernel* p_norm_add = any_post ? &d.kernel("pf_rmsnorm_add") : nullptr;
+        const vkrt::Kernel* p_attn_win = any_window ? &d.kernel("pf_attn_win") : nullptr;
         const Buffer* px = make("pf_x", VkDeviceSize(T) * H * 4);
         const Buffer* pxn = make("pf_xn", VkDeviceSize(T) * H * 4);
         const Buffer* pq = make("pf_q", VkDeviceSize(T) * NH * HD * 4);
@@ -767,8 +865,9 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         const Buffer* ph = make("pf_h", VkDeviceSize(T) * F * 4);
         const Buffer* pxl = make("pf_xlast", VkDeviceSize(H) * 4);  // the final norm of the row whose logits are read
         const Buffer *pg = nullptr, *pqkv = nullptr, *pz = nullptr, *pa = nullptr, *pb = nullptr, *pcore = nullptr;
-        if (M.hybrid) {
+        if (gated || M.hybrid)
             pg = make("pf_gate", VkDeviceSize(T) * NH * HD * 4);
+        if (M.hybrid) {
             pqkv = make("pf_qkv", VkDeviceSize(T) * CH * 4);
             pz = make("pf_z", VkDeviceSize(T) * NV * DV * 4);
             pa = make("pf_a", VkDeviceSize(T) * NV * 4);
@@ -797,23 +896,45 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                 z.kernel = p_mm_zp;
                 z.storage.push_back({b_zp});
             }
+            if (l.off) {
+                z.kernel = p_mm_off;
+                z.storage.push_back({b_off});
+            }
             z.groups = (l.rows + 63) / 64 * tok_tiles;
             z.barrier_after = barrier;
             pf.push_back(z);
+        };
+        // as the decode step's residual()
+        auto pf_residual = [&](const Buffer* in, const Lin& l, bool post, uint32_t w_off) {
+            mm(in, l, post ? pxn : px, post ? 0 : 1, true);
+            if (!post)
+                return;
+            norm(pxn, w_off, px);
+            pf.back().kernel = p_norm_add;
+            pf.back().params.f[0] = float(hp.post_eps);
         };
         for (size_t i = 0; i < embed_parts.size(); ++i) {
             Dispatch z;
             z.kernel = &p_embed;
             z.params.u[0] = embed_parts[i].row_begin, z.params.u[1] = embed_parts[i].rows, z.params.u[2] = H;
             z.params.u[3] = embed_soff;
-            z.storage = {W(embed_parts[i].item), {b_scales}, {&m_ids}, {px}};
+            z.storage = {W(embed_parts[i].item), {b_scales}, {&m_ids}, {embed_norm ? pxn : px}};
             if (M.embed.zp) {
                 z.kernel = p_embed_zp;
                 z.storage.push_back({b_zp});
             }
+            if (M.embed.off) {
+                z.kernel = p_embed_off;
+                z.params.u[4] = M.embed.group;
+                z.storage.push_back({b_off});
+            }
             z.groups = T;
             z.barrier_after = i + 1 == embed_parts.size();  // parts write disjoint rows
             pf.push_back(z);
+        }
+        if (embed_norm) {
+            norm(pxn, embed_norm_off, px);
+            pf.back().params.f[0] = float(hp.embed_eps);
         }
         const uint32_t bq = 2048 / HD;  // pf_attn: query tokens per workgroup
         for (size_t l = 0; l < lrefs.size(); ++l) {
@@ -839,23 +960,24 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
                 z.params.u[0] = HD, z.params.u[1] = NH, z.params.u[2] = NKV, z.params.u[3] = r.q_norm;
                 z.params.u[4] = r.k_norm, z.params.u[5] = hp.rot_dim == hp.head_dim ? 0 : uint32_t(hp.rot_dim);
                 z.params.f[0] = eps;
-                z.storage = {{pq}, {pk}, {pv}, {b_norms}, {b_rope}, {kc[l]}, {vc[l]}};
+                z.storage = {{pq}, {pk}, {pv}, {b_norms}, {r.rope ? b_rope : b_rope0}, {kc[l]}, {vc[l]}};
                 z.groups = T * (NH + NKV);
                 pf.push_back(z);
                 Dispatch a;
-                a.kernel = &p_attn;
+                a.kernel = r.window ? p_attn_win : &p_attn;
+                a.params.u[5] = r.window;
                 a.params.u[0] = HD, a.params.u[1] = NH, a.params.u[2] = NKV, a.params.f[0] = M.attn_scale;
                 a.storage = {{pq}, {kc[l]}, {vc[l]}, {patt}};
                 a.groups = NH * ((T + bq - 1) / bq);
                 pf.push_back(a);
                 if (r.mixer == Mixer::GatedAttention)
                     pf.push_back(gate_dispatch(patt, pg, T, 1));  // att *= sigmoid(gate)
-                mm(patt, r.o, px, 1, true);  // x += o_proj(att)
+                pf_residual(patt, r.o, r.post, r.post_attn);  // x += o_proj(att)
             }
             norm(px, r.ffn_norm, pxn);
             mm(pxn, r.gate, ph, 0, true);
             mm(pxn, r.up, ph, 2, true);   // h = swish(gate) * up
-            mm(ph, r.down, px, 1, true);  // x += down_proj(h)
+            pf_residual(ph, r.down, r.post, r.post_ffn);  // x += down_proj(h)
         }
         if (vkrt::dump_program_wanted())
             vkrt::dump_program(d, "prefill_chunk", pf);
@@ -871,7 +993,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         lg.push_back(z);
         for (size_t i = lm_begin; i < lm_end; ++i) {
             lg.push_back(ds[i]);
-            lg.back().storage[0] = {pxl};
+            if (lg.back().storage[0].buf == xn)  // not the softcap: it rewrites the logits in place
+                lg.back().storage[0] = {pxl};
         }
         m_pf_logits = std::make_unique<vkrt::Program>(d, m_step, lg, &m_logits);
         m_chunk = T;
