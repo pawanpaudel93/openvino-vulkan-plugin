@@ -1641,6 +1641,7 @@ struct MuseMatcher {
         need(n, "Add");
         Node *c = in(n, 0, "Multiply"), *s = in(n, 1, "Multiply"), *x = raw(c, 0);
         const Node** want[] = {&cos, &sin};
+        Node* angles[2];
         for (int i = 0; i < 2; ++i) {
             Node* us = in(i ? s : c, 1, "Unsqueeze");
             is_axis(us, scalar(us, 1), 1, 4);
@@ -1648,7 +1649,9 @@ struct MuseMatcher {
             if (!*want[i])
                 angle(f), *want[i] = f;
             expect(*want[i] == f, f, "a second rotary table");
+            angles[i] = raw(f, 0);
         }
+        expect(angles[0] == angles[1], angles[1], "cos and sin take different angles");
         Node* cat = concat(raw(s, 0), 3);
         Node* neg = in(cat, 0, "Multiply");
         is_scalar(neg, 1, -1);

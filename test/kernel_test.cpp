@@ -951,7 +951,6 @@ std::vector<float> rope_table(uint32_t hd, uint32_t n_ctx) {  // hd: the rotated
     return rope;
 }
 
-// per-token q/k norm + RoPE at positions p0 .. p0+cnt-1, K/V into the cache at those slots
 // Muse Glimmer's embedding: u4 codes (low nibble first) plus a fractional offset, times a scale, per group; two row
 // parts. embed_off, embed_off_dev (token from a device buffer) and pf_embed_off read the same table.
 void test_embed_off(Ctx& c, uint32_t rows, uint32_t cols, uint32_t gs, uint32_t T, const std::vector<uint32_t>& ids) {
@@ -1007,6 +1006,7 @@ void test_embed_off(Ctx& c, uint32_t rows, uint32_t cols, uint32_t gs, uint32_t 
     check_untouched("pf_embed_off", all, x0, cnt, T, cols);
 }
 
+// per-token q/k norm + RoPE at positions p0 .. p0+cnt-1, K/V into the cache at those slots
 void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t p0, uint32_t T,
                     uint32_t cnt, uint32_t rot = 0) {
     const bool partial = rot != 0;

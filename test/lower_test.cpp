@@ -158,6 +158,12 @@ int muse_plan(const ov::Model& m, const std::string& dir) {
     cfg("rms_norm_eps", L.hp.rms_eps);
     cfg("post_norm_eps", L.hp.post_eps);
     cfg("final_logit_softcapping", L.logit_cap);
+    cfg("rope_theta", L.hp.rope_theta);
+    cfg("qk_scale_factor", L.layers[0].q_norm[0]);
+    for (const auto& op : m.get_ordered_ops())  // the lm_head's multiplier is folded into the final norm's weights
+        if (auto c = ov::as_type_ptr<const ov::op::v0::Constant>(op);
+            c && c->get_friendly_name() == "model.language_model.norm.weight")
+            cfg("output_multiplier", L.final_norm[0] / c->cast_vector<float>()[0]);
     // layer_types: "sliding_attention" layers rotate q and k and see the last sliding_window positions
     double window = 0;
     failures += !config_number(json, "sliding_window", window);
@@ -680,6 +686,18 @@ std::vector<std::pair<std::string, std::function<void(const std::shared_ptr<ov::
          [=](const Model& m) { rewire(by_name(m, L0 + "self_attn/aten::neg/Multiply"), 1, scalar(1.0f)); }},
         {"RoPE attention factor (cos * 1.2)",
          [](const Model& m) { insert_after<ov::op::v1::Multiply>(by_type(m, "Cos")->output(0), scalar(1.2f)); }},
+        {"sin of other frequencies than cos",
+         [](const Model& m) {
+             auto sin = by_type(m, "Sin"), cat = sin->get_input_node_shared_ptr(0), tr = cat->get_input_node_shared_ptr(0),
+                  mm = tr->get_input_node_shared_ptr(0), bc = mm->get_input_node_shared_ptr(0);
+             auto f = ov::as_type_ptr<ov::op::v0::Constant>(bc->get_input_node_shared_ptr(0));
+             auto v = f->cast_vector<float>();
+             v[1] *= 2;
+             auto f2 = ov::op::v0::Constant::create(f->get_element_type(), f->get_shape(), v);
+             auto mm2 = mm->clone_with_new_inputs({bc->clone_with_new_inputs({f2, bc->input_value(1)}), mm->input_value(1)});
+             auto tr2 = tr->clone_with_new_inputs({mm2, tr->input_value(1)});
+             rewire(sin, 0, cat->clone_with_new_inputs({tr2, tr2}));
+         }},
         {"attention without the output gate",
          [=](const Model& m) {
              auto sg = by_type(m, "Sigmoid");

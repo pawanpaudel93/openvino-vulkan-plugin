@@ -347,7 +347,7 @@ barriers are costly on a CPU.
   last 1024 positions.
 - **Muse Glimmer 1.5.** The sliding window must be at least 256 positions, and every layer keeps a full `n_ctx` KV
   cache. The real model needs about 14.0 GiB of device memory at `n_ctx` 4096 (weights 13.0 GiB, scales and offsets
-  415 MiB each as f32, KV cache 208 MiB). GenAI 2026.5.0 does not recognise this export's lm_head (an `Add` follows its
+  415 MiB each as f32, KV cache 208 MiB) and a 415 MiB storage buffer binding. GenAI 2026.5.0 does not recognise this export's lm_head (an `Add` follows its
   `MatMul`), so it does not slice the logits to the last position: each prompt token then costs one lm_head submit and
   0.8 MB of host memory. An IR with a `Slice` of the last position in front of the lm_head is accepted.
 - **Not supported:** `import_model` / `export_model` and remote contexts.
