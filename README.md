@@ -48,7 +48,13 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");
   Prompts are read in chunks of up to 512 tokens (see "Chunked prompt reading (Inkling-2)" below). Each layer's expert
   tensor (162 MiB on the real model) is bound whole, so the device must allow storage bindings that large
   (`maxStorageBufferRange`).
-- Weights, per linear layer, in any mix:
+- **Muse Glimmer 1.5** text graphs (`communitylabs/Muse-Glimmer-1.5-30B-int4-ov`): gated softmax attention in every
+  layer, weightless q/k RMSNorm, a second RMSNorm on each branch's output, an RMSNorm on the embedding and a softcapped
+  lm_head. Layers rotate q and k and see a sliding window (2048 positions), except every fourth, which does neither.
+  All linears, the embedding and the lm_head are int4 with a scale and a fractional offset per 256 columns: signed i4
+  plus an f16 offset term applied to the group means of the input, and for the embedding packed u4 codes with an f32
+  offset. No other model may use this weight format, and this one no other format.
+- Weights of the other models, per linear layer, in any mix:
   - **int8** per output row: symmetric (i8, `--weight-format int8 --sym`) or asymmetric (u8 with a u8 zero point per
     row, `--weight-format int8` without `--sym`, and the `int8_asym` backup precision of int4 exports), and/or
   - **int4** per group: symmetric (i4, `--weight-format int4 --sym --group-size N`) or asymmetric (u4 with a u4 zero
@@ -58,7 +64,7 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");
   Asymmetric weights are dequantized as `(q - zero_point) * scale`, as the graph's
   `Multiply(Subtract(Convert(q), Convert(zero_point)), scale)` does. Each module is decided on its own, so an IR may
   mix symmetric and asymmetric modules.
-- The embedding / lm_head (tied or separate) must be int8 per row (symmetric or asymmetric).
+- Their embedding / lm_head (tied or separate) must be int8 per row (symmetric or asymmetric).
 - Batch 1. Greedy or sampled decoding is done by the caller (GenAI); no beam search.
 
 Tested models:
@@ -72,6 +78,7 @@ Tested models:
 | `Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca`, local optimum-intel export (int8 asym) | all 197 linears u8 per row with zero points, u8 embedding |
 | `Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca`, local optimum-intel export (int4 asym, group 64, ratio 0.8, `int8_asym` backup) | 139 linears u4 group 64, 58 u8 per row, all with zero points |
 | `Qwen/Qwen3.5-0.8B@2fc06364715b967f1860aea9cf38778875588b17`, local optimum-intel export (int4 asym, group 64, ratio 0.8) | 142 linears u4 group 64, 45 u8 per row, all with zero points |
+| `communitylabs/Muse-Glimmer-1.5-30B-int4-ov@2c1ae1ca909910bd89e16a62a6b91848adf93f3b` | all 417 linears i4 group 256 with offsets, u4 embedding. **Lowering only**: the kernels and the engine were tested on an 8-layer random-weight copy of the graph, the real weights have not run on a GPU yet |
 
 ## Requirements
 
@@ -177,6 +184,9 @@ dispatches and barriers in each recorded program, and the compile time.
 - for asymmetric weights, the same kernels built with `-DZP` (`*_zp`: they subtract the zero point from each value
   before the scale), picked per linear at `compile_model`; symmetric models use exactly the kernels and dispatches they
   used before;
+- for Muse Glimmer, the same kernels built with `-DOFF` (`*_off`: each group's offset, in weight units, is uploaded
+  next to its scale), `-DADD` (a branch's output norm with the residual add fused) and `-DWINDOW` (`*_win`: keys
+  limited to the window);
 - fused gate/up/SwiGLU (int8, int4 or mixed);
 - fused q/k-norm + RoPE + KV-cache store (f16 KV cache);
 - decode attention with f32 accumulation, in two forms:
@@ -335,6 +345,11 @@ barriers are costly on a CPU.
   must set them all), and its log scaling reads `position_ids`, so they must continue the cache exactly. Every slot
   keeps a full `n_ctx` KV cache (48 slots: 768 MiB at 4096), including the 40 sliding-window slots that read only the
   last 1024 positions.
+- **Muse Glimmer 1.5.** The sliding window must be at least 256 positions, and every layer keeps a full `n_ctx` KV
+  cache. The real model needs about 14.0 GiB of device memory at `n_ctx` 4096 (weights 13.0 GiB, scales and offsets
+  415 MiB each as f32, KV cache 208 MiB). GenAI 2026.5.0 does not recognise this export's lm_head (an `Add` follows its
+  `MatMul`), so it does not slice the logits to the last position: each prompt token then costs one lm_head submit and
+  0.8 MB of host memory. An IR with a `Slice` of the last position in front of the lm_head is accepted.
 - **Not supported:** `import_model` / `export_model` and remote contexts.
 
 ## Testing
@@ -365,6 +380,10 @@ build-x86/lower_test <model dir> $P                         # LOWER TEST PASS
 build-x86/model_test <tiny inkling dir> $P 64 -1 kvf32 noeos
 build-x86/model_test <tiny inkling dir> $P 64 -1 kvf32 noeos forced
 build-x86/lower_test --plan <inkling dir>                   # PLAN TEST PASS
+# Muse Glimmer (random-weight tiny model with a 300-position window; "long" passes it)
+build-x86/model_test <tiny muse dir> $P 40 -1 kvf32 noeos
+build-x86/model_test <tiny muse dir> $P 16 long kvf32 noeos
+build-x86/lower_test --plan <muse dir>                      # PLAN TEST PASS
 ./stage.sh $W/ov-x86/runtime/lib/intel64 $P
 build-x86/genai_test <model dir> CPU VULKAN                 # failures: 0
 python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and transformers
@@ -385,7 +404,8 @@ python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and
    residual, message gates) are checked against references written from the Hugging Face `inkling2_loop` code, with
    the clip thresholds hit and not hit, positions around the log-scaling floor, a ring KV slot, and router exact ties
    (to the lower expert index) and near ties (any pick within 8 f32 ulps of the exact ranks is accepted, since the
-   last bit of each implementation's sigmoid decides those).
+   last bit of each implementation's sigmoid decides those). The Muse Glimmer variants run at the real model's shapes,
+   with chunks and decode steps before, on and after the window's edge.
 2. **OpenVINO runtime, CPU vs VULKAN** (`model_test`): four chat-templated prompts give the same token ids on CPU
    (`INFERENCE_PRECISION_HINT=f32`, `DYNAMIC_QUANTIZATION_GROUP_SIZE=0`) and VULKAN, then 64 greedy steps. The long
    mode runs a ~2,870-token prompt and compares 16 greedy steps.
@@ -419,7 +439,8 @@ python3 test/chatcheck.py <model dir> $P out.json           # needs openvino and
 4. **Lowering checks** (`lower_test`): the unmodified models are fully supported. Edited copies (a q_proj bias, a RoPE
    attention factor, scaled positions, rotate_half without its negation, embedding / residual / logit scaling) are
    rejected with `cannot lower`; on asymmetric models also a zero point dropped from, or added instead of subtracted
-   in, a weight's decompression.
+   in, a weight's decompression. Muse Glimmer has its own edited copies (an offset term dropped, scaled or fed from
+   another layer, the lm_head sliced without its offset term, norms, window, masks, softcap, caches exchanged).
 
 ## Provenance
 
