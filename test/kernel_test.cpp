@@ -4112,6 +4112,14 @@ int main() {
         test_chunk_moe(c, {"real rows one per expert", 96, 1152, 2304, 8, 512, 12, RouteKind::OnePer});
         // Inkling-2 prefill chunk kernels vs their decode kernels token by token, bit for bit
         test_pf_chunk_kernels(c);
+        // a kernel the engine did not create for a model is an error, not a null dereference
+        bool refused = false;
+        try {
+            c.run({Dispatch{}}, 0, 0);
+        } catch (const std::exception&) {
+            refused = true;
+        }
+        check_exact(refused, "dispatch without a kernel refused", "");
         // Muse Glimmer 1.5: int4 with fractional offsets, post-norms added to the residual, a sliding window. The real
         // shapes (hidden 6656, ffn 19968, 32 heads over 2 KV heads of 128, group 256, window 2048) and small ones.
         const size_t mark = c.owned.size();
