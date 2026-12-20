@@ -15,6 +15,8 @@
 // 256 tokens at position 0, every pf_mm of the chunk: 1547 -> 874 ms, the same bits; Brave, M4 Max, kernel replay).
 // MODE 0: store; 1: add (fused residual add); 2: Y = swish(Y) * v (SwiGLU: the gate's output is already in Y).
 // -DZP (pf_mm_zp): u8 / u4 weights with a zero point per scale slot, subtracted as the tile is loaded.
+// -DOFF (pf_mm_off, Muse Glimmer): int4 weights (FMT > 0 only) plus a fractional f32 offset per group, at the scale's
+// index and already in weight units, added as the tile is loaded: q * scale + offset.
 #include "common.glsl"
 #include "q4.glsl"
 layout(local_size_x = 256) in;
@@ -30,6 +32,9 @@ layout(std430, binding = 5) buffer Y { float y[]; };             // [chunk][ROWS
 const uint BM = 64u, BN = 64u, BK = 16u;
 #ifdef ZP
 layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
+#endif
+#ifdef OFF
+layout(std430, binding = 6) readonly buffer O { float off[]; };
 #endif
 shared float ws[BK][BM];
 shared float xs[BK][BN];
@@ -101,6 +106,12 @@ void main() {
                 float s = sc[si], z = ZP_AT(si);
                 lo = (unpack_u4_lo(u) - z) * s;
                 hi = (unpack_u4_hi(u) - z) * s;
+#elif defined(OFF)
+                int i = int(w[((row0 + r) * IN + k0) / 8u + q]);
+                uint si = SCALE_OFF + (row0 + r) * (IN / FMT) + k0 / FMT;
+                float s = sc[si], o = off[si];
+                lo = unpack_i4_lo(i) * s + o;
+                hi = unpack_i4_hi(i) * s + o;
 #else
                 int i = int(w[((row0 + r) * IN + k0) / 8u + q]);
                 float s = sc[SCALE_OFF + (row0 + r) * (IN / FMT) + k0 / FMT];

@@ -6,6 +6,7 @@
 // attn_merge_ink (built from this source with -DINK, Inkling attention; the plain build's SPIR-V does not change): the
 // keys are lo .. st.pos (lo = max(0, pos + 1 - WIN), WIN 0: lo = 0) as in attn_split_ink, and the head's sink logit
 // joins as one more partial with M = sink, S = 1 and a zero value.
+// attn_merge_win (-DWINDOW): the keys of attn_split_win, no sink.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer PART { float part[]; };
@@ -15,8 +16,8 @@ layout(std430, binding = 3) writeonly buffer O { float o[]; };
 #define NS p.u0.w
 #ifdef INK
 layout(std430, binding = 4) readonly buffer SINK { float sink[]; };  // [NH]
-#define WIN p.u1.y
 #endif
+#define WIN p.u1.y
 const float NEG = -1e30;
 shared float w[256];
 void main() {
@@ -25,7 +26,7 @@ void main() {
     if (h >= NH)
         return;
     uint KT = min(256u, 2048u / (HD / 2u));  // as in attn_split.comp
-#ifdef INK
+#if defined(INK) || defined(WINDOW)
     uint L = WIN != 0u && st.pos >= WIN ? WIN : st.pos + 1u;  // keys in the window
 #else
     uint L = st.pos + 1u;

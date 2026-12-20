@@ -4,6 +4,8 @@
 // Same tiling as matvec.comp: 8 rows per workgroup, 32 invocations per row, each step reads one uvec4 = 32 weights
 // (GS % 32 == 0, so a step never straddles a group) and applies that group's scale; shared-memory reduction.
 // -DZP (matvec_q4_zp): u4 weights with a zero point per group, W[r, c] = q[r, c] - zp[SCALE_OFF + r*G + c/GS].
+// -DOFF (matvec_q4_off, Muse Glimmer): i4 weights plus a fractional f32 offset per group, at the scale's index and
+// already in weight units: the weight is q[r, c] * scale + offset.
 #include "common.glsl"
 #include "q4.glsl"
 layout(local_size_x = 256) in;
@@ -30,6 +32,13 @@ float dot32(uvec4 q, uint xi, vec4 z) {
            dot(unpack_u4_lo(q.w) - z, x[xi + 6u]) + dot(unpack_u4_hi(q.w) - z, x[xi + 7u]);
 }
 #else
+#ifdef OFF
+layout(std430, binding = 6) readonly buffer O { float off[]; };
+float sum32(uint xi) {
+    vec4 s = x[xi] + x[xi + 1u] + x[xi + 2u] + x[xi + 3u] + x[xi + 4u] + x[xi + 5u] + x[xi + 6u] + x[xi + 7u];
+    return s.x + s.y + s.z + s.w;
+}
+#endif
 float dot32(uvec4 q, uint xi) {
     ivec4 i = ivec4(q);
     return dot(unpack_i4_lo(i.x), x[xi]) + dot(unpack_i4_hi(i.x), x[xi + 1u]) +
@@ -50,6 +59,9 @@ void main() {
 #ifdef ZP
         for (uint j = lane; j < n32; j += TPR)
             acc += dot32(w[base + j], 8u * j, vec4(ZP_AT(sbase + j / per))) * sc[sbase + j / per];
+#elif defined(OFF)
+        for (uint j = lane; j < n32; j += TPR)
+            acc += dot32(w[base + j], 8u * j) * sc[sbase + j / per] + sum32(8u * j) * off[sbase + j / per];
 #else
         for (uint j = lane; j < n32; j += TPR)
             acc += dot32(w[base + j], 8u * j) * sc[sbase + j / per];

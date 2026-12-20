@@ -3,11 +3,16 @@
 // -DMULTI (rmsnorm_multi): NJ independent norms in one dispatch, workgroup j does norm j exactly as the single kernel
 // does (the same bits): x at X0 + j * XS, y at Y0 + j * YS, its weights at W[j] (x, y bound whole).
 //   Params: u0.x LEN, u0.y NJ (<= 4), u1 = (X0, XS, Y0, YS), u2 = W[0 .. 3], f0.x EPS.
+// -DADD (rmsnorm_add, Muse Glimmer's post-norms): the result is added to y (the residual add fused in).
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer X { float x[]; };
 layout(std430, binding = 3) readonly buffer N { float nw[]; };   // all norm weights; this one at W_OFF
+#ifdef ADD
+layout(std430, binding = 4) buffer Y { float y[]; };
+#else
 layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+#endif
 #define LEN   p.u0.x
 #define W_OFF p.u0.y
 #define EPS   p.f0.x
@@ -48,6 +53,10 @@ void main() {
     }
     float r = 1.0 / sqrt(red[0] / float(LEN) + EPS);
     for (uint i = t; i < LEN; i += 256u)
+#ifdef ADD
+        y[i] += x[i] * r * nw[W_OFF + i];
+#else
         y[i] = x[i] * r * nw[W_OFF + i];
+#endif
 }
 #endif

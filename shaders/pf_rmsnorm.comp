@@ -3,11 +3,16 @@
 //   ROW_MODE 0: rows t < st.n of x -> the same rows of y;
 //   ROW_MODE 1: only row st.row of x -> y row 0 (the final norm before the lm_head, for one position);
 //               the row is st.row, so the host picks the row per run without re-recording.
+// -DADD (pf_rmsnorm_add): the result is added to y, as rmsnorm_add.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer X { float x[]; };
 layout(std430, binding = 3) readonly buffer N { float nw[]; };   // all norm weights; this one at W_OFF
+#ifdef ADD
+layout(std430, binding = 4) buffer Y { float y[]; };
+#else
 layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+#endif
 #define LEN      p.u0.x
 #define W_OFF    p.u0.y
 #define ROW_MODE p.u0.z
@@ -37,5 +42,9 @@ void main() {
     }
     float r = 1.0 / sqrt(red[0] / float(LEN) + EPS);
     for (uint i = t; i < LEN; i += 256u)
+#ifdef ADD
+        y[ob + i] += x[ib + i] * r * nw[W_OFF + i];
+#else
         y[ob + i] = x[ib + i] * r * nw[W_OFF + i];
+#endif
 }

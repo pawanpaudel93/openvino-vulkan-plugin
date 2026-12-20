@@ -238,6 +238,40 @@ const uint32_t kSpvEmbedDev[] = {
 const uint32_t kSpvEmbedZpDev[] = {
 #include "embed_zp_dev.spv.inc"
 };
+// Muse Glimmer: fractional group offsets (-DOFF), post-norms added to the residual (-DADD), sliding window (-DWINDOW)
+const uint32_t kSpvMatvecQ4Off[] = {
+#include "matvec_q4_off.spv.inc"
+};
+const uint32_t kSpvGateupOff[] = {
+#include "gateup_off.spv.inc"
+};
+const uint32_t kSpvPfMmOff[] = {
+#include "pf_mm_off.spv.inc"
+};
+const uint32_t kSpvEmbedOff[] = {
+#include "embed_off.spv.inc"
+};
+const uint32_t kSpvEmbedOffDev[] = {
+#include "embed_off_dev.spv.inc"
+};
+const uint32_t kSpvPfEmbedOff[] = {
+#include "pf_embed_off.spv.inc"
+};
+const uint32_t kSpvRmsnormAdd[] = {
+#include "rmsnorm_add.spv.inc"
+};
+const uint32_t kSpvPfRmsnormAdd[] = {
+#include "pf_rmsnorm_add.spv.inc"
+};
+const uint32_t kSpvAttnSplitWin[] = {
+#include "attn_split_win.spv.inc"
+};
+const uint32_t kSpvAttnMergeWin[] = {
+#include "attn_merge_win.spv.inc"
+};
+const uint32_t kSpvPfAttnWin[] = {
+#include "pf_attn_win.spv.inc"
+};
 
 struct Embedded {
     const char* name;
@@ -271,6 +305,18 @@ const Embedded kEmbedded[] = {
     // greedy look-ahead
     {"argmax", kSpvArgmax, sizeof kSpvArgmax, 2},       {"argmax_final", kSpvArgmaxFinal, sizeof kSpvArgmaxFinal, 3},
     {"embed_dev", kSpvEmbedDev, sizeof kSpvEmbedDev, 4}, {"embed_zp_dev", kSpvEmbedZpDev, sizeof kSpvEmbedZpDev, 5},
+    // Muse Glimmer
+    {"matvec_q4_off", kSpvMatvecQ4Off, sizeof kSpvMatvecQ4Off, 5},
+    {"gateup_off", kSpvGateupOff, sizeof kSpvGateupOff, 6},
+    {"pf_mm_off", kSpvPfMmOff, sizeof kSpvPfMmOff, 5},
+    {"embed_off", kSpvEmbedOff, sizeof kSpvEmbedOff, 4},
+    {"embed_off_dev", kSpvEmbedOffDev, sizeof kSpvEmbedOffDev, 5},
+    {"pf_embed_off", kSpvPfEmbedOff, sizeof kSpvPfEmbedOff, 5},
+    {"rmsnorm_add", kSpvRmsnormAdd, sizeof kSpvRmsnormAdd, 3},
+    {"pf_rmsnorm_add", kSpvPfRmsnormAdd, sizeof kSpvPfRmsnormAdd, 3},
+    {"attn_split_win", kSpvAttnSplitWin, sizeof kSpvAttnSplitWin, 4},
+    {"attn_merge_win", kSpvAttnMergeWin, sizeof kSpvAttnMergeWin, 2},
+    {"pf_attn_win", kSpvPfAttnWin, sizeof kSpvPfAttnWin, 4},
     // Inkling-2
     {"matvec_f32", kSpvMatvecF32, sizeof kSpvMatvecF32, 3},
     {"qprep", kSpvQprep, sizeof kSpvQprep, 2},

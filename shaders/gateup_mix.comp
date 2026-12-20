@@ -6,6 +6,7 @@
 // Used only when a layer has an int4 gate or up; int8-only models keep gateup.comp.
 // -DZP (gateup_mix_zp, used when the gate or up has zero points): ZP_G / ZP_U = 1 marks that weight asymmetric
 // (u8 / u4 values, (q - zero point) per row / per group); a 0 keeps the symmetric formats above.
+// -DOFF (gateup_off, Muse Glimmer): gate and up are both i4 with a fractional offset per group (as matvec_q4_off).
 #include "common.glsl"
 #include "q4.glsl"
 layout(local_size_x = 256) in;
@@ -24,6 +25,13 @@ layout(std430, binding = 6) writeonly buffer H { float h[]; };
 #define ZP_G    p.u2.x
 #define ZP_U    p.u2.y
 layout(std430, binding = 7) readonly buffer Z { uint zpb[]; };
+#endif
+#ifdef OFF
+layout(std430, binding = 7) readonly buffer O { float off[]; };
+float sum32(uint xi) {
+    vec4 s = x[xi] + x[xi + 1u] + x[xi + 2u] + x[xi + 3u] + x[xi + 4u] + x[xi + 5u] + x[xi + 6u] + x[xi + 7u];
+    return s.x + s.y + s.z + s.w;
+}
 #endif
 const uint TPR = 32u;
 const uint RPW = 8u;
@@ -90,6 +98,14 @@ void main() {
 #ifdef ZP
         ROW_DOT_ZP(wg, FMT_G, SOFF_G, ZP_G, ag)
         ROW_DOT_ZP(wu, FMT_U, SOFF_U, ZP_U, au)
+#elif defined(OFF)
+        uint n32 = IN / 32u, per_g = FMT_G / 32u, per_u = FMT_U / 32u, base = row * n32;
+        uint sg = SOFF_G + row * (IN / FMT_G), su = SOFF_U + row * (IN / FMT_U);
+        for (uint j = lane; j < n32; j += TPR) {
+            float sx = sum32(8u * j);
+            ag += dot32(wg[base + j], 8u * j) * sc[sg + j / per_g] + sx * off[sg + j / per_g];
+            au += dot32(wu[base + j], 8u * j) * sc[su + j / per_u] + sx * off[su + j / per_u];
+        }
 #else
         ROW_DOT(wg, FMT_G, SOFF_G, ag)
         ROW_DOT(wu, FMT_U, SOFF_U, au)

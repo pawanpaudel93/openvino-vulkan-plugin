@@ -2,7 +2,12 @@
 // Embedding gather: x[c] = scale[token] * W[token, c] for the int8 table. The table is split into row parts (one
 // storage binding may not exceed 128 MiB under WebGPU); one dispatch per part, only the part holding the token writes.
 // -DZP (embed_zp): u8 table with a zero point per row, x[c] = scale[token] * (W[token, c] - zp[token]).
+// -DOFF (embed_off, Muse Glimmer): u4 table (two per byte) with a scale and a fractional offset (in code units) per GS
+// columns, x[c] = (W[token, c] + off[token, c / GS]) * scale[token, c / GS].
 #include "common.glsl"
+#ifdef OFF
+#include "q4.glsl"
+#endif
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer W { uint w[]; };      // this part's rows, int8 packed 4 per uint
 layout(std430, binding = 3) readonly buffer S { float sc[]; };    // all per-row scales (f32)
@@ -14,10 +19,14 @@ layout(std430, binding = 4) writeonly buffer X { float x[]; };
 #ifdef ZP
 layout(std430, binding = 5) readonly buffer Z { uint zpb[]; };
 #endif
-// -DDEV_TOKEN (embed_dev, embed_zp_dev): the token id comes from a device buffer (the previous step's argmax.comp
-// result: the greedy look-ahead step, engine.hpp) instead of the Step uniform; it is the last binding.
+#ifdef OFF
+#define GS        p.u1.x
+layout(std430, binding = 5) readonly buffer O { float off[]; };
+#endif
+// -DDEV_TOKEN (embed_dev, embed_zp_dev, embed_off_dev): the token id comes from a device buffer (the previous step's
+// argmax.comp result: the greedy look-ahead step, engine.hpp) instead of the Step uniform; it is the last binding.
 #ifdef DEV_TOKEN
-#ifdef ZP
+#if defined(ZP) || defined(OFF)
 layout(std430, binding = 6) readonly buffer T { uint tokv[]; };
 #else
 layout(std430, binding = 5) readonly buffer T { uint tokv[]; };
@@ -31,6 +40,21 @@ void main() {
 #endif
     if (tok < ROW_BEGIN || tok >= ROW_BEGIN + ROWS)
         return;
+#ifdef OFF
+    uint n8 = COLS / 8u, base = (tok - ROW_BEGIN) * n8, sb = SCALE_OFF + tok * (COLS / GS);
+    for (uint i = gl_LocalInvocationID.x; i < n8; i += 256u) {
+        uint u = w[base + i], g = sb + 8u * i / GS;
+        vec4 lo = (unpack_u4_lo(u) + off[g]) * sc[g], hi = (unpack_u4_hi(u) + off[g]) * sc[g];
+        x[8u * i + 0u] = lo.x;
+        x[8u * i + 1u] = lo.y;
+        x[8u * i + 2u] = lo.z;
+        x[8u * i + 3u] = lo.w;
+        x[8u * i + 4u] = hi.x;
+        x[8u * i + 5u] = hi.y;
+        x[8u * i + 6u] = hi.z;
+        x[8u * i + 7u] = hi.w;
+    }
+#else
     float s = sc[SCALE_OFF + tok];
     uint base = (tok - ROW_BEGIN) * (COLS / 4u);
 #ifdef ZP
@@ -47,4 +71,5 @@ void main() {
         x[4u * i + 2u] = v.z;
         x[4u * i + 3u] = v.w;
     }
+#endif
 }

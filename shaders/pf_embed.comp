@@ -2,7 +2,11 @@
 // Prefill embedding gather: x[t][c] = scale[ids[t]] * W[ids[t], c] for the chunk's tokens t < st.n. One workgroup
 // per token; one dispatch per row part of the table (as embed.comp), only the part holding the token writes.
 // -DZP (pf_embed_zp): u8 table with a zero point per row (as embed.comp's).
+// -DOFF (pf_embed_off): u4 table with a scale and a fractional offset per GS columns (as embed.comp's).
 #include "common.glsl"
+#ifdef OFF
+#include "q4.glsl"
+#endif
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer W { uint w[]; };      // this part's rows, int8 packed 4 per uint
 layout(std430, binding = 3) readonly buffer S { float sc[]; };    // all per-row scales (f32)
@@ -15,6 +19,10 @@ layout(std430, binding = 5) writeonly buffer X { float x[]; };    // [chunk][COL
 #ifdef ZP
 layout(std430, binding = 6) readonly buffer Z { uint zpb[]; };
 #endif
+#ifdef OFF
+#define GS        p.u1.x
+layout(std430, binding = 6) readonly buffer O { float off[]; };
+#endif
 void main() {
     uint t = wg_index();
     if (t >= st.n)
@@ -22,6 +30,22 @@ void main() {
     uint tok = ids[t];
     if (tok < ROW_BEGIN || tok >= ROW_BEGIN + ROWS)
         return;
+#ifdef OFF
+    uint out_base = t * COLS;
+    uint n8 = COLS / 8u, base = (tok - ROW_BEGIN) * n8, sb = SCALE_OFF + tok * (COLS / GS);
+    for (uint i = gl_LocalInvocationID.x; i < n8; i += 256u) {
+        uint u = w[base + i], g = sb + 8u * i / GS;
+        vec4 lo = (unpack_u4_lo(u) + off[g]) * sc[g], hi = (unpack_u4_hi(u) + off[g]) * sc[g];
+        x[out_base + 8u * i + 0u] = lo.x;
+        x[out_base + 8u * i + 1u] = lo.y;
+        x[out_base + 8u * i + 2u] = lo.z;
+        x[out_base + 8u * i + 3u] = lo.w;
+        x[out_base + 8u * i + 4u] = hi.x;
+        x[out_base + 8u * i + 5u] = hi.y;
+        x[out_base + 8u * i + 6u] = hi.z;
+        x[out_base + 8u * i + 7u] = hi.w;
+    }
+#else
     float s = sc[SCALE_OFF + tok];
     uint base = (tok - ROW_BEGIN) * (COLS / 4u), out_base = t * COLS;
 #ifdef ZP
@@ -38,4 +62,5 @@ void main() {
         x[out_base + 4u * i + 2u] = v.z;
         x[out_base + 4u * i + 3u] = v.w;
     }
+#endif
 }

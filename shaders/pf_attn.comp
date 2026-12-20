@@ -18,6 +18,9 @@
 // value (row stats start at m = sink[i][h], l = 1, which also keeps a fully masked tile finite). RING 0 only: K/V of
 // position `key` live in slot key. A workgroup starts at its first query's window edge, aligned down to BK.
 //
+// pf_attn_win (-DWINDOW, Muse Glimmer's sliding layers): the same key window, without bias or sink. The row stats start
+// at m = -1e20: above a masked score (-1e30), so a tile wholly before a row's window adds nothing, and below any real one.
+//
 // The inner loops over a tile are written out (macros X4, X16, no loop): the softmax's max and exp-sum (BK steps)
 // and a full tile's value accumulation (BK steps). kwvk's SPIR-V -> WGSL translation copies every value a loop
 // carries on each pass, which costs GPU time. Other tile sizes, and a block's last, partial tile, keep the loops.
@@ -36,8 +39,11 @@ layout(std430, binding = 5) writeonly buffer O { float o[]; };    // [chunk][NH*
 #ifdef INK
 layout(std430, binding = 6) readonly buffer BIAS { float bias[]; };  // [chunk][NH][REL] by distance pi - key
 layout(std430, binding = 7) readonly buffer SINK { float sink[]; };  // [chunk][NH]
-#define WIN   p.u1.y
 #define REL   p.u1.z
+#endif
+#if defined(INK) || defined(WINDOW)
+#define SLIDING
+#define WIN   p.u1.y
 #endif
 const float NEG = -1e30;
 // X<n>(S, a): step macro S at a, a + 1, ..., a + n - 1 (uint), in that order
@@ -69,19 +75,25 @@ void main() {
     uint kend = st.pos + min(q0 + BQ, cnt) - 1u;  // the block's last slot
 #ifdef INK
     uint qrow = min(q0 + i, cnt - 1u);              // query i's chunk row (bias); rows past the end act as the last
+#endif
+#ifdef SLIDING
     uint lo = WIN != 0u && lim + 1u > WIN ? lim + 1u - WIN : 0u;  // query i's first key
     // the block's first key (its first query's window edge), aligned down to BK: uniform per workgroup
     uint kbeg = WIN != 0u && st.pos + q0 + 1u > WIN ? ((st.pos + q0 + 1u - WIN) / BK) * BK : 0u;
+#endif
+#ifdef INK
     float m = NEG, l = 0.0;
     if (t < BQ) {                                   // row stats of row t start at its sink: exp(sink - m) = 1
         m = sink[min(q0 + t, cnt - 1u) * NH + h];
         l = 1.0;
     }
+#elif defined(WINDOW)
+    float m = -1e20, l = 0.0;
 #else
     float m = NEG, l = 0.0;                        // row stats, used by invocations t < BQ (row t)
 #endif
     vec2 acc0 = vec2(0.0), acc1 = vec2(0.0), acc2 = vec2(0.0), acc3 = vec2(0.0);
-#ifdef INK
+#ifdef SLIDING
     for (uint k0 = kbeg; k0 <= kend; k0 += BK) {
         uint key = k0 + j;
         float s = NEG;

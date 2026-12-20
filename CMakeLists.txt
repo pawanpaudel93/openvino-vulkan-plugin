@@ -169,8 +169,14 @@ endforeach()
 # attn_rope (attn.comp -DROPE: qkrope fused into single-pass attention); as for -DZP, the kernels above do not change
 # Greedy look-ahead (engine.hpp): argmax (two passes: argmax.comp, -DFINAL) and the embedding gather reading its token
 # from a device buffer (embed.comp -DDEV_TOKEN, also with -DZP); as for -DZP, the kernels above do not change
+# Muse Glimmer: -DOFF (int4 with a fractional offset per group), -DADD (RMSNorm adding into its output: the post-norms),
+# -DWINDOW (sliding-window attention); as for -DZP, the kernels above do not change
 foreach(spec "matvec_qkv;matvec_qkv;" "gateup_norm;gateup;-DNORM" "attn_rope;attn;-DROPE" "qkrope_packed;qkrope;-DPACKED"
-        "argmax;argmax;" "argmax_final;argmax;-DFINAL" "embed_dev;embed;-DDEV_TOKEN" "embed_zp_dev;embed;-DZP -DDEV_TOKEN")
+        "argmax;argmax;" "argmax_final;argmax;-DFINAL" "embed_dev;embed;-DDEV_TOKEN" "embed_zp_dev;embed;-DZP -DDEV_TOKEN"
+        "matvec_q4_off;matvec_q4;-DOFF" "gateup_off;gateup_mix;-DOFF" "pf_mm_off;pf_mm;-DOFF"
+        "embed_off;embed;-DOFF" "embed_off_dev;embed;-DOFF -DDEV_TOKEN" "pf_embed_off;pf_embed;-DOFF"
+        "rmsnorm_add;rmsnorm;-DADD" "pf_rmsnorm_add;pf_rmsnorm;-DADD" "attn_split_win;attn_split;-DWINDOW"
+        "attn_merge_win;attn_merge;-DWINDOW" "pf_attn_win;pf_attn;-DWINDOW")
     list(GET spec 0 name)
     list(GET spec 1 k)
     list(GET spec 2 def)
@@ -180,6 +186,7 @@ foreach(spec "matvec_qkv;matvec_qkv;" "gateup_norm;gateup;-DNORM" "attn_rope;att
         COMMAND ${GLSLC} --target-env=vulkan1.2 -O ${defs} -I ${CMAKE_SOURCE_DIR}/shaders -mfmt=num -o ${out}
                 ${CMAKE_SOURCE_DIR}/shaders/${k}.comp
         DEPENDS ${CMAKE_SOURCE_DIR}/shaders/${k}.comp ${CMAKE_SOURCE_DIR}/shaders/common.glsl
+                ${CMAKE_SOURCE_DIR}/shaders/q4.glsl
         COMMENT "glslc ${def} ${k}.comp -> ${name}")
     list(APPEND SPV_INCS ${out})
 endforeach()

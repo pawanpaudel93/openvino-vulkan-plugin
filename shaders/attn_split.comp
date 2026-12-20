@@ -15,6 +15,8 @@
 // the tiles cover only the keys lo .. st.pos, lo = max(0, pos + 1 - WIN) (WIN 0: lo = 0), score = q.k * SCALE +
 // bias[h][pos - key] (0 at distances >= REL), and K/V of position `key` live in slot key % RING (RING 0: slot key).
 // The sink logit is added once per head by attn_merge_ink.
+//
+// attn_split_win (-DWINDOW, Muse Glimmer's sliding layers): the same key window lo .. st.pos, without bias, ring or sink.
 #include "common.glsl"
 layout(local_size_x = 256) in;
 layout(std430, binding = 2) readonly buffer Q { float q[]; };
@@ -29,9 +31,16 @@ layout(std430, binding = 5) writeonly buffer PART { float part[]; };  // [head][
 #define SCALE p.f0.x
 #ifdef INK
 layout(std430, binding = 6) readonly buffer BIAS { float bias[]; };  // [NH][REL] by distance pos - key
-#define WIN   p.u1.y
 #define REL   p.u1.z
 #define RING  p.u1.w
+#define SLOT(k) (RING != 0u ? (k) % RING : (k))
+#endif
+#if defined(INK) || defined(WINDOW)
+#define SLIDING
+#define WIN   p.u1.y
+#endif
+#ifdef WINDOW
+#define SLOT(k) (k)
 #endif
 const float NEG = -1e30;
 const uint TILE = 2048u;           // K words (f16 pairs) per tile
@@ -47,7 +56,7 @@ void main() {
     uint wg = wg_index();
     uint s = wg % NS, hg = wg / NS;
     uint KT = min(256u, TILE / half_hd);
-#ifdef INK
+#ifdef SLIDING
     uint lo = WIN != 0u && st.pos >= WIN ? st.pos + 1u - WIN : 0u;  // key index i is position lo + i
     uint L = st.pos + 1u - lo;
 #else
@@ -81,9 +90,9 @@ void main() {
         for (uint i = t; i < KT * half_hd; i += 256u) {
             uint r = i / half_hd, c = i % half_hd;
             uint key = k0 + r;
-#ifdef INK
+#ifdef SLIDING
             uint kpos = lo + key;
-            kt[r * RW + c] = key < L ? kc[((RING != 0u ? kpos % RING : kpos) * NKV + kvh) * half_hd + c] : 0u;
+            kt[r * RW + c] = key < L ? kc[(SLOT(kpos) * NKV + kvh) * half_hd + c] : 0u;
 #else
             kt[r * RW + c] = key < L ? kc[(key * NKV + kvh) * half_hd + c] : 0u;
 #endif
@@ -126,9 +135,9 @@ void main() {
             for (uint r = kg; r < n; r += KG) {
                 float pv = exp(sc[g * KT + r] - M);
                 S += pv;
-#ifdef INK
+#ifdef SLIDING
                 uint vpos = lo + k0 + r;
-                acc += pv * unpackHalf2x16(vc[((RING != 0u ? vpos % RING : vpos) * NKV + kvh) * half_hd + pr]);
+                acc += pv * unpackHalf2x16(vc[(SLOT(vpos) * NKV + kvh) * half_hd + pr]);
 #else
                 acc += pv * unpackHalf2x16(vc[((k0 + r) * NKV + kvh) * half_hd + pr]);
 #endif
