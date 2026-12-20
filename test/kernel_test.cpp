@@ -154,13 +154,16 @@ void test_gateup(Ctx& c, uint32_t in, uint32_t rows) {
     report("gateup+swiglu", got, want, 1e-5);
 }
 
-void test_rmsnorm(Ctx& c, uint32_t n) {
+void test_rmsnorm(Ctx& c, uint32_t n, bool add = false) {
     auto x = randf(n, -3, 3);
     auto w = randf(n + 5, 0.5f, 1.5f);
     const float eps = 1e-6f;
     const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w), *by = c.buf("y", nullptr, n * 4);
+    std::vector<float> y0(n, 0.f);
+    if (add)
+        y0 = randf(n), by = c.buf("y", y0);
     Dispatch d;
-    d.kernel = &c.dev.kernel("rmsnorm");
+    d.kernel = &c.dev.kernel(add ? "rmsnorm_add" : "rmsnorm");
     d.params.u[0] = n, d.params.u[1] = 5, d.params.f[0] = eps;
     d.storage = {{bx}, {bw}, {by}};
     c.run({d}, 0, 0);
@@ -171,8 +174,8 @@ void test_rmsnorm(Ctx& c, uint32_t n) {
     const double r = 1.0 / std::sqrt(ss / n + eps);
     std::vector<double> want(n);
     for (uint32_t i = 0; i < n; ++i)
-        want[i] = x[i] * r * w[5 + i];
-    report("rmsnorm", got, want, 1e-5);
+        want[i] = y0[i] + x[i] * r * w[5 + i];
+    report(add ? "rmsnorm_add" : "rmsnorm", got, want, 1e-5);
 }
 
 void test_embed(Ctx& c, uint32_t rows, uint32_t cols, uint32_t token) {
@@ -344,9 +347,9 @@ void test_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx,
 
 // Split attention (attn_split + attn_merge) as the engine records it, at one position. `splits` > 0 overrides the
 // plan's split count (to check the merge with 1 split and uneven tile-to-split assignments). `single`: the
-// single-pass attn kernel the engine uses below kSplitFrom instead.
+// single-pass attn kernel the engine uses below kSplitFrom instead. `win` > 0: the sliding-window pair (*_win).
 void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t pos, uint32_t splits = 0,
-               bool single = false) {
+               bool single = false, uint32_t win = 0) {
     auto q = randf(nh * hd, -1, 1);
     std::vector<uint16_t> kc(size_t(n_ctx) * nkv * hd), vc(kc.size());
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -363,13 +366,13 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
     }
     const Buffer* bp = c.buf("part", nullptr, ap.part_floats * 4);
     Dispatch d;
-    d.kernel = &c.dev.kernel("attn_split");
+    d.kernel = &c.dev.kernel(win ? "attn_split_win" : "attn_split");
     d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.u[3] = ap.splits;
-    d.params.u[4] = ap.heads_per_group, d.params.f[0] = scale;
+    d.params.u[4] = ap.heads_per_group, d.params.u[5] = win, d.params.f[0] = scale;
     d.storage = {{bq}, {bk}, {bv}, {bp}};
     d.groups = ap.split_workgroups;
     Dispatch m;
-    m.kernel = &c.dev.kernel("attn_merge");
+    m.kernel = &c.dev.kernel(win ? "attn_merge_win" : "attn_merge");
     m.params = d.params;
     m.storage = {{bp}, {bo}};
     m.groups = nh;
@@ -384,12 +387,12 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
         c.run({d, m}, 0, pos);
     }
     std::vector<double> want;
-    const uint32_t L = pos + 1;
+    const uint32_t L = pos + 1, lo = win && L > win ? L - win : 0;  // keys lo .. pos
     for (uint32_t h = 0; h < nh; ++h) {
         const uint32_t kvh = h / (nh / nkv);
         std::vector<double> s(L);
         double m = -1e300;
-        for (uint32_t t = 0; t < L; ++t) {
+        for (uint32_t t = lo; t < L; ++t) {
             double acc = 0;
             for (uint32_t i = 0; i < hd; ++i)
                 acc += double(q[h * hd + i]) * f16::to_f32(kc[(size_t(t) * nkv + kvh) * hd + i]);
@@ -397,18 +400,19 @@ void test_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, u
             m = std::max(m, s[t]);
         }
         double sum = 0;
-        for (auto& x : s)
-            sum += (x = std::exp(x - m));
+        for (uint32_t t = lo; t < L; ++t)
+            sum += (s[t] = std::exp(s[t] - m));
         for (uint32_t i = 0; i < hd; ++i) {
             double acc = 0;
-            for (uint32_t t = 0; t < L; ++t)
+            for (uint32_t t = lo; t < L; ++t)
                 acc += s[t] * f16::to_f32(vc[(size_t(t) * nkv + kvh) * hd + i]);
             want.push_back(acc / sum);
         }
     }
     const std::string name = "attention hd" + std::to_string(hd) + " " + std::to_string(nh) + "/" +
                              std::to_string(nkv) + " kv_len " + std::to_string(L) +
-                             (single ? std::string(" single-pass") : " ns " + std::to_string(ap.splits));
+                             (single ? std::string(" single-pass") : " ns " + std::to_string(ap.splits)) +
+                             (win ? " win " + std::to_string(win) : std::string());
     report(name.c_str(), c.get<float>(bo, nh * hd), want, 1e-5);
 }
 
@@ -419,6 +423,7 @@ struct QWeight {
     std::vector<int8_t> vals;    // unpacked values
     std::vector<uint8_t> bytes;  // as uploaded
     std::vector<float> scale;    // per row, or [rows][cols/group]
+    std::vector<float> off{};    // int4, the *_off kernels: added to q * scale, one per scale (empty: none)
     double sc(uint32_t r, uint32_t c) const { return group ? scale[size_t(r) * (cols / group) + c / group] : scale[r]; }
 };
 
@@ -444,12 +449,31 @@ QWeight make_weight(uint32_t rows, uint32_t cols, uint32_t group) {
 double ref_dot(const QWeight& w, uint32_t r, const std::vector<float>& x) {
     double acc = 0;
     for (uint32_t k = 0; k < w.cols; ++k)
-        acc += w.sc(r, k) * double(w.vals[size_t(r) * w.cols + k]) * x[k];
+        acc += (w.sc(r, k) * double(w.vals[size_t(r) * w.cols + k]) +
+                (w.off.empty() ? 0.0 : double(w.off[size_t(r) * (w.cols / w.group) + k / w.group]))) * x[k];
     return acc;
 }
 
-void test_matvec_q4(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs, uint32_t mode, const char* name) {
+// Fractional offsets of -6 .. 6 scale steps (Muse Glimmer's range), and an offset without a scale in the first group
+void add_offsets(QWeight& w) {
+    w.off = randf(w.scale.size(), -6, 6);
+    for (size_t i = 0; i < w.off.size(); ++i)
+        w.off[i] *= w.scale[i];
+    w.scale[0] = 0.f;
+}
+
+// the offsets as the engine uploads them: at the scales' indices
+std::vector<float> off_at(uint32_t soff, const QWeight& w) {
+    std::vector<float> o(soff, 1e6f);  // read only by a wrong index
+    o.insert(o.end(), w.off.begin(), w.off.end());
+    return o;
+}
+
+void test_matvec_q4(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs, uint32_t mode, const char* name,
+                    bool off = false) {
     QWeight w = make_weight(rows, in, gs);
+    if (off)
+        add_offsets(w);
     std::vector<float> sc(7, 0.f);  // scale_off 7 checks the offset
     sc.insert(sc.end(), w.scale.begin(), w.scale.end());
     auto x = randf(in);
@@ -457,10 +481,12 @@ void test_matvec_q4(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs, uint32_t mo
     auto y0 = randf(rows + out_off);
     const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w.bytes), *bs = c.buf("s", sc), *by = c.buf("y", y0);
     Dispatch d;
-    d.kernel = &c.dev.kernel("matvec_q4");
+    d.kernel = &c.dev.kernel(off ? "matvec_q4_off" : "matvec_q4");
     d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = out_off, d.params.u[3] = 7, d.params.u[4] = mode;
     d.params.u[5] = gs;
     d.storage = {{bx}, {bw}, {bs}, {by}};
+    if (off)
+        d.storage.push_back({c.buf("o", off_at(7, w))});
     d.groups = (rows + 7) / 8;
     c.run({d}, 0, 0);
     auto got = c.get<float>(by, rows, out_off);
@@ -477,8 +503,11 @@ void test_matvec_q4(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs, uint32_t mo
         }
 }
 
-void test_gateup_mix(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs_g, uint32_t gs_u, const char* name) {
+void test_gateup_mix(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs_g, uint32_t gs_u, const char* name,
+                     bool off = false) {
     QWeight wg = make_weight(rows, in, gs_g), wu = make_weight(rows, in, gs_u);
+    if (off)
+        add_offsets(wg), add_offsets(wu);
     std::vector<float> sc = wg.scale;
     const uint32_t soff_u = uint32_t(sc.size());
     sc.insert(sc.end(), wu.scale.begin(), wu.scale.end());
@@ -486,10 +515,15 @@ void test_gateup_mix(Ctx& c, uint32_t in, uint32_t rows, uint32_t gs_g, uint32_t
     const Buffer *bx = c.buf("x", x), *bg = c.buf("wg", wg.bytes), *bu = c.buf("wu", wu.bytes), *bs = c.buf("s", sc);
     const Buffer* bh = c.buf("h", nullptr, rows * 4);
     Dispatch d;
-    d.kernel = &c.dev.kernel("gateup_mix");
+    d.kernel = &c.dev.kernel(off ? "gateup_off" : "gateup_mix");
     d.params.u[0] = in, d.params.u[1] = rows, d.params.u[2] = 0, d.params.u[3] = soff_u;
     d.params.u[4] = gs_g, d.params.u[5] = gs_u;
     d.storage = {{bx}, {bg}, {bu}, {bs}, {bh}};
+    if (off) {
+        auto o = wg.off;
+        o.insert(o.end(), wu.off.begin(), wu.off.end());
+        d.storage.push_back({c.buf("o", o)});
+    }
     d.groups = (rows + 7) / 8;
     c.run({d}, 0, 0);
     auto got = c.get<float>(bh, rows);
@@ -795,17 +829,22 @@ void check_untouched(const char* name, const std::vector<float>& got, const std:
         }
 }
 
-void test_pf_mm(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group, uint32_t mode) {
+void test_pf_mm(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, uint32_t group, uint32_t mode,
+                bool off = false) {
     QWeight w = make_weight(rows, in, group);
+    if (off)
+        add_offsets(w);
     std::vector<float> sc(7, 0.f);  // scale_off 7 checks the offset
     sc.insert(sc.end(), w.scale.begin(), w.scale.end());
     auto x = randf(size_t(T) * in);
     auto y0 = randf(size_t(T) * rows, -2, 2);
     const Buffer *bx = c.buf("x", x), *bw = c.buf("w", w.bytes), *bs = c.buf("s", sc), *by = c.buf("y", y0);
     Dispatch d;
-    d.kernel = &c.dev.kernel("pf_mm");
+    d.kernel = &c.dev.kernel(off ? "pf_mm_off" : "pf_mm");
     d.params.u[0] = in, d.params.u[1] = rows, d.params.u[3] = 7, d.params.u[4] = mode, d.params.u[5] = group;
     d.storage = {{bx}, {bw}, {bs}, {by}};
+    if (off)
+        d.storage.push_back({c.buf("o", off_at(7, w))});
     d.groups = (rows + 63) / 64 * ((T + 63) / 64);
     c.run({d}, 0, 0, cnt);
     auto all = c.get<float>(by, size_t(T) * rows);
@@ -818,7 +857,7 @@ void test_pf_mm(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, ui
             want.push_back(mode == 0 ? v : mode == 1 ? y + v : y / (1.0 + std::exp(-y)) * v);
         }
     }
-    const std::string name = std::string("pf_mm ") + (group ? "int4 g" + std::to_string(group) : "int8") + " " +
+    const std::string name = std::string(off ? "pf_mm_off " : "pf_mm ") + (group ? "int4 g" + std::to_string(group) : "int8") + " " +
                              std::to_string(in) + "->" + std::to_string(rows) + " T" + std::to_string(T) + " n" +
                              std::to_string(cnt) + (mode == 1 ? " +=" : mode == 2 ? " swiglu" : "");
     report(name.c_str(), got, want, 1e-5);
@@ -826,7 +865,7 @@ void test_pf_mm(Ctx& c, uint32_t in, uint32_t rows, uint32_t T, uint32_t cnt, ui
     print_bits(name.c_str(), all);
 }
 
-void test_pf_rmsnorm(Ctx& c, uint32_t n, uint32_t T, uint32_t cnt) {
+void test_pf_rmsnorm(Ctx& c, uint32_t n, uint32_t T, uint32_t cnt, bool add = false) {
     auto x = randf(size_t(T) * n, -3, 3);
     auto w = randf(n + 5, 0.5f, 1.5f);
     const float eps = 1e-6f;
@@ -841,7 +880,7 @@ void test_pf_rmsnorm(Ctx& c, uint32_t n, uint32_t T, uint32_t cnt) {
             out.push_back(x[size_t(row) * n + i] * r * w[5 + i]);
     };
     Dispatch d;
-    d.kernel = &c.dev.kernel("pf_rmsnorm");
+    d.kernel = &c.dev.kernel(add ? "pf_rmsnorm_add" : "pf_rmsnorm");
     d.params.u[0] = n, d.params.u[1] = 5, d.params.u[2] = 0, d.params.f[0] = eps;
     d.storage = {{bx}, {bw}, {by}};
     d.groups = T;
@@ -850,9 +889,14 @@ void test_pf_rmsnorm(Ctx& c, uint32_t n, uint32_t T, uint32_t cnt) {
     std::vector<double> want;
     for (uint32_t t = 0; t < cnt; ++t)
         ref_row(t, want);
-    report(("pf_rmsnorm T" + std::to_string(T) + " n" + std::to_string(cnt)).c_str(),
+    if (add)
+        for (size_t i = 0; i < want.size(); ++i)
+            want[i] += y0[i];
+    report(((add ? "pf_rmsnorm_add T" : "pf_rmsnorm T") + std::to_string(T) + " n" + std::to_string(cnt)).c_str(),
            std::vector<float>(all.begin(), all.begin() + size_t(cnt) * n), want, 1e-5);
     check_untouched("pf_rmsnorm", all, y0, cnt, T, n);
+    if (add)
+        return;
     // one selected row -> output row 0 (the final norm before the lm_head)
     const uint32_t row = cnt - 1;
     const Buffer* bl = c.buf("yl", nullptr, n * 4);
@@ -908,6 +952,61 @@ std::vector<float> rope_table(uint32_t hd, uint32_t n_ctx) {  // hd: the rotated
 }
 
 // per-token q/k norm + RoPE at positions p0 .. p0+cnt-1, K/V into the cache at those slots
+// Muse Glimmer's embedding: u4 codes (low nibble first) plus a fractional offset, times a scale, per group; two row
+// parts. embed_off, embed_off_dev (token from a device buffer) and pf_embed_off read the same table.
+void test_embed_off(Ctx& c, uint32_t rows, uint32_t cols, uint32_t gs, uint32_t T, const std::vector<uint32_t>& ids) {
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::vector<uint8_t> w(size_t(rows) * cols / 2);
+    for (auto& b : w)
+        b = uint8_t(byte(rng));
+    const uint32_t soff = 5, split = rows / 2, cnt = uint32_t(ids.size());
+    auto sc = randf(soff + size_t(rows) * (cols / gs), 0.007f, 0.2f), off = randf(sc.size(), -14.5f, -0.5f);
+    const Buffer* part[2] = {c.buf("wa", w.data(), size_t(split) * cols / 2),
+                             c.buf("wb", w.data() + size_t(split) * cols / 2, size_t(rows - split) * cols / 2)};
+    const Buffer *bs = c.buf("s", sc), *bo = c.buf("o", off);
+    auto want_row = [&](uint32_t token, std::vector<double>& out) {
+        for (uint32_t i = 0; i < cols; ++i) {
+            const size_t e = size_t(token) * cols + i, g = soff + size_t(token) * (cols / gs) + i / gs;
+            out.push_back((double((w[e / 2] >> (e % 2 * 4)) & 15) + off[g]) * sc[g]);
+        }
+    };
+    auto dispatches = [&](const char* kernel, const std::vector<vkrt::Range>& after_scales, uint32_t groups) {
+        std::vector<Dispatch> ds(2);
+        for (int p = 0; p < 2; ++p) {
+            ds[p].kernel = &c.dev.kernel(kernel);
+            ds[p].params.u[0] = p ? split : 0, ds[p].params.u[1] = p ? rows - split : split;
+            ds[p].params.u[2] = cols, ds[p].params.u[3] = soff, ds[p].params.u[4] = gs;
+            ds[p].storage = {{part[p]}, {bs}};
+            ds[p].storage.insert(ds[p].storage.end(), after_scales.begin(), after_scales.end());
+            ds[p].groups = groups;
+            ds[p].barrier_after = false;
+        }
+        return ds;
+    };
+    for (uint32_t token : {ids[0], ids[1]}) {
+        std::vector<double> want;
+        want_row(token, want);
+        const Buffer *x1 = c.buf("x1", nullptr, cols * 4), *x2 = c.buf("x2", nullptr, cols * 4);
+        const Buffer* bt = c.buf("tok", std::vector<uint32_t>{token, 0, 0, 0});
+        c.run(dispatches("embed_off", {{x1}, {bo}}, 1), token, 0);
+        c.run(dispatches("embed_off_dev", {{x2}, {bo}, {bt}}, 1), rows + 5, 0);  // the Step token must not be used
+        report(("embed_off (token " + std::to_string(token) + ")").c_str(), c.get<float>(x1, cols), want, 1e-6);
+        report(("embed_off_dev (token " + std::to_string(token) + ")").c_str(), c.get<float>(x2, cols), want, 1e-6);
+    }
+    std::vector<uint32_t> idv(ids);
+    idv.resize(T, 0);
+    auto x0 = randf(size_t(T) * cols);
+    const Buffer *bi = c.buf("ids", idv), *bx = c.buf("x", x0);
+    c.run(dispatches("pf_embed_off", {{bi}, {bx}, {bo}}, T), 0, 0, cnt);
+    auto all = c.get<float>(bx, size_t(T) * cols);
+    std::vector<double> want;
+    for (uint32_t id : ids)
+        want_row(id, want);
+    report(("pf_embed_off T" + std::to_string(T) + " n" + std::to_string(cnt)).c_str(),
+           std::vector<float>(all.begin(), all.begin() + size_t(cnt) * cols), want, 1e-6);
+    check_untouched("pf_embed_off", all, x0, cnt, T, cols);
+}
+
 void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t p0, uint32_t T,
                     uint32_t cnt, uint32_t rot = 0) {
     const bool partial = rot != 0;
@@ -975,7 +1074,7 @@ void test_pf_qkrope(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_c
 
 // causal chunk attention: query t (position p0 + t) over cache slots 0 .. p0 + t
 void test_pf_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx, uint32_t p0, uint32_t T,
-                  uint32_t cnt) {
+                  uint32_t cnt, uint32_t win = 0) {
     const uint32_t qw = nh * hd, kw = nkv * hd;
     auto q = randf(size_t(T) * qw, -1, 1);
     std::vector<uint16_t> kc(size_t(n_ctx) * kw), vc(kc.size());
@@ -986,8 +1085,8 @@ void test_pf_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx
     auto o0 = randf(size_t(T) * qw);
     const Buffer *bq = c.buf("q", q), *bk = c.buf("kc", kc), *bv = c.buf("vc", vc), *bo = c.buf("o", o0);
     Dispatch d;
-    d.kernel = &c.dev.kernel("pf_attn");
-    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.f[0] = scale;
+    d.kernel = &c.dev.kernel(win ? "pf_attn_win" : "pf_attn");
+    d.params.u[0] = hd, d.params.u[1] = nh, d.params.u[2] = nkv, d.params.u[5] = win, d.params.f[0] = scale;
     d.storage = {{bq}, {bk}, {bv}, {bo}};
     const uint32_t bq_rows = 2048 / hd;
     d.groups = nh * ((T + bq_rows - 1) / bq_rows);
@@ -995,10 +1094,10 @@ void test_pf_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx
     std::vector<double> want;
     for (uint32_t t = 0; t < cnt; ++t)
         for (uint32_t h = 0; h < nh; ++h) {
-            const uint32_t kvh = h / (nh / nkv), L = p0 + t + 1;
+            const uint32_t kvh = h / (nh / nkv), L = p0 + t + 1, lo = win && L > win ? L - win : 0;
             std::vector<double> s(L);
             double m = -1e300;
-            for (uint32_t j = 0; j < L; ++j) {
+            for (uint32_t j = lo; j < L; ++j) {
                 double acc = 0;
                 for (uint32_t i = 0; i < hd; ++i)
                     acc += double(q[size_t(t) * qw + h * hd + i]) * f16::to_f32(kc[(size_t(j) * nkv + kvh) * hd + i]);
@@ -1006,18 +1105,19 @@ void test_pf_attn(Ctx& c, uint32_t hd, uint32_t nh, uint32_t nkv, uint32_t n_ctx
                 m = std::max(m, s[j]);
             }
             double sum = 0;
-            for (auto& x : s)
-                sum += (x = std::exp(x - m));
+            for (uint32_t j = lo; j < L; ++j)
+                sum += (s[j] = std::exp(s[j] - m));
             for (uint32_t i = 0; i < hd; ++i) {
                 double acc = 0;
-                for (uint32_t j = 0; j < L; ++j)
+                for (uint32_t j = lo; j < L; ++j)
                     acc += s[j] * f16::to_f32(vc[(size_t(j) * nkv + kvh) * hd + i]);
                 want.push_back(acc / sum);
             }
         }
     auto all = c.get<float>(bo, size_t(T) * qw);
     const std::string name = "pf_attn hd" + std::to_string(hd) + " p0 " + std::to_string(p0) + " T" +
-                             std::to_string(T) + " n" + std::to_string(cnt);
+                             std::to_string(T) + " n" + std::to_string(cnt) +
+                             (win ? " win " + std::to_string(win) : std::string());
     report(name.c_str(), std::vector<float>(all.begin(), all.begin() + size_t(cnt) * qw), want, 1e-5);
     check_untouched(name.c_str(), all, o0, cnt, T, qw);
 }
@@ -4012,6 +4112,45 @@ int main() {
         test_chunk_moe(c, {"real rows one per expert", 96, 1152, 2304, 8, 512, 12, RouteKind::OnePer});
         // Inkling-2 prefill chunk kernels vs their decode kernels token by token, bit for bit
         test_pf_chunk_kernels(c);
+        // Muse Glimmer 1.5: int4 with fractional offsets, post-norms added to the residual, a sliding window. The real
+        // shapes (hidden 6656, ffn 19968, 32 heads over 2 KV heads of 128, group 256, window 2048) and small ones.
+        const size_t mark = c.owned.size();
+        test_matvec_q4(c, 6656, 4096, 256, 0, "matvec_q4_off g256 6656->4096", true);
+        test_matvec_q4(c, 19968, 1001, 256, 1, "matvec_q4_off g256 19968->1001 +=", true);
+        test_matvec_q4(c, 96, 1001, 32, 0, "matvec_q4_off g32 96->1001", true);
+        test_gateup_mix(c, 6656, 2001, 256, 256, "gateup_off g256 6656->2001", true);
+        test_gateup_mix(c, 768, 1280, 256, 64, "gateup_off g256/g64 768->1280", true);
+        test_pf_mm(c, 6656, 256, 256, 256, 256, 0, true);
+        test_pf_mm(c, 6656, 1000, 64, 37, 256, 2, true);
+        test_pf_mm(c, 19968, 100, 128, 70, 256, 1, true);
+        test_pf_mm(c, 96, 100, 64, 1, 32, 0, true);
+        test_embed_off(c, 1001, 6656, 256, 64, {3, 777, 500, 499, 3, 1000, 0});
+        test_embed_off(c, 101, 64, 32, 64, {100, 0, 50});
+        test_rmsnorm(c, 6656, true);
+        test_rmsnorm(c, 300, true);
+        test_pf_rmsnorm(c, 6656, 64, 64, true);
+        test_pf_rmsnorm(c, 300, 64, 23, true);
+        c.release_from(mark);
+        // the window's edge: not reached, just reached, on and off a tile edge (32 keys), and the last slot
+        for (uint32_t pos : {0u, 255u, 2046u, 2047u, 2048u, 2079u, 2080u, 3000u, 4095u})
+            test_attn(c, 128, 32, 2, 4096, pos, 0, false, 2048);
+        for (uint32_t pos : {256u, 299u, 300u, 331u, 999u})
+            test_attn(c, 128, 4, 2, 1000, pos, 0, false, 300);
+        test_attn(c, 128, 32, 2, 4096, 3000);  // the full layers, and the single pass below kSplitFrom
+        test_attn(c, 128, 32, 2, 4096, 255, 0, true);
+        c.release_from(mark);
+        // chunks: before, across and after the edge; p0 around a tile edge leaves later queries whole masked tiles
+        test_pf_attn(c, 128, 32, 2, 4096, 0, 256, 256, 2048);
+        test_pf_attn(c, 128, 32, 2, 4096, 1900, 256, 256, 2048);
+        test_pf_attn(c, 128, 32, 2, 4096, 4096 - 50, 64, 50, 2048);
+        for (uint32_t p0 : {250u, 299u, 320u, 323u, 331u, 345u, 900u})
+            test_pf_attn(c, 128, 4, 2, 1000, p0, 64, 64, 300);
+        test_pf_attn(c, 128, 4, 2, 1000, 600, 64, 1, 300);
+        test_pf_attn(c, 64, 4, 2, 1000, 600, 64, 37, 300);   // the other head sizes the kernels support
+        test_pf_attn(c, 256, 4, 2, 1000, 600, 64, 37, 300);
+        test_attn(c, 64, 4, 2, 1000, 600, 0, false, 300);
+        test_attn(c, 256, 4, 2, 1000, 600, 0, false, 300);
+        c.release_from(mark);
     } catch (const std::exception& e) {
         std::printf("ERROR: %s\n", e.what());
         return 2;
