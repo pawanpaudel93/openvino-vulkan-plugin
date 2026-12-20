@@ -20,6 +20,7 @@
 #include "openvino/core/type/float16.hpp"
 #include "openvino/core/validation_util.hpp"  // dev API: ov::util::get_constant_from_source
 #include "openvino/op/clamp.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/group_conv.hpp"
 #include "openvino/op/util/gather_base.hpp"
@@ -1416,6 +1417,581 @@ Lowered lower_hybrid(const ov::Model& model, const std::vector<std::shared_ptr<N
     return L;
 }
 
+// ---------------------------------------------------------------- Muse Glimmer lowering
+// Walks the graph backward from the logits to the embedding. Each step names the op it expects, checks the constants,
+// shapes and wiring the kernels assume, and returns the node the matched part reads; the scalars (epsilons, q scale,
+// window, caps) are read from the graph. At the end every op of the model must have been reached, so a graph that
+// computes anything else is refused.
+constexpr const char* kMusePrefix = "model.language_model.";
+
+struct MuseMatcher {
+    const ov::Model& model;
+    Lowered& L;
+    std::unordered_map<std::string, const Constant*> by_name;
+    std::unordered_set<const Node*> seen;
+    std::unordered_map<std::string, Node*> assigns;        // variable id -> its Assign
+    std::unordered_map<const Node*, uint32_t> masks;       // checked attention masks -> their window (0: none)
+    std::unordered_set<const Node*> pasts;                 // the beam-gathered K and V caches
+    std::vector<const Node*> mask_pasts;                   // what the masks take the cached length from
+    const Node *cos = nullptr, *sin = nullptr;             // the checked rotary cos / sin
+    std::string at = "output";
+
+    MuseMatcher(const ov::Model& m, Lowered& l) : model(m), L(l) {}
+
+    [[noreturn]] void bad(const Node* n, const std::string& what) const {
+        fail("Muse Glimmer, " + at + ": " + what + " (" + n->get_type_name() + " " + n->get_friendly_name() + ")");
+    }
+    void expect(bool ok, const Node* n, const std::string& what) const {
+        if (!ok)
+            bad(n, what);
+    }
+    Node* need(Node* n, const char* type) {
+        expect(is(n, type), n, std::string("expected ") + type);
+        seen.insert(n);
+        return n;
+    }
+    Node* raw(Node* n, size_t i) const {
+        expect(i < n->get_input_size(), n, "input " + std::to_string(i) + " is missing");
+        return n->get_input_node_ptr(i);
+    }
+    Node* in(Node* n, size_t i, const char* type) { return need(raw(n, i), type); }
+    // a small constant (through Converts), and one number
+    std::vector<double> values(Node* n, size_t i) {
+        Node* c = raw(n, i);
+        while (is(c, "Convert"))
+            c = in(need(c, "Convert"), 0, raw(c, 0)->get_type_name());
+        need(c, "Constant");
+        expect(ov::shape_size(c->get_output_shape(0)) <= 4096, c, "a small constant was expected");
+        return ov::as_type<const Constant>(c)->cast_vector<double>();
+    }
+    double scalar(Node* n, size_t i) {
+        const auto v = values(n, i);
+        expect(v.size() == 1, n, "input " + std::to_string(i) + " is not one number");
+        return v[0];
+    }
+    void is_scalar(Node* n, size_t i, double want) {
+        const double v = scalar(n, i);
+        expect(v == want, n, "input " + std::to_string(i) + " is " + std::to_string(v) + ", expected " +
+                                 std::to_string(want));
+    }
+    // constant `v` is axis `axis` of a rank-`rank` tensor
+    void is_axis(Node* n, double v, int64_t axis, int64_t rank) const {
+        expect(int64_t(v) == axis || int64_t(v) == axis - rank, n, "works on axis " + std::to_string(v));
+    }
+    int64_t rank(const Node* n) const {
+        const auto& ps = n->get_output_partial_shape(0);
+        expect(ps.rank().is_static(), n, "has a dynamic rank");
+        return ps.rank().get_length();
+    }
+    // Shapes may be computed (batch and sequence lengths): the ops of such a subgraph, which only decide sizes
+    void shape(Node* n) {
+        if (seen.count(n))
+            return;
+        static const std::unordered_set<std::string> kShapeOps = {
+            "Constant", "ShapeOf", "Gather", "Concat", "Unsqueeze", "Squeeze", "Reshape", "Convert", "Add", "Multiply",
+            "Split", "ReduceProd", "Range"};
+        expect(kShapeOps.count(n->get_type_name()) && n->get_output_element_type(0).is_integral_number(), n,
+               "unexpected op in a shape computation");
+        seen.insert(n);
+        if (!is(n, "ShapeOf"))
+            for (Node* p : producers(n))
+                shape(p);
+    }
+    void param(Node* n, const char* name) {
+        need(n, "Parameter");
+        expect(n->output(0).get_names().count(name) != 0, n, std::string("expected the input ") + name);
+    }
+    // Reshape to `want`: 0 stands for the batch or sequence length (copied, or inferred in one place)
+    Node* reshape(Node* n, const std::vector<int64_t>& want) {
+        need(n, "Reshape");
+        const auto c = values(n, 1);
+        bool ok = c.size() == want.size();
+        int inferred = 0;
+        for (size_t i = 0; ok && i < want.size(); ++i) {
+            inferred += c[i] == -1;
+            ok = int64_t(c[i]) == want[i] || c[i] == -1;
+        }
+        expect(ok && inferred <= 1, n, "unexpected target shape");
+        const auto& ps = n->get_output_partial_shape(0);
+        for (size_t i = 0; i < want.size(); ++i)
+            expect(want[i] == 0 || (ps[i].is_static() && ps[i].get_length() == want[i]), n, "unexpected output shape");
+        return raw(n, 0);
+    }
+    Node* transpose(Node* n, const std::vector<double>& order) {
+        need(n, "Transpose");
+        expect(values(n, 1) == order, n, "unexpected axis order");
+        return raw(n, 0);
+    }
+    Node* concat(Node* n, int64_t axis) {
+        need(n, "Concat");
+        expect(n->get_input_size() == 2, n, "expected two inputs");
+        is_axis(n, double(ov::as_type<const ov::op::v0::Concat>(n)->get_axis()), axis, rank(n));
+        return n;
+    }
+    Node* gather(Node* n, int64_t axis) {  // whole slices along a constant axis
+        need(n, "Gather");
+        is_axis(n, scalar(n, 2), axis, rank(raw(n, 0)));
+        return raw(n, 0);
+    }
+    const Constant* weight(Node* n, const std::string& name, ov::element::Type type, const ov::Shape& sh) {
+        need(n, "Constant");
+        expect(n->get_friendly_name() == name, n, "expected the weight " + name);
+        expect(n->get_output_element_type(0) == type && n->get_output_shape(0) == sh, n,
+               "expected " + type.get_type_name() + " " + sh.to_string());
+        return ov::as_type<const Constant>(n);
+    }
+    const ov::Shape& shape_of(const std::string& name, size_t dims) const {
+        auto it = by_name.find(name);
+        if (it == by_name.end() || it->second->get_shape().size() != dims)
+            fail("Muse Glimmer: no weight " + name + " with " + std::to_string(dims) + " dimensions");
+        return it->second->get_shape();
+    }
+    // the mean over the last axis
+    Node* last_mean(Node* n, bool keep) {
+        need(n, "ReduceMean");
+        const int64_t r = rank(raw(n, 0));
+        is_axis(n, scalar(n, 1), r - 1, r);
+        expect((rank(n) == r) == keep, n, "keep_dims differs");
+        return raw(n, 0);
+    }
+    // x * (mean(x^2) + eps)^-0.5 over the last axis; returns x. *eps: read when 0, else the value it must have.
+    Node* rms(Node* n, double& eps) {
+        need(n, "Multiply");
+        Node *x = raw(n, 0), *r = raw(n, 1), *add = nullptr;
+        if (is(r, "Divide")) {
+            need(r, "Divide");
+            is_scalar(r, 0, 1);
+            add = in(in(r, 1, "Sqrt"), 0, "Add");
+        } else {
+            need(r, "Power");
+            is_scalar(r, 1, -0.5);
+            add = in(r, 0, "Add");
+        }
+        const double e = scalar(add, 1);
+        expect(e > 0 && (eps == 0 || eps == e), add, "RMSNorm epsilon " + std::to_string(e) + " differs");
+        eps = e;
+        Node* sq = last_mean(raw(add, 0), true);
+        if (is(sq, "Power"))
+            is_scalar(need(sq, "Power"), 1, 2);
+        else
+            expect(raw(need(sq, "Multiply"), 1) == x, sq, "not x * x");
+        expect(raw(sq, 0) == x, sq, "the RMSNorm's mean square is of another tensor");
+        return x;
+    }
+    Node* norm(Node* n, const std::string& name, double& eps, std::vector<float>& w) {
+        need(n, "Multiply");
+        w = weight(raw(n, 1), name, ov::element::f32, {1, 1, size_t(L.hp.hidden)})->cast_vector<float>();
+        return rms(raw(n, 0), eps);
+    }
+    // y = x W^T with W = q * scale, plus mean(x over each group) t^T; returns x
+    Node* linear(Node* n, const std::string& module, int64_t rows, int64_t cols, Linear& l) {
+        need(n, "Add");
+        Node *mm = in(n, 0, "MatMul"), *om = in(n, 1, "MatMul");
+        for (Node* m : {mm, om}) {
+            auto op = ov::as_type<const ov::op::v0::MatMul>(m);
+            expect(op && !op->get_transpose_a() && op->get_transpose_b(), m, "is not x * W^T");
+        }
+        const ov::Shape ws = shape_of(module + ".weight_i4", 3);
+        const size_t G = ws[1], gs = ws[2];
+        expect(int64_t(ws[0]) == rows && int64_t(G * gs) == cols && gs && gs % 32 == 0, mm,
+               module + " is " + ws.to_string() + ", expected " + std::to_string(rows) + " rows of " +
+                   std::to_string(cols) + " columns in groups of a multiple of 32");
+        Node* x = raw(mm, 0);
+        Node* dec = in(mm, 1, "Convert");
+        Node* mul = need(reshape(raw(dec, 0), {rows, cols}), "Multiply");
+        l.module = module;
+        l.w = static_cast<const int8_t*>(weight(raw(in(mul, 0, "Convert"), 0), module + ".weight_i4", ov::element::i4,
+                                                ws)->get_data_ptr());
+        l.scale = weight(raw(mul, 1), module + ".weight_scale", ov::element::f16, {ws[0], G, 1})->get_data_ptr();
+        l.scale_type = ov::element::Type_t::f16;
+        Node* t = in(om, 1, "Convert");
+        l.off = weight(raw(t, 0), module + ".weight_offset_term", ov::element::f16, {ws[0], G})->get_data_ptr();
+        l.off_type = ov::element::Type_t::f16;
+        l.off_mul = 1.0f / float(gs);  // t * mean(x) = (t / gs) * sum(x)
+        for (Node* c : {dec, raw(mul, 0), t})
+            expect(c->get_output_element_type(0).is_real(), c, "converts to an integer type");
+        Node* mean_of = reshape(last_mean(raw(om, 0), false), {0, 0, int64_t(G), int64_t(gs)});
+        expect(mean_of == x, om, module + ": the offset term reads another tensor than the weight");
+        l.rows = uint32_t(rows), l.cols = uint32_t(cols), l.group = uint32_t(gs);
+        return x;
+    }
+    // [1, 1, n * head_dim] -> [1, n, T, head_dim]
+    Node* heads(Node* n, int64_t count) { return reshape(transpose(n, {0, 2, 1, 3}), {0, 0, count, L.hp.head_dim}); }
+
+    // Cos or Sin of cat(freqs, freqs), freqs = position_ids x inv_freq
+    void angle(Node* n) {
+        Node* cat = concat(raw(n, 0), 2);
+        expect(raw(cat, 0) == raw(cat, 1), cat, "the rotary angles are not cat(freqs, freqs)");
+        Node* mm = need(transpose(raw(cat, 0), {0, 2, 1}), "MatMul");
+        auto op = ov::as_type<const ov::op::v0::MatMul>(mm);
+        expect(op && !op->get_transpose_a() && !op->get_transpose_b(), mm, "unexpected transpose");
+        Node* bc = in(mm, 0, "Broadcast");
+        const auto v = values(bc, 0);
+        expect(int64_t(v.size()) == L.hp.head_dim / 2 && rank(bc) == 3 && v.back() > 0, bc,
+               "inv_freq does not have head_dim / 2 values");
+        shape(raw(bc, 1));
+        L.inv_freq.assign(v.begin(), v.end());
+        L.hp.rope_theta = std::pow(v.back(), -double(L.hp.head_dim) / (2.0 * double(v.size() - 1)));
+        Node* us = in(in(mm, 1, "Convert"), 0, "Unsqueeze");
+        is_axis(us, scalar(us, 1), 1, 3);
+        param(raw(us, 0), "position_ids");
+    }
+    // q or k: x * cos + cat(-x[half:], x[:half]) * sin; returns x
+    Node* rotary(Node* n) {
+        need(n, "Add");
+        Node *c = in(n, 0, "Multiply"), *s = in(n, 1, "Multiply"), *x = raw(c, 0);
+        const Node** want[] = {&cos, &sin};
+        for (int i = 0; i < 2; ++i) {
+            Node* us = in(i ? s : c, 1, "Unsqueeze");
+            is_axis(us, scalar(us, 1), 1, 4);
+            Node* f = in(us, 0, i ? "Sin" : "Cos");
+            if (!*want[i])
+                angle(f), *want[i] = f;
+            expect(*want[i] == f, f, "a second rotary table");
+        }
+        Node* cat = concat(raw(s, 0), 3);
+        Node* neg = in(cat, 0, "Multiply");
+        is_scalar(neg, 1, -1);
+        const double half = double(L.hp.head_dim / 2);
+        for (int i = 0; i < 2; ++i) {
+            Node* sl = i ? in(cat, 1, "Slice") : in(neg, 0, "Slice");
+            expect(raw(sl, 0) == x, sl, "rotate_half reads another tensor");
+            const double stop = scalar(sl, 2);
+            expect(scalar(sl, 1) == (i ? 0 : half) && (i ? stop == half : stop >= 2 * half) && scalar(sl, 3) == 1, sl,
+                   "is not rotate_half's slice");
+            expect(sl->get_input_size() == 5, sl, "has no axis");
+            is_axis(sl, scalar(sl, 4), 3, 4);
+        }
+        return x;
+    }
+    // [1, n_head, S, head_dim] <- the KV cache (past, then the new keys or values), repeated per query head. Returns the
+    // new ones.
+    Node* cached(Node* n, int64_t layer, const std::string& kind) {
+        const int64_t rep = L.hp.n_head / L.hp.n_kv;
+        Node* bc = need(reshape(n, {0, L.hp.n_head, 0, L.hp.head_dim}), "Broadcast");
+        const auto& ps = bc->get_output_partial_shape(0);
+        expect(ps.rank().is_static() && ps.size() == 5 && ps[1] == L.hp.n_kv && ps[2] == rep && ps[4] == L.hp.head_dim,
+               bc, "does not repeat each KV head " + std::to_string(rep) + " times");
+        shape(raw(bc, 1));
+        Node* us = in(bc, 0, "Unsqueeze");
+        is_axis(us, scalar(us, 1), 2, 5);
+        Node* cat = concat(raw(us, 0), 2);
+        Node* past = raw(cat, 0);
+        Node* rv = need(gather(past, 0), "ReadValue");
+        param(raw(past, 1), "beam_idx");
+        const std::string id = "past_key_values." + std::to_string(layer) + "." + kind + "present." +
+                               std::to_string(layer) + "." + kind;
+        auto op = ov::as_type<const ov::op::util::ReadValueBase>(rv);
+        expect(op && op->get_variable_id() == id, rv, "expected the state " + id);
+        Node* init = in(rv, 0, "Broadcast");  // an empty cache: the value does not matter
+        const auto& is0 = init->get_output_partial_shape(0);
+        expect(is0.rank().is_static() && is0.size() == 4 && is0[1] == L.hp.n_kv && is0[2] == 0 &&
+                   is0[3] == L.hp.head_dim, init, "the cache does not start empty");
+        scalar(init, 0);
+        shape(raw(init, 1));
+        auto a = assigns.find(id);
+        expect(a != assigns.end() && raw(need(a->second, "Assign"), 0) == cat, rv, "the state is not written back");
+        pasts.insert(past);
+        return raw(cat, 1);
+    }
+
+    // masks: the cached length, the length of this call
+    void past_len(Node* n) {
+        Node* so = need(gather(n, 0), "ShapeOf");
+        is_scalar(n, 1, 2);
+        mask_pasts.push_back(raw(so, 0));
+    }
+    void call_len(Node* n) {
+        Node* so = need(gather(n, 0), "ShapeOf");
+        is_scalar(n, 1, 1);
+        const auto& ps = raw(so, 0)->get_output_partial_shape(0);
+        expect(ps.rank().is_static() && ps.size() == 3 && ps[2] == L.hp.hidden, so, "is not the hidden states' length");
+    }
+    Node* unsqueezed(Node* n, size_t seq_axis) {
+        const auto& ps = n->get_output_partial_shape(0);
+        expect(ps.rank().is_static() && ps.size() == 4, n, "a mask position is not 4-dimensional");
+        for (size_t i = 0; i < 4; ++i)
+            expect((i == seq_axis) == ps[i].is_dynamic() && (i == seq_axis || ps[i] == 1), n,
+                   "unexpected mask position shape");
+        while (is(n, "Unsqueeze")) {
+            values(need(n, "Unsqueeze"), 1);
+            n = raw(n, 0);
+        }
+        return n;
+    }
+    void key_positions(Node* n) {  // 0 .. cached + call - 1, along the last axis
+        Node* r = need(unsqueezed(n, 3), "Range");
+        is_scalar(r, 0, 0);
+        is_scalar(r, 2, 1);
+        Node* total = in(r, 1, "Add");
+        past_len(raw(total, 0));
+        call_len(raw(total, 1));
+    }
+    void query_positions(Node* n) {  // cached .. cached + call - 1, along axis 2
+        Node* add = need(unsqueezed(n, 2), "Add");
+        Node* r = in(add, 0, "Range");
+        is_scalar(r, 0, 0);
+        is_scalar(r, 2, 1);
+        call_len(raw(r, 1));
+        past_len(raw(add, 1));
+    }
+    Node* and_true(Node* n) {  // true & x; returns x
+        need(n, "BitwiseAnd");
+        is_scalar(n, 0, 1);
+        return raw(n, 1);
+    }
+    // 0 where the key may be read, else a huge negative number: key <= pos, [key > pos - window,] attention_mask (all
+    // ones, which the plugin requires: every value gathered from it is true). Returns the window (0: none).
+    uint32_t mask(Node* n) {
+        if (auto it = masks.find(n); it != masks.end())
+            return it->second;
+        need(n, "Select");
+        is_scalar(n, 1, 0);
+        // -65504 or lower: with |score| <= |q||k| * scale = q's norm weight * sqrt(head_dim), a masked key weighs 0 in f32
+        expect(scalar(n, 2) <= -65504, n, "masked keys are not minus infinity");
+        Node* bc = in(n, 0, "Broadcast");
+        shape(raw(bc, 1));
+        Node* both = in(bc, 0, "BitwiseAnd");
+        for (Node* a = raw(both, 1);;) {
+            if (is(a, "Convert")) {
+                param(raw(need(a, "Convert"), 0), "attention_mask");
+                expect(a->get_output_element_type(0) == ov::element::boolean, a, "is not a boolean mask");
+                break;
+            }
+            expect(is(a, "Reshape") || is(a, "Gather"), a, "unexpected op on the attention mask");
+            seen.insert(a);
+            for (size_t i = 1; i < a->get_input_size(); ++i)
+                shape(raw(a, i));
+            a = raw(a, 0);
+        }
+        Node* c = and_true(raw(both, 0));
+        uint32_t window = 0;
+        if (is(c, "BitwiseAnd")) {
+            Node* gt = need(and_true(in(c, 0, "BitwiseAnd")), "Greater");
+            key_positions(raw(gt, 0));
+            Node* sub = in(gt, 1, "Add");
+            query_positions(raw(sub, 0));
+            const double w = -scalar(sub, 1);
+            expect(w >= kMinWindow && w <= 1 << 30, sub, "sliding window " + std::to_string(w) + ", at least " +
+                                                             std::to_string(kMinWindow) + " is supported");
+            window = uint32_t(w);
+            need(c, "BitwiseAnd");
+            c = raw(c, 1);
+        }
+        need(c, "LessEqual");
+        key_positions(raw(c, 0));
+        query_positions(raw(c, 1));
+        return masks[n] = window;
+    }
+
+    // one decoder layer, from its output back to its input (returned)
+    Node* layer(int64_t i, Node* out) {
+        HParams& hp = L.hp;
+        Layer& ly = L.layers[size_t(i)];
+        const std::string p = kMusePrefix + ("layers." + std::to_string(i) + ".");
+        const int64_t q_rows = hp.n_head * hp.head_dim, kv_rows = hp.n_kv * hp.head_dim;
+        at = "layer " + std::to_string(i);
+        // x2 = x1 + post_norm(down(swish(gate(n)) * up(n))), n = norm(x1)
+        need(out, "Add");
+        Node* x1 = raw(out, 0);
+        Node* h = linear(norm(raw(out, 1), p + "post_feedforward_layernorm.scale", hp.post_eps, ly.post_ffn_norm),
+                         p + "mlp.down_proj", hp.hidden, hp.ffn, ly.down);
+        need(h, "Multiply");
+        Node* sw = in(h, 0, "Swish");
+        expect(sw->get_input_size() == 1, sw, "has a beta");
+        Node* n = linear(raw(sw, 0), p + "mlp.gate_proj", hp.ffn, hp.hidden, ly.gate);
+        expect(linear(raw(h, 1), p + "mlp.up_proj", hp.ffn, hp.hidden, ly.up) == n, h, "gate and up read two tensors");
+        expect(norm(n, p + "pre_feedforward_layernorm.scale", hp.rms_eps, ly.ffn_norm) == x1, n,
+               "the MLP does not read the attention residual sum");
+        // x1 = x0 + post_norm(o(attention * sigmoid(gate(n)))), n = norm(x0)
+        need(x1, "Add");
+        Node* x0 = raw(x1, 0);
+        Node* g = linear(norm(raw(x1, 1), p + "post_attention_layernorm.scale", hp.post_eps, ly.post_attn_norm),
+                         p + "self_attn.o_proj", hp.hidden, q_rows, ly.o);
+        need(g, "Multiply");
+        n = linear(raw(in(g, 1, "Sigmoid"), 0), p + "self_attn.gate_proj", q_rows, hp.hidden, ly.q_gate);
+        expect(norm(n, p + "input_layernorm.scale", hp.rms_eps, ly.attn_norm) == x0, n,
+               "the attention does not read the residual stream");
+        Node* att = need(transpose(reshape(raw(g, 0), {0, 0, q_rows}), {0, 2, 1, 3}), "ScaledDotProductAttention");
+        auto sdpa = ov::as_type<const ov::op::v13::ScaledDotProductAttention>(att);
+        expect(sdpa && !sdpa->get_causal() && att->get_input_size() == 5, att, "expected a mask and a scale");
+        const float scale = float(scalar(att, 4));
+        expect(scale > 0 && (L.attn_scale == 0 || L.attn_scale == scale), att, "attention scales differ");
+        L.attn_scale = scale;
+        ly.mixer = Mixer::GatedAttention;
+        ly.window = mask(raw(att, 3));
+        ly.rope = is(raw(att, 0), "Add");
+        // q = rope(rms(q_proj(n)) * s), k = rope(rms(k_proj(n))): weightless norms, so s is q's norm weight
+        Node* q = need(ly.rope ? rotary(raw(att, 0)) : raw(att, 0), "Multiply");
+        ly.q_norm.assign(size_t(hp.head_dim), float(scalar(q, 1)));
+        ly.k_norm.assign(size_t(hp.head_dim), 1.0f);
+        Node* k = cached(raw(att, 1), i, "key");
+        Node* v = cached(raw(att, 2), i, "value");
+        expect(is(k, "Add") == ly.rope, k, "only one of q and k is rotated");
+        q = heads(rms(raw(q, 0), hp.rms_eps), hp.n_head);
+        k = heads(rms(ly.rope ? rotary(k) : k, hp.rms_eps), hp.n_kv);
+        v = heads(v, hp.n_kv);
+        expect(linear(q, p + "self_attn.q_proj", q_rows, hp.hidden, ly.q) == n &&
+                   linear(k, p + "self_attn.k_proj", kv_rows, hp.hidden, ly.k) == n &&
+                   linear(v, p + "self_attn.v_proj", kv_rows, hp.hidden, ly.v) == n,
+               att, "q, k, v and the gate read different tensors");
+        return x0;
+    }
+
+    // rms((code + offset) * scale), codes two per byte (low nibble first)
+    void embedding(Node* n) {
+        at = "embedding";
+        const int64_t H = L.hp.hidden, V = L.hp.vocab;
+        const std::string name = std::string(kMusePrefix) + "embed_tokens.weight_";
+        n = rms(n, L.hp.embed_eps);
+        L.embed_norm.assign(size_t(H), 1.0f);
+        const ov::Shape ss = shape_of(name + "scale", 2);
+        const int64_t G = int64_t(ss[1]);
+        expect(G > 0 && H % G == 0 && H / G % 32 == 0, n, "hidden is not split into groups of a multiple of 32");
+        Node* mul = need(reshape(n, {0, 0, H}), "Multiply");
+        Node* add = in(mul, 0, "Add");
+        Node* ids = nullptr;
+        auto row = [&](Node* g, const std::string& suffix, ov::element::Type t, int64_t cols) {
+            Node* table = gather(g, 0);
+            Node* i = in(g, 1, "Convert");
+            expect(!ids || ids == i, g, "reads other token ids");
+            ids = i;
+            return weight(table, name + suffix, t, {size_t(V), size_t(cols)})->get_data_ptr();
+        };
+        Node *us_s = in(mul, 1, "Unsqueeze"), *us_o = in(add, 1, "Unsqueeze");
+        Linear& e = L.embed;
+        e.scale = row(raw(us_s, 0), "scale", ov::element::f32, G);
+        e.off = row(raw(us_o, 0), "offset", ov::element::f32, G);
+        Node* cat = concat(reshape(raw(add, 0), {0, 0, G, H / G}), 3);
+        Node *us_lo = in(cat, 0, "Unsqueeze"), *us_hi = in(cat, 1, "Unsqueeze");
+        for (Node* u : {us_s, us_o, us_lo, us_hi})
+            is_axis(u, scalar(u, 1), 3, 4);
+        Node* hi = in(us_hi, 0, "Floor");  // byte / 16
+        Node* lo = in(us_lo, 0, "Subtract");  // byte - hi * 16
+        Node *div = in(hi, 0, "Multiply"), *sub = in(lo, 1, "Multiply");
+        is_scalar(div, 1, 1.0 / 16);
+        is_scalar(sub, 1, 16);
+        Node* code = in(div, 0, "Convert");
+        expect(raw(lo, 0) == code && raw(sub, 0) == hi && code->get_output_element_type(0) == ov::element::f32, lo,
+               "is not the low nibble");
+        e.w = static_cast<const int8_t*>(row(raw(code, 0), "packed", ov::element::u8, H / 2));
+        param(raw(ids, 0), "input_ids");
+        e.module = std::string(kMusePrefix) + "embed_tokens";
+        e.scale_type = e.off_type = ov::element::Type_t::f32;
+        e.rows = uint32_t(V), e.cols = uint32_t(H), e.group = uint32_t(H / G);
+    }
+
+    void run() {
+        const auto ops = model.get_ordered_ops();
+        HParams& hp = L.hp;
+        L.n_graph_ops = ops.size();
+        L.n_variables = model.get_variables().size();
+        Node* att = nullptr;
+        for (const auto& op : ops) {
+            if (auto c = ov::as_type<const Constant>(op.get()))
+                by_name[op->get_friendly_name()] = c;
+            if (is(op.get(), "ScaledDotProductAttention")) {
+                ++hp.layers;
+                att = op.get();
+            }
+            if (auto a = ov::as_type<const ov::op::util::AssignBase>(op.get()))
+                assigns[a->get_variable_id()] = op.get();
+        }
+        if (!att || model.get_results().size() != 1)
+            fail("Muse Glimmer: expected attention layers and one output (logits)");
+        // sizes, from the weights' shapes and the attention's query and cache
+        const std::string p0 = std::string(kMusePrefix) + "layers.0.";
+        const ov::Shape head = shape_of("lm_head.weight_i4", 3);
+        hp.vocab = int64_t(head[0]), hp.hidden = int64_t(head[1] * head[2]);
+        hp.ffn = int64_t(shape_of(p0 + "mlp.gate_proj.weight_i4", 3)[0]);
+        const auto& qs = att->get_input_partial_shape(0);
+        if (!(qs.rank().is_static() && qs.size() == 4 && qs[1].is_static() && qs[3].is_static()))
+            fail("Muse Glimmer: the attention's query is " + qs.to_string());
+        hp.n_head = qs[1].get_length(), hp.head_dim = hp.rot_dim = qs[3].get_length();
+        const int64_t k_rows = int64_t(shape_of(p0 + "self_attn.k_proj.weight_i4", 3)[0]);
+        // kernel limits (shaders/*.comp), and nothing below divides by 0
+        if (!hp.vocab || !hp.hidden || !hp.ffn || hp.hidden % 16 || hp.ffn % 16 || hp.head_dim < 2 ||
+            hp.head_dim % 2 || hp.head_dim > 256 || 256 % (hp.head_dim / 2) || !k_rows || k_rows % hp.head_dim ||
+            !hp.n_head || hp.n_head % (k_rows / hp.head_dim))
+            fail("Muse Glimmer: unsupported sizes: hidden " + std::to_string(hp.hidden) + ", ffn " +
+                 std::to_string(hp.ffn) + ", head_dim " + std::to_string(hp.head_dim) + ", " +
+                 std::to_string(hp.n_head) + " heads, " + std::to_string(k_rows) + " key rows");
+        hp.n_kv = k_rows / hp.head_dim;
+
+        // logits = cap * tanh(m * lm_head(norm(x)) / cap)
+        Node* n = need(need(model.get_results()[0].get(), "Result")->get_input_node_ptr(0), "Multiply");
+        const double cap = scalar(n, 1);
+        Node* div = in(in(n, 0, "Tanh"), 0, "Divide");
+        expect(cap > 0, n, "the softcap is not positive");
+        is_scalar(div, 1, cap);
+        L.logit_cap = float(cap);
+        Node* mul = in(div, 0, "Multiply");
+        const float m = float(scalar(mul, 1));
+        n = linear(raw(mul, 0), "lm_head", hp.vocab, hp.hidden, L.lm_head);
+        if (is(n, "Slice")) {  // the last position only, for the weight and its offset term both
+            need(n, "Slice");
+            const double stop = scalar(n, 2), step = scalar(n, 3);
+            expect(n->get_input_size() == 5 && scalar(n, 1) == -1 &&
+                       ((step == 1 && stop >= 2147483647.0) || (step == -1 && stop == -2)),
+                   n, "does not take the last position");
+            is_axis(n, scalar(n, 4), 1, 3);
+            L.last_only = true;
+            n = raw(n, 0);
+        }
+        n = norm(n, std::string(kMusePrefix) + "norm.weight", hp.rms_eps, L.final_norm);
+        for (float& w : L.final_norm)  // the lm_head is linear: its output multiplier goes in here
+            w *= m;
+        L.tied = false;
+
+        L.layers.resize(size_t(hp.layers));
+        for (int64_t i = hp.layers; i-- > 0;)
+            n = layer(i, n);
+        embedding(n);
+        at = "masks";
+        for (const Node* p : mask_pasts)
+            expect(pasts.count(p) != 0, p, "a mask takes the cached length from something else than the KV cache");
+        at = "leftovers";
+        for (const auto& op : ops)
+            expect(seen.count(op.get()) != 0, op.get(), "an op outside the known structure");
+        if (L.n_variables != size_t(2 * hp.layers) || assigns.size() != L.n_variables)
+            fail("Muse Glimmer: " + std::to_string(L.n_variables) + " state variables for " +
+                 std::to_string(hp.layers) + " layers");
+        // a model without any rotated layer has no table; the engine then never reads it
+        if (L.inv_freq.empty())
+            L.inv_freq.assign(size_t(hp.head_dim / 2), 0.0f);
+
+        size_t n_rope = 0, n_window = 0;
+        uint32_t window = 0;
+        for (const Layer& l : L.layers) {
+            n_rope += l.rope;
+            n_window += l.window != 0;
+            window = std::max(window, l.window);
+        }
+        std::ostringstream s;
+        s << "Muse Glimmer: hidden=" << hp.hidden << " layers=" << hp.layers << " heads=" << hp.n_head << "/" << hp.n_kv
+          << " head_dim=" << hp.head_dim << " ffn=" << hp.ffn << " vocab=" << hp.vocab << " rms_eps=" << hp.rms_eps
+          << " post_eps=" << hp.post_eps << " embed_eps=" << hp.embed_eps << " q_scale=" << L.layers[0].q_norm[0]
+          << " rope_theta=" << hp.rope_theta << " (" << n_rope << " layers) window=" << window << " (" << n_window
+          << " layers) attn_scale=" << L.attn_scale << " output_multiplier=" << m << " softcap=" << L.logit_cap
+          << "; matched " << L.n_graph_ops << " graph ops -> " << 8 * hp.layers + 1 << " linears and the embedding (int4 group "
+          << L.lm_head.group << " with fractional offsets), " << L.n_variables << " KV variables";
+        L.summary = s.str();
+    }
+};
+
+bool is_muse(const ov::Model& model) {
+    for (const auto& op : model.get_ops())
+        if (op->get_friendly_name() == std::string(kMusePrefix) + "embed_tokens.weight_packed")
+            return true;
+    return false;
+}
+
+Lowered lower_muse(const ov::Model& model) {
+    Lowered L;
+    MuseMatcher(model, L).run();
+    return L;
+}
+
 }  // namespace
 
 void Linear::for_rows(uint32_t begin, uint32_t count,
@@ -1436,16 +2012,18 @@ void Linear::for_rows(uint32_t begin, uint32_t count,
     }
 }
 
-void Linear::read_scales(uint64_t first, uint64_t count, float* dst) const {
-    switch (scale_type) {
+// `count` f16 / bf16 / f32 values from index `first` on, widened exactly
+static void widen(const std::string& module, const void* src, ov::element::Type_t type, uint64_t first, uint64_t count,
+                  float* dst) {
+    switch (type) {
     case ov::element::Type_t::f16: {
-        const auto* p = static_cast<const uint16_t*>(scale) + first;
+        const auto* p = static_cast<const uint16_t*>(src) + first;
         for (uint64_t i = 0; i < count; ++i)
             dst[i] = f16::to_f32(p[i]);
         break;
     }
     case ov::element::Type_t::bf16: {
-        const auto* p = static_cast<const uint16_t*>(scale) + first;
+        const auto* p = static_cast<const uint16_t*>(src) + first;
         for (uint64_t i = 0; i < count; ++i) {
             const uint32_t bits = uint32_t(p[i]) << 16;
             std::memcpy(dst + i, &bits, 4);
@@ -1453,11 +2031,23 @@ void Linear::read_scales(uint64_t first, uint64_t count, float* dst) const {
         break;
     }
     case ov::element::Type_t::f32:
-        std::memcpy(dst, static_cast<const float*>(scale) + first, count * 4);
+        std::memcpy(dst, static_cast<const float*>(src) + first, count * 4);
         break;
     default:
         OPENVINO_THROW("VULKAN: ", module, ": unsupported scale type");
     }
+}
+
+void Linear::read_scales(uint64_t first, uint64_t count, float* dst) const {
+    widen(module, scale, scale_type, first, count, dst);
+}
+
+void Linear::read_offsets(uint64_t first, uint64_t count, float* dst) const {
+    if (!off)
+        OPENVINO_THROW("VULKAN: ", module, " has no fractional offsets");
+    widen(module, off, off_type, first, count, dst);
+    for (uint64_t i = 0; i < count; ++i)
+        dst[i] *= off_mul;
 }
 
 void Linear::read_zero_points(uint64_t first, uint64_t count, uint8_t* dst) const {
@@ -1504,6 +2094,8 @@ Lowered lower(const ov::Model& model) {
         L.ink = std::move(plan);
         return L;
     }
+    if (is_muse(model))
+        return lower_muse(model);
     Lowered L;
     const auto ops = model.get_ordered_ops();
     L.n_graph_ops = ops.size();

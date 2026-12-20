@@ -3,8 +3,9 @@
 // "cannot lower". The variants are made by editing a supported Qwen3 (dense) or Qwen3.5 (hybrid) IR in memory.
 // An Inkling-2-Mini IR (--attention sdpa export): the unmodified model (and its real-model Clamp form) must compile and
 // be fully supported by query_model, and its variants must be refused with "cannot lower".
+// A Muse Glimmer 1.5 IR: as Qwen, with its own variants; --plan checks what was read from the graph against config.json.
 //   lower_test <model_dir> <path to libopenvino_vulkan_plugin.so>
-//   lower_test --plan <model_dir>    Inkling: build the plan in-process, print it, check it against <model_dir>/config.json
+//   lower_test --plan <model_dir>    Inkling, Muse Glimmer: lower in-process, print it, check it against config.json
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -21,9 +22,11 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/clamp.hpp"
 #include "openvino/op/gather.hpp"
+#include "openvino/op/greater_eq.hpp"
 #include "openvino/op/range.hpp"
 #include "openvino/op/broadcast.hpp"
 #include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/subtract.hpp"
@@ -124,10 +127,64 @@ std::string dims(const std::vector<int64_t>& d) {
     return s + "]";
 }
 
+// --plan for Muse Glimmer: the sizes, constants and per-layer attention kinds against config.json
+int muse_plan(const ov::Model& m, const std::string& dir) {
+    ovvk::Lowered L;
+    try {
+        L = ovvk::lower(m);
+    } catch (const std::exception& e) {
+        std::printf("PLAN REFUSED: %s\n", e.what());
+        return 3;
+    }
+    std::printf("summary: %s\n", L.summary.c_str());
+    std::ifstream in(dir + "/config.json");
+    std::stringstream buf;
+    buf << in.rdbuf();
+    const std::string json = buf.str();
+    int failures = 0;
+    auto cfg = [&](const char* key, double got) {
+        double want = 0;
+        const bool ok = config_number(json, key, want) && std::fabs(got - want) <= 1e-6 * std::fabs(want);
+        failures += !ok;
+        std::printf("  %-28s %.10g, config %.10g %s\n", key, got, want, ok ? "OK" : "MISMATCH");
+    };
+    cfg("hidden_size", double(L.hp.hidden));
+    cfg("num_hidden_layers", double(L.hp.layers));
+    cfg("num_attention_heads", double(L.hp.n_head));
+    cfg("num_key_value_heads", double(L.hp.n_kv));
+    cfg("head_dim", double(L.hp.head_dim));
+    cfg("intermediate_size", double(L.hp.ffn));
+    cfg("vocab_size", double(L.hp.vocab));
+    cfg("rms_norm_eps", L.hp.rms_eps);
+    cfg("post_norm_eps", L.hp.post_eps);
+    cfg("final_logit_softcapping", L.logit_cap);
+    // layer_types: "sliding_attention" layers rotate q and k and see the last sliding_window positions
+    double window = 0;
+    failures += !config_number(json, "sliding_window", window);
+    std::vector<bool> sliding;
+    if (const size_t at = json.find("\"layer_types\""); at != std::string::npos)
+        for (size_t p = json.find('"', json.find('[', at)), e = json.find(']', at); p < e; p = json.find('"', p + 1)) {
+            const size_t q = json.find('"', p + 1);
+            sliding.push_back(json.substr(p + 1, q - p - 1) == "sliding_attention");
+            p = q;
+        }
+    failures += sliding.size() != L.layers.size();
+    for (size_t i = 0; i < L.layers.size() && i < sliding.size(); ++i)
+        if (L.layers[i].rope != sliding[i] || L.layers[i].window != (sliding[i] ? uint32_t(window) : 0u)) {
+            std::printf("  MISMATCH layer %zu: rope %d window %u, config sliding %d\n", i, L.layers[i].rope,
+                        L.layers[i].window, int(sliding[i]));
+            ++failures;
+        }
+    std::printf(failures ? "PLAN TEST FAIL (%d)\n" : "PLAN TEST PASS\n", failures);
+    return failures ? 1 : 0;
+}
+
 // lower_test --plan <model_dir>: prints the Inkling plan and checks it against config.json
 int plan_mode(const std::string& dir) {
     ov::Core core;
     auto m = core.read_model(dir + "/openvino_model.xml");
+    if (!ovvk::is_inkling(*m))
+        return muse_plan(*m, dir);
     ovvk::InklingPlan P;
     try {
         P = ovvk::lower_inkling(*m);
@@ -543,6 +600,124 @@ std::vector<std::pair<std::string, std::function<void(const std::shared_ptr<ov::
     };
 }
 
+// The node whose output feeds `op`'s input `i`, replaced for this one consumer
+void rewire(const std::shared_ptr<ov::Node>& op, size_t i, const ov::Output<ov::Node>& to) {
+    op->input(i).replace_source_output(to);
+}
+
+std::vector<std::pair<std::string, std::function<void(const std::shared_ptr<ov::Model>&)>>> muse_variants() {
+    using Model = std::shared_ptr<ov::Model>;
+    const std::string M = "__module.model.language_model.", L0 = M + "layers.0.", L3 = M + "layers.3.";
+    auto name = [](const std::string& module) {  // a linear's output: friendly names keep or drop the __module prefix
+        return module.substr(std::string("__module.").size()) + "/offset_term/Add";
+    };
+    auto drop = [](const Model& m, const std::string& n, size_t keep) {  // the op replaced by one of its inputs
+        auto op = by_name(m, n);
+        const auto targets = op->output(0).get_target_inputs();
+        for (auto in : targets)
+            in.replace_source_output(op->input_value(keep));
+    };
+    auto last = [](const ov::Output<ov::Node>& x) {
+        auto c = [](int64_t v) { return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {v}); };
+        return std::make_shared<ov::op::v8::Slice>(x, c(-1), c(INT64_MAX), c(1), c(1));
+    };
+    auto set_input = [](const std::shared_ptr<ov::Node>& op, size_t i, double v) {
+        rewire(op, i, like(op->get_input_node_shared_ptr(i), v));
+    };
+    return {
+        {"offset term dropped (q_proj)", [=](const Model& m) { drop(m, name(L0 + "self_attn.q_proj"), 0); }},
+        {"offset term scaled (mlp.down_proj * 0.5)",
+         [=](const Model& m) {
+             insert_after<ov::op::v1::Multiply>(by_name(m, name(L0 + "mlp.down_proj"))->input_value(1), scalar(0.5f));
+         }},
+        {"offset term of another tensor (gate_proj: layer 3's)",
+         [=](const Model& m) {
+             rewire(by_name(m, name(L3 + "mlp.gate_proj"))->get_input_node_shared_ptr(1), 0,
+                    by_name(m, name(L0 + "mlp.gate_proj"))->get_input_node_shared_ptr(1)->input_value(0));
+         }},
+        {"lm_head sliced without its offset term",
+         [=](const Model& m) {
+             auto mm = by_name(m, "lm_head/offset_term/Add")->get_input_node_shared_ptr(0);
+             rewire(mm, 0, last(mm->input_value(0)));
+         }},
+        {"logit scaling before the softcap (* 0.5)",
+         [](const Model& m) {
+             insert_after<ov::op::v1::Multiply>(by_name(m, "lm_head/offset_term/Add")->output(0), scalar(0.5f));
+         }},
+        {"softcap divisor 20 -> 10",
+         [=](const Model& m) { set_input(by_type(m, "Tanh")->get_input_node_shared_ptr(0), 1, 10); }},
+        {"embedding nibbles swapped",
+         [=](const Model& m) {
+             auto cat = by_type(m, "Floor")->output(0);
+             for (auto& t : cat.get_target_inputs())
+                 if (std::string(t.get_node()->get_type_name()) == "Unsqueeze") {
+                     auto* c = t.get_node()->output(0).get_target_inputs().begin()->get_node();
+                     const auto lo = c->input_value(0), hi = c->input_value(1);
+                     c->input(0).replace_source_output(hi);
+                     c->input(1).replace_source_output(lo);
+                     return;
+                 }
+             throw std::runtime_error("no nibble Concat");
+         }},
+        {"embedding scaling (x * 32)",
+         [=](const Model& m) {
+             insert_after<ov::op::v1::Multiply>(by_name(m, "model.language_model.embed_tokens.embed_norm/Multiply")->output(0),
+                                                scalar(32.0f));
+         }},
+        {"post-norm epsilon of one layer",
+         [=](const Model& m) { set_input(by_name(m, L3 + "post_feedforward_layernorm/aten::add/Add"), 1, 1e-3); }},
+        {"post-norm dropped",
+         [=](const Model& m) {
+             auto n = by_name(m, name(L0 + "self_attn.o_proj"));
+             auto mul = by_name(m, L0 + "post_attention_layernorm/aten::mul/Multiply_1");
+             const auto targets = mul->output(0).get_target_inputs();
+             for (auto in : targets)
+                 in.replace_source_output(n->output(0));
+         }},
+        {"key norm dropped (no-RoPE layer)",
+         [=](const Model& m) { drop(m, L3 + "self_attn.qk_norm/aten::mul/Multiply_1", 0); }},
+        {"rotate_half without the negation",
+         [=](const Model& m) { rewire(by_name(m, L0 + "self_attn/aten::neg/Multiply"), 1, scalar(1.0f)); }},
+        {"RoPE attention factor (cos * 1.2)",
+         [](const Model& m) { insert_after<ov::op::v1::Multiply>(by_type(m, "Cos")->output(0), scalar(1.2f)); }},
+        {"attention without the output gate",
+         [=](const Model& m) {
+             auto sg = by_type(m, "Sigmoid");
+             auto* mul = sg->output(0).get_target_inputs().begin()->get_node();
+             const auto targets = mul->output(0).get_target_inputs();
+             for (auto in : targets)
+                 in.replace_source_output(mul->input_value(0));
+         }},
+        {"window of 64 positions",
+         [=](const Model& m) { set_input(by_type(m, "Greater")->get_input_node_shared_ptr(1), 1, -64); }},
+        {"masked keys at -1, not -infinity", [=](const Model& m) { set_input(by_type(m, "Select"), 2, -1); }},
+        {"window compared as >=",
+         [](const Model& m) {
+             auto gt = by_type(m, "Greater");
+             ov::replace_node(gt, std::make_shared<ov::op::v1::GreaterEqual>(gt->input_value(0), gt->input_value(1)));
+         }},
+        {"key caches of layers 0 and 1 exchanged",
+         [](const Model& m) {
+             std::shared_ptr<ov::op::util::ReadValueBase> rv[2];
+             for (const auto& op : m->get_ordered_ops())
+                 if (auto r = ov::as_type_ptr<ov::op::util::ReadValueBase>(op))
+                     for (int j = 0; j < 2; ++j)
+                         if (r->get_variable_id() == "past_key_values." + std::to_string(j) + ".keypresent." +
+                                                         std::to_string(j) + ".key")
+                             rv[j] = r;
+             if (!rv[0] || !rv[1])
+                 throw std::runtime_error("no key ReadValue for layer 0 or 1");
+             auto v0 = rv[0]->get_variable(), v1 = rv[1]->get_variable();
+             rv[0]->set_variable(v1);
+             rv[1]->set_variable(v0);
+         }},
+        {"residual stream scaling (x1 * 0.9)",
+         [=](const Model& m) {
+             insert_after<ov::op::v1::Multiply>(by_name(m, M + "layers.3/aten::add/Add")->output(0), scalar(0.9f));
+         }},
+    };
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -625,9 +800,17 @@ int main(int argc, char** argv) {
     const std::string LA = M + (hybrid ? "layers.3." : "layers.0.");  // a softmax attention layer
     const std::string LO = M + (hybrid ? "layers.7." : "layers.3.");  // an attention layer for the o_proj scaling
     const std::string LR = M + (hybrid ? "layers.7." : "layers.5.");  // its residual sum
+    const bool muse = [&] {
+        for (const auto& op : core.read_model(xml)->get_ops())
+            if (op->get_friendly_name() == "lm_head.weight_offset_term")
+                return true;
+        return false;
+    }();
     std::vector<std::pair<std::string, std::function<void(const std::shared_ptr<ov::Model>&)>>> variants;
     if (inkling)
         variants = inkling_variants();
+    else if (muse)
+        variants = muse_variants();
     else variants = {
         {"q_proj bias (attention_bias=true)",
          [&](const auto& m) {

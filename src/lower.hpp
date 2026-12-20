@@ -1,10 +1,12 @@
 // Graph lowering: matches the decoder-LLM structure of an OpenVINO IR (weights int8 per-row and/or int4 per-group,
 // symmetric or with zero points, as exported by optimum-intel --weight-format int8|int4 [--sym]) and extracts what the
-// fused Vulkan ops need. Two structures are recognised:
+// fused Vulkan ops need. Three structures are recognised (and Inkling-2, below):
 //   dense   Qwen3: every layer is softmax attention (q/k RMSNorm, NeoX RoPE) + SwiGLU MLP;
 //   hybrid  Qwen3.5 (Qwen3_5ForCausalLM, text-only export): Gated DeltaNet layers (causal depthwise conv + gated delta
 //           rule recurrence + gated RMSNorm) interleaved with gated softmax attention layers (sigmoid output gate,
 //           partial RoPE), each followed by a SwiGLU MLP.
+//   gated   Muse Glimmer 1.5 (text): gated softmax attention in every layer, RoPE + a sliding window or neither, a
+//           second RMSNorm on each branch's output, int4 with a fractional offset per group, a softcapped lm_head.
 // Anything else fails with a clear message; the plugin supports only these structures for now.
 #pragma once
 
@@ -25,6 +27,7 @@ struct HParams {
     // hybrid models only: the Gated DeltaNet layers' sizes (0 for dense models)
     int64_t lin_nk = 0, lin_nv = 0;  // key (q/k) heads and value heads; value head h uses key head h / (nv / nk)
     int64_t lin_dk = 0, lin_dv = 0;  // key and value head dims; the recurrent state is [nv][dk][dv] per layer
+    double post_eps = 0, embed_eps = 0;  // Muse Glimmer: the post-norms' and the embedding norm's epsilon
     int64_t conv_k = 0;              // causal conv kernel size (the conv state holds the last conv_k inputs)
     double l2_eps = 0;               // epsilon of the q/k L2 normalisation (added to the sum of squares)
 };
@@ -33,6 +36,9 @@ struct HParams {
 //   group == 0: int8, one scale per row;  group > 0: int4 packed two per byte, one scale per `group` columns.
 // Symmetric (zp null): signed values (i8 / i4), w = q * scale. Asymmetric: unsigned values (u8 / u4) and one zero point
 // per scale (u8, or u4 packed two per byte like the weight), w = (q - zero_point) * scale.
+// Fractional offsets (off non-null, Muse Glimmer): signed i4 values and one f16 term t per group, which the graph
+// applies as t * mean(x over the group), so w = q * scale + t * off_mul with off_mul = 1 / group. Its embedding: unsigned
+// u4 values, w = (q + offset) * scale (off_mul = 1).
 // Nothing is copied on the host: `w` and `scale` point into the model's constants (memory-mapped from the IR's .bin),
 // and the engine streams them to the device (scales widened to f32 on the way). A weight made of some rows of a
 // larger one (q_proj's query and gate halves) lists them as runs of consecutive source rows.
@@ -42,6 +48,9 @@ struct Linear {
     const void* scale = nullptr;   // source rows of row_scales() values each, of type scale_type
     ov::element::Type_t scale_type = ov::element::Type_t::f16;  // f16, bf16 or f32
     const uint8_t* zp = nullptr;   // asymmetric: source zero points, one per scale value (u8, or u4 when group > 0)
+    const void* off = nullptr;     // fractional offsets: one per scale value, of type off_type
+    ov::element::Type_t off_type = ov::element::Type_t::f16;
+    float off_mul = 1;
     uint32_t rows = 0, cols = 0;
     uint32_t group = 0;
     struct Run {
@@ -59,21 +68,27 @@ struct Linear {
     void read_scales(uint64_t first, uint64_t count, float* dst) const;
     // Source zero points [first, first + count) (indexed as the scales), as one byte each. Asymmetric weights only.
     void read_zero_points(uint64_t first, uint64_t count, uint8_t* dst) const;
+    // Fractional offsets [first, first + count) * off_mul (indexed as the scales). Weights with `off` only.
+    void read_offsets(uint64_t first, uint64_t count, float* dst) const;
 };
 
 // What a layer mixes tokens with (its MLP is SwiGLU in every case).
 enum class Mixer {
     Attention,       // dense: q/k/v/o, q/k RMSNorm, RoPE
-    GatedAttention,  // hybrid: Attention whose output is multiplied by sigmoid(q_gate(x)) before o; partial RoPE
+    GatedAttention,  // hybrid, Muse Glimmer: Attention whose output is multiplied by sigmoid(q_gate(x)) before o; partial RoPE
     DeltaNet,        // hybrid: Gated DeltaNet (linear attention with a recurrent state)
 };
 
 struct Layer {
     Mixer mixer = Mixer::Attention;
     Linear q, k, v, o, gate, up, down;  // q, k, v, o: (Gated)Attention only
-    Linear q_gate;                      // GatedAttention: q_proj's output-gate rows ([n_head * head_dim, hidden])
+    Linear q_gate;                      // GatedAttention: the output gate ([n_head * head_dim, hidden]; Qwen3.5: q_proj rows)
     Linear qkv, z, a, b, out;           // DeltaNet: in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj
     std::vector<float> attn_norm, ffn_norm, q_norm, k_norm;
+    // Muse Glimmer: RMSNorm (HParams::post_eps) of each branch's output before its residual add (empty: none)
+    std::vector<float> post_attn_norm, post_ffn_norm;
+    bool rope = true;     // false: q and k are not rotated
+    uint32_t window = 0;  // keys limited to the last `window` positions (0: all); at least kMinWindow
     // DeltaNet constants (f32, as the graph computes them from its constants)
     std::vector<float> conv_w;   // [conv channels][conv_k] depthwise causal conv weight (no bias)
     std::vector<float> a_neg;    // [nv] -exp(A_log)
@@ -89,6 +104,9 @@ struct StateVar {
     int sub = 0;     // Inkling conv states: 0 conv_k, 1 conv_v, 2 conv_attn, 3 conv_mlp (0 elsewhere)
 };
 
+// The smallest sliding window: decode steps below position kSplitFrom (engine.hpp) use an attention without a window.
+constexpr uint32_t kMinWindow = 256;
+
 struct InklingPlan;
 
 struct Lowered {
@@ -97,6 +115,8 @@ struct Lowered {
     Linear lm_head;  // rows/w equal to embed's when tied
     bool tied = true;
     std::vector<float> final_norm;
+    std::vector<float> embed_norm;  // Muse Glimmer: RMSNorm of the embedding (HParams::embed_eps; empty: none)
+    float logit_cap = 0;            // logits = cap * tanh(x / cap) after the lm_head (0: none)
     std::vector<Layer> layers;
     std::vector<float> inv_freq;  // rot_dim/2 values, as in the graph
     float attn_scale = 0;         // the SDPA scale input (1/sqrt(head_dim) when the op has none)
@@ -115,6 +135,7 @@ struct Lowered {
 
 // Throws ov::Exception ("VULKAN: cannot lower this model: ...") when the structure is not recognised.
 // The returned pointers are valid while `model` is alive.
+// A Muse Glimmer IR is lowered by lower_muse() (lower.cpp) into the same struct.
 // An Inkling-2-Mini IR is lowered by lower_inkling() (below) and returned as `Lowered::ink`.
 Lowered lower(const ov::Model& model);
 
