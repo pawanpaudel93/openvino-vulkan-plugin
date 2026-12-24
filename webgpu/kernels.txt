@@ -1,0 +1,72 @@
+# kernel name, shader, defines: the same list as ../CMakeLists.txt (gen_wgsl.py checks it against src/vkrt.cpp)
+embed embed
+rmsnorm rmsnorm
+matvec matvec
+gateup gateup
+qkrope qkrope
+attn attn
+attn_split attn_split
+attn_merge attn_merge
+matvec_q4 matvec_q4
+gateup_mix gateup_mix
+pf_embed pf_embed
+pf_rmsnorm pf_rmsnorm
+pf_mm pf_mm
+pf_qkrope pf_qkrope
+pf_attn pf_attn
+conv conv
+deltanet deltanet
+gate_mul gate_mul
+relbias relbias
+moe_gateup moe_gateup
+moe_down moe_down
+matvec_f32 matvec_f32
+qprep qprep
+sconv sconv
+kvstore kvstore
+router router
+softcap softcap
+dynconv dynconv
+blockres blockres
+msg_gate msg_gate
+pf_sconv pf_sconv
+pf_copy pf_copy
+pf_route pf_route
+pf_moe pf_moe
+pf_moe_combine pf_moe_combine
+pf_mm_zpr pf_mm_zpr
+pf_mmk pf_mmk
+pf_mmk_sum pf_mmk_sum
+embed_zp embed -DZP
+matvec_zp matvec -DZP
+matvec_q4_zp matvec_q4 -DZP
+gateup_mix_zp gateup_mix -DZP
+pf_embed_zp pf_embed -DZP
+pf_mm_zp pf_mm -DZP
+matvec_zp_multi matvec -DZP -DMULTI
+attn_ink attn -DINK
+attn_split_ink attn_split -DINK
+attn_merge_ink attn_merge -DINK
+pf_attn_ink pf_attn -DINK
+pf_mm_f32 pf_mmk -DF32W
+qprep_pf qprep -DPF
+relbias_pf relbias -DPF
+kvstore_pf kvstore -DPF
+router_pf router -DPF
+blockres_pf blockres -DPF
+msg_gate_pf msg_gate -DPF
+pf_dynconv pf_sconv -DDYN
+msg_gate_multi msg_gate -DMULTI
+rmsnorm_multi rmsnorm -DMULTI
+matvec_f32_multi matvec_f32 -DMULTI
+sconv_multi sconv -DMULTI
+blockres_multi blockres -DMULTI
+dynconv_multi dynconv -DMULTI
+matvec_qkv matvec_qkv
+gateup_norm gateup -DNORM
+attn_rope attn -DROPE
+qkrope_packed qkrope -DPACKED
+argmax argmax
+argmax_final argmax -DFINAL
+embed_dev embed -DDEV_TOKEN
+embed_zp_dev embed -DZP -DDEV_TOKEN

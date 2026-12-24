@@ -24,6 +24,7 @@ ov::genai::LLMPipeline pipe(model_dir, "VULKAN");
 - [Install](#install)
 - [Usage](#usage)
 - [How it works](#how-it-works)
+- [WebGPU without Vulkan](#webgpu-without-vulkan)
 - [Performance](#performance)
 - [Limits](#limits)
 - [Testing](#testing)
@@ -229,6 +230,28 @@ per workgroup, at most 13,312 bytes of shared memory (split attention; prefill a
 matmul 8,192), at most 7 storage buffers per kernel, weight slabs of at most 128 MiB (the embedding is split into
 row parts; the weight scales, norm weights and one layer's K or V cache may use one binding up to the device's
 `maxStorageBufferRange`, at most 2 GiB, which on a device with WebGPU's default limits is 128 MiB), and no NaN/Inf literals.
+
+## WebGPU without Vulkan
+
+`webgpu/` builds the same engine for WebAssembly, where it talks to the browser's WebGPU with no Vulkan and no Linux in
+between. Only the runtime differs: `webgpu/wgrt.cpp` stands in for `src/vkrt.cpp` behind the same `vkrt.hpp`, and
+`gen_wgsl.py` compiles the same GLSL kernels to WGSL (`glslc`, then naga 30.0.0) at build time.
+
+- **Build:** it is an extra module of a static OpenVINO build and registers the device `VULKAN` there.
+  [openvino-wasm](https://github.com/pawanpaudel93/openvino-wasm)'s `build/build-ovserve-gpu.sh PLUGIN_DIR` does all of
+  it. A kernel added to `src/vkrt.cpp` needs its line in `webgpu/kernels.txt`; the build stops when the two differ.
+- **How it runs:** the engine's thread blocks while it waits, and WebGPU needs a thread that never does. So the engine
+  writes commands into its own memory, and a Web Worker that shares this memory runs them: cascadia-playground's
+  `src/native/gpu-worker.ts`. The one import is `ovgpu.start(mailbox)`; after that both sides only wait on two counters.
+  A step is one command, whose buffers and bindings were set up once at `compile_model`.
+- **Checked** on software GPUs only (Mesa's llvmpipe through Dawn, and Chrome's SwiftShader), with random-weight Qwen3
+  models. All kernels compile in Chrome. Logits against native OpenVINO without activation quantization differ by at
+  most 0.0026 RMS (their standard deviation is about 0.45) for int8 and int4, symmetric and asymmetric, at positions up
+  to 512, with chunked prompts and both forms of attention.
+- **Overhead:** on the same software GPU, the 0.6B shape took 547 ms per token against 396 ms for the native Vulkan
+  build. This includes WebGPU's own bounds checks in shaders, and says nothing about a real GPU.
+- **Not checked:** any real GPU, real weights, the hybrid Qwen3.5 and Inkling models, and Safari and Firefox. The
+  constants under [How it works](#how-it-works) were measured through the Vulkan-to-WebGPU layer.
 
 ## Performance
 
