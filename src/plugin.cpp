@@ -554,16 +554,16 @@ void InferRequest::infer() {
     const bool hit = e.la_resolve(prompt, n, int32_t(ids[0]), uint32_t(p0), dst);
     if (prompt)
         cm.m_la_logged = e.timing;
-    // a chunk only while enough tokens remain and from the engine's start position (Engine::min_batched())
+    // a chunk only while enough tokens remain (Engine::min_batched())
     const int64_t T = e.chunk();
-    const int64_t min_n = e.min_batched(), min_pos = e.min_batched_pos();
+    const int64_t min_n = e.min_batched();
     std::vector<int32_t> ids32;  // range-checked above; only a run long enough for a chunk needs them as int32
     if (T > 0 && n >= min_n)
         ids32.assign(ids.begin(), ids.end());
     if (hit)
         s.kv_len = uint32_t(p0 + 1);
     for (int64_t i = hit ? n : 0; i < n;) {
-        if (T > 0 && n - i >= min_n && p0 + i >= min_pos) {
+        if (T > 0 && n - i >= min_n) {
             // batched prefill: a chunk of up to T tokens, then the final norm + lm_head only for the rows whose logits
             // are returned (the last one when GenAI slices to the last position; every row otherwise)
             const uint32_t cnt = uint32_t(std::min(T, n - i));
@@ -576,7 +576,7 @@ void InferRequest::infer() {
                 e.prefill_logits(cnt - 1, dst);
             i += cnt;
         } else {
-            // one decode step (a short prompt or remainder, positions below min_batched_pos(), every decode step)
+            // one decode step (a short prompt or remainder, every decode step)
             const bool want = !last_only || i == n - 1;
             e.step(int32_t(ids[size_t(i)]), uint32_t(p0 + i), want ? dst + (last_only ? 0 : i) * V : nullptr);
             s.kv_len = uint32_t(p0 + i + 1);

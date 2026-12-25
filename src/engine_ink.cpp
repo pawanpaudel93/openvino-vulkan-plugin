@@ -1567,7 +1567,6 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
         m_chunk = T;
     }
     m_min_batched = min_chunk_override() ? min_chunk_override() : kMinBatchedInk;
-    m_min_batched_pos = 0;
 
     VkDeviceSize other = 0;
     for (const Buffer& b : m_buffers)
