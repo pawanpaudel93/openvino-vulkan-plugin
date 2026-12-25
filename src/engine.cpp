@@ -81,7 +81,7 @@ const char* to_string(LookAhead s) {
 uint32_t look_ahead_depth() {
     const char* e = std::getenv("OV_VULKAN_LOOKAHEAD");
     if (!e || !*e)
-        return 1;
+        return vkrt::Device::waits_one_by_one() ? 2 : 1;
     if (e[0] >= '0' && e[0] <= char('0' + kMaxLookAhead) && !e[1])
         return uint32_t(e[0] - '0');
     throw std::runtime_error(std::string("VULKAN: OV_VULKAN_LOOKAHEAD must be 0 .. ") + std::to_string(kMaxLookAhead) +
@@ -423,13 +423,15 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
 
     m_step = d.create_buffer("step", sizeof(vkrt::Step), Device::Mem::HostUpload, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
     // greedy look-ahead (engine.hpp): not for hybrid models, whose recurrent states a thrown-away guess would advance.
-    // 1 + 2N regions (engine.hpp): the logits, then the argmax's token. Every binding of a region covers it end to end
+    // a region per slot and one more (engine.hpp): the logits, then the argmax's token. Every binding of a region covers it end to end
     // (logits to m_la_slot, token to the stride), so kwvk reads a batch's adjacent regions back as one range.
     const uint32_t depth = M.hybrid ? 0 : look_ahead_depth();
     const bool look_ahead = depth > 0;
+    m_la_batches = !Device::waits_one_by_one();
+    const uint32_t n_slots = m_la_batches ? 2 * depth : depth + 1;
     m_la_slot = look_ahead ? align_up(VkDeviceSize(hp.vocab) * 4, align) : 0;
     m_la_stride = look_ahead ? align_up(m_la_slot + 16, align) : 0;
-    m_logits = d.create_buffer("logits", look_ahead ? m_la_stride * (1 + 2 * depth) : VkDeviceSize(hp.vocab) * 4,
+    m_logits = d.create_buffer("logits", look_ahead ? m_la_stride * (1 + n_slots) : VkDeviceSize(hp.vocab) * 4,
                                Device::Mem::HostReadback, storage);
     const Range logits_out{&m_logits, 0, m_la_slot};  // size 0 (whole buffer) without the look-ahead, as before
 
@@ -736,8 +738,8 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
             }
             return v;
         };
-        m_la_slots.resize(2 * size_t(depth));
-        for (uint32_t i = 0; i < 2 * depth; ++i) {
+        m_la_slots.resize(n_slots);
+        for (uint32_t i = 0; i < n_slots; ++i) {
             LaSlot& s = m_la_slots[i];
             s.step = d.create_buffer("step_la" + std::to_string(i), sizeof(vkrt::Step), Device::Mem::HostUpload,
                                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
@@ -896,7 +898,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
           << " barriers; ";
     else
         s << (chunk_disabled() ? "no batched prefill (OV_VULKAN_CHUNK=0); " : "no batched prefill (head_dim % 8 != 0); ");
-    s << (m_la_depth ? "greedy look-ahead on (" + std::to_string(m_la_depth) + " steps per batch); "
+    s << (m_la_depth ? "greedy look-ahead on (" + std::to_string(m_la_depth) + " steps " + (m_la_batches ? "per batch); " : "in flight); ")
                     : look_ahead_wanted() ? "greedy look-ahead off (recurrent states); "
                                           : "greedy look-ahead off (OV_VULKAN_LOOKAHEAD=0); ");
     s << "upload+record " << secs << " s";
@@ -1002,20 +1004,15 @@ int32_t Engine::greedy_token() {
     return region_token(0);
 }
 
-// A batch of min(N, n_ctx - first) guesses at first, first + 1, ..., chained on the GPU through the argmax buffer, in
-// the bank the last batch did not use (its slots may still hold logits not yet returned). Each guess is queued as soon
-// as it is submitted, so a throw part-way leaves only submitted guesses pending (la_drop() waits for them).
-void Engine::la_submit(uint32_t first) {
-    if (first >= m_n_ctx)
-        return;
-    const uint32_t k = uint32_t(std::min<uint64_t>(m_la_depth, uint64_t(m_n_ctx) - first));
-    m_la_bank ^= 1u;
-    for (uint32_t i = 0; i < k; ++i) {
-        const uint32_t slot = m_la_bank * m_la_depth + i, pos = first + i;
+// Up to `n` guesses (never past n_ctx) at first, first + 1, ..., chained on the GPU through the argmax buffer. Each is
+// queued as soon as it is submitted, so a throw part-way leaves only submitted guesses pending (la_drop() clears them).
+void Engine::la_submit(uint32_t first, uint32_t n) {
+    for (uint32_t i = 0; i < n && uint64_t(first) + i < m_n_ctx; ++i) {
+        const uint32_t slot = (m_la_next + i) % uint32_t(m_la_slots.size()), pos = first + i;
         LaSlot& s = m_la_slots[slot];
         auto t = Clock::now();
         const vkrt::Step st{0, pos, 0, 0};
-        std::memcpy(s.step.map, &st, sizeof st);  // host-coherent; this slot's last guess was waited for
+        std::memcpy(s.step.map, &st, sizeof st);  // host-coherent; this slot's last guess is done or sent its own copy
         timing.write_us += us_since(t);
         t = Clock::now();
         vkrt::Program* prog = pos >= kSplitFrom ? s.full.get() : s.full1.get();
@@ -1025,15 +1022,21 @@ void Engine::la_submit(uint32_t first) {
         m_la_q.push_back({pos, slot, prog});
         m_la = LookAhead::InFlight;
     }
+    // all `n` slots, also at the end of the context, so that a batch's regions stay next to each other
+    m_la_next = (m_la_next + n) % uint32_t(m_la_slots.size());
 }
 
-// Waits for every guess still on the GPU, in submit order. On kwvk the first wait reads back all of them (the readback
+uint32_t Engine::la_want() const {
+    return m_la_batches || m_la_right >= kDeepAfter ? m_la_depth : 1;
+}
+
+// Waits for the first `n` pending guesses, in submit order. On kwvk the first wait reads back all of them (the readback
 // is answered after all submitted work); the later waits find their replies already there. A failed wait still waits
 // for the rest (no fence may be reused while pending) and throws every guess away, so nothing is left pending.
-void Engine::la_land() {
+void Engine::la_land(size_t n) {
     const auto t = Clock::now();
     try {
-        for (; m_la_landed < m_la_q.size(); ++m_la_landed)
+        for (; m_la_landed < n; ++m_la_landed)
             m_la_q[m_la_landed].prog->wait();
         if (!m_logits.coherent) {
             VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
@@ -1057,20 +1060,20 @@ void Engine::la_land() {
 }
 
 void Engine::la_drop() {
-    la_land();
+    if (m_la_batches)
+        la_land(m_la_q.size());
     m_la_q.clear();
     m_la_landed = 0;
     m_la = LookAhead::Ready;
 }
 
 void Engine::la_after(uint32_t pos) {
-    if (m_la != LookAhead::Ready || m_la_last_hit || uint64_t(pos) + 1 >= m_n_ctx)
-        return;  // off, paused, guesses pending, after a hit (its batch chain goes on) or the last slot of the context
-    const int32_t tok = greedy_token();
-    if (tok < 0)
-        return;  // no embedding row for it (GenAI cannot send it back either)
-    m_la_token = tok;
-    la_submit(pos + 1);
+    if (m_la == LookAhead::Off || m_la == LookAhead::InFlight || m_la_last_hit || uint64_t(pos) + 1 >= m_n_ctx)
+        return;  // guesses pending, after a hit (its chain goes on) or the last slot of the context
+    m_la_token = greedy_token();
+    if (m_la == LookAhead::Paused || m_la_token < 0)
+        return;  // no guess, or no embedding row for it (GenAI cannot send it back either)
+    la_submit(pos + 1, la_want());
 }
 
 bool Engine::la_resolve(bool prompt, int64_t n, int32_t token, uint32_t pos, float* logits) {
@@ -1086,13 +1089,22 @@ bool Engine::la_resolve(bool prompt, int64_t n, int32_t token, uint32_t pos, flo
         m_la_misses = 0;
         return false;
     }
+    if (m_la == LookAhead::Paused) {
+        m_la_right = n == 1 && logits && token == m_la_token ? m_la_right + 1 : 0;
+        if (m_la_right >= kResumeAfter) {
+            m_la = LookAhead::Ready;  // la_after() goes on from this request
+            m_la_misses = 0;
+        }
+        return false;
+    }
     if (m_la_q.empty())
-        return false;  // Ready or Paused
+        return false;  // Ready
     const Guess g = m_la_q.front();
     if (!(n == 1 && logits && pos == g.pos && token == m_la_token && token >= 0)) {
         // a miss: a different token or position (GenAI sampled another token, or rewound); every pending guess goes
         la_drop();
         ++timing.la_misses;
+        m_la_right = 0;
         if (++m_la_misses >= 2)
             m_la = LookAhead::Paused;
         return false;
@@ -1101,11 +1113,14 @@ bool Engine::la_resolve(bool prompt, int64_t n, int32_t token, uint32_t pos, flo
         // the first guess of a batch: wait for the whole batch (one readback), then queue the next one right away,
         // chained from the batch's last argmax, so the GPU works while GenAI samples the next N tokens
         const auto t = Clock::now();
-        la_land();
+        la_land(m_la_batches ? m_la_q.size() : 1);
         timing.la_wait_us += us_since(t);
-        la_submit(m_la_q.back().pos + 1);
+        ++m_la_right;
+        const uint32_t want = la_want(), pending = m_la_batches ? 0 : uint32_t(m_la_q.size() - 1);
+        if (pending < want)
+            la_submit(m_la_q.back().pos + 1, want - pending);
     }
-    // its logits and argmax are on the host (its region is in the bank no batch on the GPU writes)
+    // its logits and argmax are on the host (no guess on the GPU writes its region)
     const auto t = Clock::now();
     const uint32_t region = g.slot + 1;
     std::memcpy(logits, static_cast<const uint8_t*>(m_logits.map) + VkDeviceSize(region) * m_la_stride,

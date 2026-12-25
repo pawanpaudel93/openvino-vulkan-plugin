@@ -140,6 +140,9 @@ public:
     // the size of the largest device-local memory heap (the largest heap when none is device-local)
     VkDeviceSize device_memory_bytes() const;
     VkCommandPool pool() const { return m_pool; }
+    // Whether waiting for one submit returns while later ones still run, and a submit may be left without a wait
+    // (WebGPU). Under kwvk a wait drains the queue, and a Vulkan fence must be waited for before it is used again.
+    static bool waits_one_by_one();
 
 private:
     static std::string unsuitable(VkPhysicalDevice pd);

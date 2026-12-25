@@ -119,9 +119,13 @@ H next_id() {
     return reinterpret_cast<H>(uintptr_t(++n));
 }
 
-// What each program's submit sends along: the host-visible buffers its dispatches read (the Step, the prompt's ids).
-std::map<uint32_t, std::vector<const Buffer*>>& uploads() {
-    static std::map<uint32_t, std::vector<const Buffer*>> m;
+struct Side {
+    std::vector<const Buffer*> sent;  // what a submit sends along: the host-visible buffers its dispatches read
+    bool reads_back = false;
+    bool unread = false;  // submitted, and its results not waited for
+};
+std::map<uint32_t, Side>& sides() {
+    static std::map<uint32_t, Side> m;
     return m;
 }
 
@@ -130,6 +134,10 @@ constexpr VkDeviceSize kStaging = 32ull << 20;
 }  // namespace
 
 // ---------------------------------------------------------------- Device
+
+bool Device::waits_one_by_one() {
+    return true;
+}
 
 Device::Device() {
     init();
@@ -357,7 +365,7 @@ void Program::init(const Buffer& step, const std::vector<Dispatch>& ds, const Bu
                                    id(static_cast<uint8_t*>(readback->map) + p.from)});
 
     m_cb = next_id<VkCommandBuffer>();
-    uploads()[id(m_cb)] = std::move(sent);
+    sides()[id(m_cb)] = {std::move(sent), !merged.empty()};
     Queue& q = gpu();
     q.add({kProgram, id(m_cb), id(step.buf), id(m_params.buf), uint32_t(slot), uint32_t(ds.size()),
            uint32_t(merged.size())});
@@ -372,7 +380,7 @@ Program::~Program() {
 
 void Program::release() {
     if (m_cb) {
-        uploads().erase(id(m_cb));
+        sides().erase(id(m_cb));
         gpu().add({kDrop, id(m_cb)});
         m_cb = VK_NULL_HANDLE;
     }
@@ -381,7 +389,11 @@ void Program::release() {
 
 void Program::submit() {
     Queue& q = gpu();
-    for (const Buffer* b : uploads()[id(m_cb)]) {
+    Side& s = sides()[id(m_cb)];
+    if (s.unread)  // a look-ahead step nobody asked for: its results have to be taken before it can run again
+        q.add({kWait, id(m_cb)});
+    s.unread = s.reads_back;
+    for (const Buffer* b : s.sent) {
         const uint32_t bytes = uint32_t((b->size + 3) / 4 * 4);
         q.add({kInline, id(b->buf), bytes});
         q.add_bytes(b->map, bytes);
@@ -394,6 +406,7 @@ void Program::wait() {
     Queue& q = gpu();
     q.add({kWait, id(m_cb)});
     q.finish();
+    sides()[id(m_cb)].unread = false;
 }
 
 bool dump_program_wanted() {

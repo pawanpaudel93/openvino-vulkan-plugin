@@ -367,6 +367,10 @@ std::string Device::unsuitable(VkPhysicalDevice pd) {
     return why.empty() ? "" : std::string(p.deviceName) + " lacks " + why;
 }
 
+bool Device::waits_one_by_one() {
+    return false;
+}
+
 Device::Device() {
     // A throw part-way leaves Vulkan objects that no destructor would free.
     try {
