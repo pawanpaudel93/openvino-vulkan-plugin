@@ -127,6 +127,9 @@ public:
 
     // The kernel embedded under `name` (e.g. "matvec"); pipelines are created on first use.
     const Kernel& kernel(const std::string& name);
+    // Waits for the pipelines of the programs recorded so far and throws when one failed (WebGPU makes them in the
+    // background; Vulkan has them already).
+    void finish_pipelines();
 
     VkDevice dev() const { return m_dev; }
     VkQueue queue() const { return m_queue; }

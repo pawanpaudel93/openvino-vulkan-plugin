@@ -86,6 +86,7 @@ Engine::Engine(const Lowered& M, uint32_t n_ctx) : m_hp(M.hp), m_n_ctx(n_ctx) {
             build_ink(*M.ink, n_ctx);
         else
             build(M, n_ctx);
+        m_dev->finish_pipelines();
     } catch (...) {
         release();
         throw;

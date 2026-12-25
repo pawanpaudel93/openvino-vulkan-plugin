@@ -123,6 +123,13 @@ H next_id() {
     return reinterpret_cast<H>(uintptr_t(++n));
 }
 
+// Kernels the engine has looked up and no program has used yet. A pipeline can take a browser a second to make, so only
+// those that are used get one.
+std::map<uint32_t, const Embedded*>& unmade() {
+    static std::map<uint32_t, const Embedded*> m;
+    return m;
+}
+
 struct Side {
     std::vector<const Buffer*> sent;  // what a submit sends along: the host-visible buffers its dispatches read
     bool reads_back = false;
@@ -320,14 +327,17 @@ const Kernel& Device::kernel(const std::string& name) {
             k->name = name;
             k->n_storage = e.n_storage;
             k->pipeline = next_id<VkPipeline>();
-            Queue& q = gpu();
-            q.add({kKernel, id(k->pipeline), e.n_storage, id(e.name), uint32_t(std::strlen(e.name)), id(e.wgsl),
-                   uint32_t(std::strlen(e.wgsl))});
-            q.kick();  // pipelines compile next to each other while the weights are read
+            unmade()[id(k->pipeline)] = &e;
             m_kernels.push_back(std::move(k));
             return *m_kernels.back();
         }
     throw std::runtime_error("VULKAN: no embedded kernel '" + name + "'");
+}
+
+void Device::finish_pipelines() {
+    Queue& q = gpu();
+    q.add({kSync});  // a shader the browser refuses fails here, not at the first token
+    q.finish();
 }
 
 // ---------------------------------------------------------------- Program
@@ -358,12 +368,19 @@ void Program::init(const Buffer& step, const std::vector<Dispatch>& ds, const Bu
     std::vector<Part> parts;
     std::vector<const Buffer*> sent{&step};
     std::vector<uint32_t> words;
+    Queue& q = gpu();
     const uint32_t max_x = std::min<uint32_t>(65535, m_dev.props().limits.maxComputeWorkGroupCount[0]);
     for (const Dispatch& x : ds) {
         if (x.storage.size() != x.kernel->n_storage)
             throw std::runtime_error("VULKAN: dispatch of " + x.kernel->name + " binds " +
                                      std::to_string(x.storage.size()) + " buffers, the kernel has " +
                                      std::to_string(x.kernel->n_storage));
+        if (auto k = unmade().extract(id(x.kernel->pipeline))) {
+            const Embedded& e = *k.mapped();
+            q.add({kKernel, k.key(), e.n_storage, id(e.name), uint32_t(std::strlen(e.name)), id(e.wgsl),
+                   uint32_t(std::strlen(e.wgsl))});
+            q.kick();  // the browser makes it while the rest is recorded
+        }
         const uint32_t gx = std::min(x.groups, max_x);
         words.insert(words.end(), {id(x.kernel->pipeline), gx, (x.groups + gx - 1) / gx});
         for (const Range& r : x.storage) {
@@ -392,11 +409,9 @@ void Program::init(const Buffer& step, const std::vector<Dispatch>& ds, const Bu
 
     m_cb = next_id<VkCommandBuffer>();
     sides()[id(m_cb)] = {std::move(sent), !merged.empty()};
-    Queue& q = gpu();
     q.add({kProgram, id(m_cb), id(step.buf), id(m_params.buf), uint32_t(slot), uint32_t(ds.size()),
            uint32_t(merged.size())});
     q.add_bytes(words.data(), words.size() * 4);
-    q.add({kSync});  // a shader the browser refuses fails here, not at the first token
     q.finish();
 }
 

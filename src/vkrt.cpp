@@ -661,6 +661,8 @@ void Device::stream(const Buffer& dst, VkDeviceSize off, const void* src, VkDevi
     }
 }
 
+void Device::finish_pipelines() {}
+
 void Device::flush_staged() {
     if (m_staged.empty())
         return;
