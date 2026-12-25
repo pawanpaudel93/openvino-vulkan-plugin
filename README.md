@@ -245,13 +245,12 @@ between. Only the runtime differs: `webgpu/wgrt.cpp` stands in for `src/vkrt.cpp
   `src/native/gpu-worker.ts`. The one import is `ovgpu.start(mailbox)`; after that both sides only wait on two counters.
   A step is one command, whose buffers and bindings were set up once at `compile_model`.
 - **Checked** on software GPUs only (Mesa's llvmpipe through Dawn, and Chrome's SwiftShader), with random-weight Qwen3
-  models. All kernels compile in Chrome. Logits against native OpenVINO without activation quantization differ by at
-  most 0.0026 RMS (their standard deviation is about 0.45) for int8 and int4, symmetric and asymmetric, at positions up
-  to 512, with chunked prompts and both forms of attention.
+  and Qwen3.5 models. All kernels compile in Chrome. Logits against native OpenVINO without activation quantization
+  differ by at most 0.0026 RMS (their standard deviation is about 0.45) for int8 and int4, symmetric and asymmetric, at positions up
+  to 512 for Qwen3, with chunked prompts and both forms of attention, and by at most 0.0008 for Qwen3.5 (int8).
 - **Overhead:** on the same software GPU, the 0.6B shape took 547 ms per token against 396 ms for the native Vulkan
   build. This includes WebGPU's own bounds checks in shaders, and says nothing about a real GPU.
-- **Not checked:** any real GPU, real weights, the hybrid Qwen3.5 and Inkling models, and Safari and Firefox. The
-  constants under [How it works](#how-it-works) were measured through the Vulkan-to-WebGPU layer.
+- **Not checked:** any real GPU, real weights, and Inkling. The constants under [How it works](#how-it-works) were measured through the Vulkan-to-WebGPU layer.
 
 ## Performance
 
