@@ -118,6 +118,8 @@ public:
     // when the staging buffer is full and before every other transfer (upload, fill_zero, download).
     uint8_t* stage(const Buffer& dst, VkDeviceSize off, VkDeviceSize size);
     void flush_staged();
+    // Batched upload of data that stays where it is until flush_staged().
+    void stream(const Buffer& dst, VkDeviceSize off, const void* src, VkDeviceSize size);
     VkDeviceSize staging_size() const { return m_staging.size; }
     void fill_zero(const Buffer& dst);
     // Reads a buffer back through the staging buffer (tests and debugging).

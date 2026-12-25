@@ -652,6 +652,15 @@ uint8_t* Device::stage(const Buffer& dst, VkDeviceSize off, VkDeviceSize size) {
     return static_cast<uint8_t*>(m_staging.map) + at;
 }
 
+void Device::stream(const Buffer& dst, VkDeviceSize off, const void* src, VkDeviceSize size) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    for (VkDeviceSize done = 0; done < size;) {
+        const VkDeviceSize n = std::min(size - done, m_staging.size);
+        std::memcpy(stage(dst, off + done, n), p + done, n);
+        done += n;
+    }
+}
+
 void Device::flush_staged() {
     if (m_staged.empty())
         return;

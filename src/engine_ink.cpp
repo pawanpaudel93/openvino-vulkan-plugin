@@ -30,15 +30,6 @@ VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) {
     return (v + a - 1) / a * a;
 }
 
-void stream(vkrt::Device& d, const vkrt::Buffer& dst, VkDeviceSize off, const void* src, VkDeviceSize size) {
-    const auto* p = static_cast<const uint8_t*>(src);
-    for (VkDeviceSize done = 0; done < size;) {
-        const VkDeviceSize n = std::min(size - done, d.staging_size());
-        std::memcpy(d.stage(dst, off + done, n), p + done, n);
-        done += n;
-    }
-}
-
 std::string mib(VkDeviceSize b) {
     std::ostringstream s;
     s.precision(1);
@@ -256,7 +247,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
         const Linear& l = *it.l;
         const uint64_t rb = l.row_bytes();
         l.for_rows(it.row0, it.rows, [&](uint32_t src, uint32_t row, uint32_t n) {
-            stream(d, *slabs[it.slab], it.off + VkDeviceSize(row - it.row0) * rb,
+            d.stream(*slabs[it.slab], it.off + VkDeviceSize(row - it.row0) * rb,
                    reinterpret_cast<const uint8_t*>(l.w) + uint64_t(src) * rb, VkDeviceSize(n) * rb);
         });
     }
@@ -295,7 +286,7 @@ void Engine::build_ink(const InklingPlan& P, uint32_t n_ctx) {
     const Buffer* b_cn = make("constants", VkDeviceSize(n_cn) * 4);
     d.fill_zero(*b_cn);  // the alignment gaps
     for (const auto& [t, off] : cn_at)
-        stream(d, *b_cn, VkDeviceSize(off) * 4, t->data, VkDeviceSize(t->size()) * 4);
+        d.stream(*b_cn, VkDeviceSize(off) * 4, t->data, VkDeviceSize(t->size()) * 4);
     d.flush_staged();
 
     // ---- states: KV caches (f16, per slot) and the conv states (f32, one buffer), zeroed

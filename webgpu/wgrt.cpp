@@ -85,11 +85,15 @@ public:
         __atomic_store_n(&m_box.sent, m_box.sent + 1, __ATOMIC_SEQ_CST);
         __builtin_wasm_memory_atomic_notify(reinterpret_cast<int*>(&m_box.sent), 1);
     }
-    // ... and waits until the worker is through with all of them.
-    void finish() {
-        kick();
+    // Waits until the blocks handed over so far are done with.
+    void settle() {
         while (done() != m_box.sent)
             sleep();
+    }
+    // Hands over the commands so far and waits until the worker is through with all of them.
+    void finish() {
+        kick();
+        settle();
         if (__atomic_load_n(&m_box.failed, __ATOMIC_SEQ_CST))
             throw std::runtime_error("VULKAN: WebGPU: " + std::string(m_box.error, strnlen(m_box.error, kError)));
     }
@@ -230,15 +234,37 @@ uint8_t* Device::stage(const Buffer& dst, VkDeviceSize off, VkDeviceSize size) {
     return static_cast<uint8_t*>(m_staging.map) + at;
 }
 
+// The worker takes the data straight from where it is, in the same pieces as from the staging buffer: the browser copies
+// each of them into memory of its own.
+void Device::stream(const Buffer& dst, VkDeviceSize off, const void* src, VkDeviceSize size) {
+    const auto* p = static_cast<const uint8_t*>(src);
+    const bool words = off % 4 == 0 && size % 4 == 0;
+    Queue& q = gpu();
+    for (VkDeviceSize done = 0; done < size;) {
+        const VkDeviceSize n = std::min(size - done, m_staging.size);
+        if (words) {
+            q.add({kWrite, id(dst.buf)});
+            q.add64(off + done);
+            q.add({id(p + done), uint32_t(n)});
+            q.kick();
+        } else {
+            std::memcpy(stage(dst, off + done, n), p + done, n);
+        }
+        done += n;
+    }
+}
+
 // WebGPU copies whole words only. The bytes around an unaligned copy (zero points: one byte per row) are read back
 // first.
 void Device::flush_staged() {
     std::vector<Staged> todo;
     todo.swap(m_staged);
     m_staged_bytes = 0;
-    if (todo.empty())
-        return;
     Queue& q = gpu();
+    if (todo.empty()) {
+        q.settle();  // of stream()
+        return;
+    }
     const auto write = [&](VkBuffer dst, VkDeviceSize off, const void* p, VkDeviceSize bytes) {
         q.add({kWrite, id(dst)});
         q.add64(off);

@@ -20,16 +20,6 @@ VkDeviceSize align_up(VkDeviceSize v, VkDeviceSize a) {
     return (v + a - 1) / a * a;
 }
 
-// Streams `size` host bytes to `dst` at `off` through the staging buffer (no host copy).
-void stream(vkrt::Device& d, const vkrt::Buffer& dst, VkDeviceSize off, const void* src, VkDeviceSize size) {
-    const auto* p = static_cast<const uint8_t*>(src);
-    for (VkDeviceSize done = 0; done < size;) {
-        const VkDeviceSize n = std::min(size - done, d.staging_size());
-        std::memcpy(d.stage(dst, off + done, n), p + done, n);
-        done += n;
-    }
-}
-
 std::string mib(VkDeviceSize b) {
     std::ostringstream s;
     s.precision(1);
@@ -309,7 +299,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
         const Linear& l = *it.l;
         const uint64_t rb = l.row_bytes();
         l.for_rows(it.row0, it.rows, [&](uint32_t src, uint32_t row, uint32_t n) {
-            stream(d, *slabs[it.slab], it.off + VkDeviceSize(row - it.row0) * rb, l.w + uint64_t(src) * rb,
+            d.stream(*slabs[it.slab], it.off + VkDeviceSize(row - it.row0) * rb, l.w + uint64_t(src) * rb,
                    VkDeviceSize(n) * rb);
         });
     }
@@ -355,7 +345,7 @@ void Engine::build(const Lowered& M, uint32_t n_ctx) {
     const Buffer* b_norms = make("norms", VkDeviceSize(n_norms) * 4);
     for (const auto& [v, off] : norm_at)
         if (!v->empty())
-            stream(d, *b_norms, VkDeviceSize(off) * 4, v->data(), VkDeviceSize(v->size()) * 4);
+            d.stream(*b_norms, VkDeviceSize(off) * 4, v->data(), VkDeviceSize(v->size()) * 4);
 
     // RoPE table [n_ctx][rot_dim/2] (cos, sin): the angle is the f32 product the graph computes
     // (position * inv_freq), its cos/sin evaluated in double, so large positions stay exact. Computed into the
