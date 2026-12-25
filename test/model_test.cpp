@@ -290,6 +290,12 @@ int lookahead_test(ov::Core& core, const std::shared_ptr<ov::Model>& model, cons
         expect("two misses in a row: paused", "paused");
         greedy(3);
         expect("paused: no guesses", "paused");
+        greedy(5);
+        expect("8 greedy steps while paused: guessing again", "in flight");
+        infer({rank(1)}, pos);
+        infer({rank(1)}, pos);
+        M += 2;
+        expect("and two more misses: paused again", "paused");
         infer({rank(0), 13, 29}, pos);  // a 3-token request (a new prompt) ends the pause
         expect("a multi-token request: ready again", "ready");
         greedy(3);
